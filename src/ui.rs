@@ -149,6 +149,12 @@ pub struct Hotline {
     /// Files to hand to the system once their download finishes.
     open_when_ready: HashSet<i32>,
 
+    // Notifications
+    window_active: bool,
+    /// Chats with a system notification on screen, to retract once read.
+    notified: HashSet<i64>,
+    dock_badge: i32,
+
     // Overlays
     notice: Option<SharedString>,
     notice_seq: u64,
@@ -211,8 +217,12 @@ impl Hotline {
             InputEvent::UpWhenEmpty => this.edit_last_message(window, cx),
         }));
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
+            this.window_active = window.is_window_active();
+            if this.window_active {
                 this.store.mark_open_chat_read();
+                if let Some(chat_id) = this.store.open.as_ref().map(|o| o.chat_id) {
+                    this.retract_notification(chat_id, cx);
+                }
                 cx.notify();
             }
         }));
@@ -250,6 +260,9 @@ impl Hotline {
             last_typing_sent: None,
             typing_timer: false,
             open_when_ready: HashSet::new(),
+            window_active: window.is_window_active(),
+            notified: HashSet::new(),
+            dock_badge: 0,
             notice: None,
             notice_seq: 0,
             menu: None,
@@ -296,12 +309,42 @@ impl Hotline {
         }
         self.fetch_custom_emoji(cx);
         for (chat_id, title, body) in changes.notify.drain(..) {
+            // No banner for the conversation the user is looking at right now.
+            let watching = self.window_active
+                && self.at_bottom
+                && self.store.open.as_ref().is_some_and(|o| o.chat_id == chat_id);
+            if watching {
+                continue;
+            }
+            // One banner per chat: a newer message replaces the older one.
+            // The Dock icon also bounces once, which works even if banners
+            // are switched off in System Settings.
+            if !self.window_active {
+                bounce_dock_icon();
+            }
+            self.notified.insert(chat_id);
             cx.show_system_notification(SystemNotification {
-                tag: format!("chat-{chat_id}").into(),
+                tag: notification_tag(chat_id).into(),
                 title,
                 body,
                 actions: Vec::new(),
             });
+        }
+        // Retract banners for chats that were read here or on another device.
+        if !self.notified.is_empty() {
+            let read: Vec<i64> = self
+                .notified
+                .iter()
+                .copied()
+                .filter(|id| self.store.chats.get(id).is_none_or(|c| c.unread == 0))
+                .collect();
+            for chat_id in read {
+                self.retract_notification(chat_id, cx);
+            }
+        }
+        if self.dock_badge != self.store.badge_count {
+            self.dock_badge = self.store.badge_count;
+            set_dock_badge(self.dock_badge);
         }
         if !self.open_when_ready.is_empty() {
             let ready: Vec<i32> = self
@@ -484,6 +527,24 @@ impl Hotline {
         .detach();
     }
 
+    fn retract_notification(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        if self.notified.remove(&chat_id) {
+            cx.dismiss_system_notification(&notification_tag(chat_id)).detach();
+        }
+    }
+
+    /// The user clicked a notification: bring the window up on that chat.
+    pub fn open_from_notification(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat_id) = tag.strip_prefix("chat-").and_then(|id| id.parse::<i64>().ok()) else {
+            return;
+        };
+        window.activate_window();
+        self.viewer = None;
+        self.clear_search(cx);
+        self.select_chat(chat_id, window, cx);
+        self.scroll_to_bottom(cx);
+    }
+
     // -- chat lists ---------------------------------------------------------
 
     fn load_more_chats(&mut self, key: ListKey, cx: &mut Context<Self>) {
@@ -613,6 +674,7 @@ impl Hotline {
             return;
         }
         self.store.open_chat(chat_id);
+        self.retract_notification(chat_id, cx);
         self.reply_to = None;
         self.editing = None;
         self.at_bottom = true;
@@ -1070,6 +1132,38 @@ impl Hotline {
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.search.focus_handle(cx), cx);
         cx.notify();
+    }
+}
+
+fn notification_tag(chat_id: i64) -> String {
+    format!("chat-{chat_id}")
+}
+
+/// Show the unread count on the Dock icon (empty when zero).
+fn set_dock_badge(count: i32) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::NSString;
+
+    let Some(main_thread) = MainThreadMarker::new() else { return };
+    let label = (count > 0).then(|| NSString::from_str(&util::compact_count(count)));
+    let tile = NSApplication::sharedApplication(main_thread).dockTile();
+    #[allow(unused_unsafe)]
+    unsafe {
+        tile.setBadgeLabel(label.as_deref());
+    }
+}
+
+/// Bounce the Dock icon once to signal a new message while in the background.
+fn bounce_dock_icon() {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSRequestUserAttentionType};
+
+    let Some(main_thread) = MainThreadMarker::new() else { return };
+    #[allow(unused_unsafe)]
+    unsafe {
+        NSApplication::sharedApplication(main_thread)
+            .requestUserAttention(NSRequestUserAttentionType::InformationalRequest);
     }
 }
 

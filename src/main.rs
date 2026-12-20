@@ -18,8 +18,30 @@ use gpui::{
 };
 use gpui_platform::application;
 
+/// Prints warnings and errors from the UI framework to stderr, so problems
+/// such as denied notification permission are visible in Console.
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Info
+    }
+
+    fn log(&self, record: &log::Record) {
+        let interesting = record.level() <= log::Level::Warn || record.target().contains("notification");
+        if self.enabled(record.metadata()) && interesting {
+            eprintln!("[{}] {}: {}", record.level(), record.target(), record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 fn main() {
     let demo = std::env::args().any(|arg| arg == "--demo");
+    if log::set_logger(&StderrLogger).is_ok() {
+        log::set_max_level(log::LevelFilter::Info);
+    }
 
     application().with_assets(assets::Assets).run(move |cx: &mut App| {
         input::bind_keys(cx);
@@ -46,7 +68,7 @@ fn main() {
         ]);
 
         let bounds = Bounds::centered(None, size(px(1120.), px(760.)), cx);
-        cx.open_window(
+        let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(720.), px(480.))),
@@ -58,7 +80,20 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| cx.new(|cx| ui::Hotline::new(demo, window, cx)),
-        )
+        );
+        cx.spawn(async move |cx| {
+            let window = window.await?;
+            cx.update(|cx| {
+                // Clicking a notification opens that chat.
+                cx.on_system_notification_response(move |response, cx| {
+                    cx.activate(true);
+                    window
+                        .update(cx, |view, window, cx| view.open_from_notification(&response.tag, window, cx))
+                        .ok();
+                });
+                anyhow::Ok(())
+            })
+        })
         .detach_and_log_err(cx);
         cx.activate(true);
     });

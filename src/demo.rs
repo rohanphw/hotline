@@ -235,9 +235,36 @@ impl Demo {
         for (list, unread) in [(json!({"@type": "chatListMain"}), 3), (json!({"@type": "chatListFolder", "chat_folder_id": 2}), 3)] {
             out.push(json!({"@type": "updateUnreadChatCount", "chat_list": list, "total_count": 6, "unread_count": unread, "unread_unmuted_count": 2}));
         }
+        out.push(json!({"@type": "updateUnreadMessageCount", "chat_list": {"@type": "chatListMain"}, "unread_count": 16, "unread_unmuted_count": 4}));
         out.push(json!({"@type": "updateConnectionState", "state": {"@type": "connectionStateReady"}}));
         out.push(json!({"@type": "updateAuthorizationState", "authorization_state": {"@type": "authorizationStateReady"}}));
         out
+    }
+
+    /// A message arriving from someone else, to show live updates and notifications.
+    pub fn incoming(&self) -> Vec<Value> {
+        let mut state = self.state.lock().unwrap();
+        let id = state.next_id;
+        state.next_id += 1;
+        let chat_id = 40;
+        let new = message(id, chat_id, 7, now(), text("Landed! Through customs in ten, see you at the station."));
+        if let Some((_, messages)) = state.history.iter_mut().find(|(id, _)| *id == chat_id) {
+            messages.push(new.clone());
+        }
+        let order = (now() * 1000 + chat_id).to_string();
+        vec![
+            json!({"@type": "updateChatAction", "chat_id": chat_id, "sender_id": {"@type": "messageSenderUser", "user_id": 7}, "action": {"@type": "chatActionCancel"}}),
+            json!({"@type": "updateNewMessage", "message": new}),
+            json!({"@type": "updateChatLastMessage", "chat_id": chat_id, "last_message": new,
+                   "positions": [{"list": {"@type": "chatListMain"}, "order": order, "is_pinned": false}]}),
+            json!({"@type": "updateChatReadInbox", "chat_id": chat_id, "last_read_inbox_message_id": (id - 1) * STEP, "unread_count": 1}),
+            json!({"@type": "updateUnreadMessageCount", "chat_list": {"@type": "chatListMain"}, "unread_count": 17, "unread_unmuted_count": 5}),
+        ]
+    }
+
+    /// "Someone is typing" in the chat that `incoming` will post to.
+    pub fn typing(&self) -> Vec<Value> {
+        vec![json!({"@type": "updateChatAction", "chat_id": 40, "sender_id": {"@type": "messageSenderUser", "user_id": 7}, "action": {"@type": "chatActionTyping"}})]
     }
 
     /// Answer a request: (response, follow-up updates).

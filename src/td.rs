@@ -107,7 +107,20 @@ impl Td {
             backend: Backend::Demo(demo),
             next_id: AtomicU64::new(1),
             pending: Arc::new(Mutex::new(HashMap::new())),
-            updates_tx,
+            updates_tx: updates_tx.clone(),
+        });
+
+        // A little life: someone types, then a message arrives.
+        let weak = Arc::downgrade(&td);
+        std::thread::spawn(move || {
+            for (delay, typing) in [(6, true), (3, false)] {
+                std::thread::sleep(std::time::Duration::from_secs(delay));
+                let Some(td) = weak.upgrade() else { return };
+                let Backend::Demo(demo) = &td.backend else { return };
+                for update in if typing { demo.typing() } else { demo.incoming() } {
+                    let _ = updates_tx.send_blocking(update);
+                }
+            }
         });
         (td, updates_rx)
     }

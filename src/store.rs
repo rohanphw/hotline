@@ -428,6 +428,8 @@ pub struct Message {
     pub reactions: Vec<Reaction>,
     pub views: i32,
     pub sending: Sending,
+    /// Mentions us (or replies to us) and hasn't been read yet.
+    pub mention: bool,
     #[allow(dead_code)]
     pub signature: SharedString,
     #[allow(dead_code)]
@@ -518,6 +520,8 @@ pub struct Store {
     scope_muted: [bool; 3],
     pub open: Option<OpenChat>,
     typing: HashMap<i64, Vec<(Sender, &'static str, Instant)>>,
+    /// Unread messages in unmuted chats of the main list (the Dock badge).
+    pub badge_count: i32,
     /// Unread chat count per list, as reported by TDLib.
     pub unread_by_list: HashMap<ListKey, i32>,
 }
@@ -547,6 +551,7 @@ impl Store {
             scope_muted: [false; 3],
             open: None,
             typing: HashMap::new(),
+            badge_count: 0,
             unread_by_list: HashMap::new(),
         }
     }
@@ -943,6 +948,11 @@ impl Store {
                     self.unread_by_list.insert(key, int(&update["unread_count"]) as i32);
                 }
             }
+            "updateUnreadMessageCount" => {
+                if st(&update["chat_list"]["@type"]) == "chatListMain" {
+                    self.badge_count = int(&update["unread_unmuted_count"]) as i32;
+                }
+            }
             "updateChatFolders" => {
                 self.folders = update["chat_folders"]
                     .as_array()
@@ -1061,15 +1071,20 @@ impl Store {
         }
     }
 
+    /// Queue a system notification for an incoming message, following
+    /// Telegram's rules: unmuted chats always notify, muted chats only when
+    /// the message mentions us. Whether the user is already looking at the
+    /// chat is decided by the UI, which knows if the window is active.
     fn maybe_notify(&self, message: &Message, changes: &mut Changes) {
-        if message.outgoing || message.is_service() || self.connection != Connection::Ready {
+        if message.outgoing || message.is_service() || message.sending != Sending::Sent {
             return;
         }
-        if self.open.as_ref().is_some_and(|o| o.chat_id == message.chat_id) {
+        // While catching up after being offline, don't replay old messages.
+        if self.connection != Connection::Ready || crate::util::now() - message.date > 120 {
             return;
         }
         let Some(chat) = self.chats.get(&message.chat_id) else { return };
-        if self.is_muted(chat) {
+        if chat.id == self.me || (self.is_muted(chat) && !message.mention) {
             return;
         }
         let mut body = preview_text(&message.content).to_string();
@@ -1249,6 +1264,7 @@ impl Store {
                 "messageSendingStateFailed" => Sending::Failed,
                 _ => Sending::Sent,
             },
+            mention: boolean(&v["contains_unread_mention"]),
             signature: st(&v["author_signature"]).to_string().into(),
             album: int(&v["media_album_id"]),
         }
