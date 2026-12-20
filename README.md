@@ -49,8 +49,11 @@ Requires macOS 12 or later on Apple silicon.
 - **Link previews** with site, title, description and image
 - **Calls**: one-to-one voice and video calls, and group video chats with a
   participant grid, speaking indicators and video tiles
+- **Stickers and GIFs**: a picker in the message field with recent stickers,
+  your sets, search, saved GIFs and GIF search
 - **Settings** (⌘,): edit your name, bio, username and photo; notification
-  preferences; privacy rules; active devices; storage and cache
+  preferences; privacy rules; blocked users; two-step verification; chat
+  folders; active devices; storage and cache
 - **Updates itself**: new releases are downloaded with progress, verified,
   installed and relaunched automatically
 - **Mac-native**: notifications with a Dock badge, keyboard navigation (⌘K
@@ -61,11 +64,10 @@ Requires macOS 12 or later on Apple silicon.
 ### Not there yet
 
 Starting a new video chat, screen sharing and live streams in calls, secret
-chats, stories, sending stickers and GIFs from a picker, animated stickers and
-custom emoji (shown as still images), message effects, in-app playback of
-videos and music (they open in your default player), forum topics, and some
-settings (chat folder editing, two-step verification, blocked users,
-language). Use the official app for those.
+chats, stories, animated stickers and custom emoji (shown as still images),
+message effects, in-app playback of videos and music (they open in your
+default player), forum topics, and the language setting. Use the official app
+for those.
 
 ## Build from source
 

@@ -36,6 +36,12 @@ pub fn friendly_error(error: &TdError) -> String {
         "PHOTO_CROP_SIZE_SMALL" | "PHOTO_EXT_INVALID" | "PHOTO_INVALID" | "IMAGE_PROCESS_FAILED" => {
             "That image can't be used as a profile photo.".into()
         }
+        "PASSWORD_HASH_INVALID" => "That isn't your current password.".into(),
+        "NEW_PASSWORD_BAD" | "NEW_SALT_INVALID" | "NEW_SETTINGS_INVALID" => "Telegram didn't accept that password. Try a different one.".into(),
+        "EMAIL_INVALID" => "That email address isn't valid.".into(),
+        "CODE_INVALID" | "EMAIL_VERIFY_EXPIRED" => "That code isn't right. Check the email and try again.".into(),
+        "EMAIL_HASH_EXPIRED" => "That code has expired. Ask for a new one.".into(),
+        "USER_ID_INVALID" | "INPUT_USER_DEACTIVATED" => "That account can't be blocked.".into(),
         other => td::humanize_error(other),
     }
 }

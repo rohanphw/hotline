@@ -11,6 +11,7 @@ mod manage;
 mod motion;
 mod player;
 mod recorder;
+mod picker;
 mod settings;
 mod sidebar;
 mod updater;
@@ -274,6 +275,7 @@ pub struct Hotline {
     create: create::State,
     convo: convo::State,
     recorder: recorder::State,
+    picker: picker::State,
 
     // Preferences, settings and updates
     prefs: Prefs,
@@ -387,6 +389,7 @@ impl Hotline {
         let create = create::State::new(window, cx);
         let convo = convo::State::new(window, cx);
         let recorder = recorder::State::new(demo, window, cx);
+        let picker = picker::State::new(window, cx);
 
         // Look for a new version shortly after launch, then every few hours.
         if !demo || crate::update::has_test_feed() {
@@ -444,6 +447,7 @@ impl Hotline {
             create,
             convo,
             recorder,
+            picker,
             prefs,
             settings,
             updater: updater::State::default(),
@@ -584,6 +588,7 @@ impl Hotline {
         if self.store.auth != Auth::Ready {
             self.settings.open = false;
             self.settings.reset();
+            self.picker.reset();
             self.info.reset();
             self.manage.reset();
             self.create.reset();
@@ -1488,6 +1493,7 @@ impl Hotline {
         } else if self.viewer.take().is_some() || self.menu.take().is_some() {
             cx.notify();
         } else if self.minimize_call(cx) || self.minimize_group_call(cx) {
+        } else if self.close_picker(window, cx) {
         } else if self.create.open {
             self.close_create(cx);
         } else if self.convo_dismiss(cx) {
@@ -1497,7 +1503,7 @@ impl Hotline {
             // One screen back; closes the panel from its first screen.
             self.info_back(cx);
         } else if self.settings.open {
-            self.close_settings(cx);
+            self.settings_escape(cx);
         } else if self.reply_to.is_some() || self.editing.is_some() {
             self.cancel_compose_mode(cx);
         } else if self.results.is_some() || !self.search.read(cx).is_empty() {

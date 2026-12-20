@@ -1871,6 +1871,12 @@ impl Store {
         int(&file["id"]) as i32
     }
 
+    /// Note a file object met outside the message stream (a sticker in the
+    /// picker, say) so its download can be found later. Returns its id.
+    pub fn register_file(&mut self, file: &Value) -> i32 {
+        self.file_id(file)
+    }
+
     /// File of the small version of a `chatPhotoInfo`, for avatars.
     pub fn note_photo(&mut self, photo: &Value) -> Option<i32> {
         self.small_photo(photo)

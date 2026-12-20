@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 
 use crate::util::now;
 
+mod extra;
+
 const ME: i64 = 1;
 const STEP: i64 = 1_048_576;
 
@@ -26,6 +28,8 @@ struct State {
     history: Vec<(i64, Vec<Value>)>,
     /// Account settings: profile, notification scopes, privacy rules, sessions, cache size.
     account: Value,
+    /// State for the screens scripted in `extra`.
+    extra: Value,
     /// The call in progress: (id, user, outgoing, video, answered).
     call: Option<(i64, i64, bool, bool, bool)>,
     /// We are in the demo video chat; (muted, camera on).
@@ -418,6 +422,7 @@ impl Demo {
                 call: None,
                 video_chat: None,
                 next_call: 1,
+                extra: extra::new(),
             }),
         }
     }
@@ -495,6 +500,7 @@ impl Demo {
             out.push(json!({"@type": "updateUnreadChatCount", "chat_list": list, "total_count": 6, "unread_count": unread, "unread_unmuted_count": 2}));
         }
         out.push(json!({"@type": "updateUnreadMessageCount", "chat_list": {"@type": "chatListMain"}, "unread_count": 16, "unread_unmuted_count": 4}));
+        out.extend(extra::initial_updates());
         out.push(json!({"@type": "updateChatUnreadMentionCount", "chat_id": 20, "unread_mention_count": 1}));
         out.push(json!({"@type": "updateConnectionState", "state": {"@type": "connectionStateReady"}}));
         out.push(json!({"@type": "updateAuthorizationState", "authorization_state": {"@type": "authorizationStateReady"}}));
@@ -618,7 +624,7 @@ impl Demo {
                         json!({"@type": "messageDocument", "document": {"file_name": name, "document": {"id": 0, "size": 0}}, "caption": content["caption"]})
                     }
                     Some("inputMessageVoiceNote") | Some("inputMessageVideoNote") => crate::demo_ext::recorded(content, id),
-                    _ => text("Message"),
+                    _ => extra::media_sent(&mut state.extra, content).unwrap_or_else(|| text("Message")),
                 };
                 let mut new = message(id, chat_id, ME, now(), body);
                 // A comment keeps its place in its thread.
@@ -862,6 +868,9 @@ impl Demo {
                 (ok, vec![json!({"@type": "updateMessageContentOpened", "chat_id": chat_id, "message_id": message_id})])
             }
             _ => {
+                if let Some(answer) = extra::handle(&mut state, request) {
+                    return answer;
+                }
                 // The feature areas may read and extend the history meanwhile.
                 LENT_HISTORY.set(std::mem::take(&mut state.history));
                 let answer = crate::demo_ext::handle(request);

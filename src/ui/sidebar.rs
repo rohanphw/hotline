@@ -145,6 +145,13 @@ impl Hotline {
                                 this.select_list(key, cx);
                                 cx.notify();
                             }))
+                            // Right-click a folder to edit it.
+                            .when_some(match key { ListKey::Folder(id) => Some(id), _ => None }, |item, id| {
+                                item.on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |this, _: &MouseDownEvent, window, cx| this.edit_folder(Some(id), window, cx)),
+                                )
+                            })
                     })),
             )
             .child(

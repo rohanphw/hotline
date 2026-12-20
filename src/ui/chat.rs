@@ -292,6 +292,7 @@ impl Hotline {
             .child(self.render_composer(chat, window, cx))
             .children(floating)
             .children(self.render_recorder_overlay())
+            .children(self.render_picker(cx))
             .children(drop_target)
             .on_drag_move::<ExternalPaths>(cx.listener(move |this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
                 let inside = accepts_files && event.bounds.contains(&event.event.position);
@@ -601,7 +602,14 @@ impl Hotline {
                             .border_color(if focused { theme::hexa(0x4c8dff, 0.55) } else { theme::FIELD })
                             .text_size(px(14.5))
                             .line_height(px(20.))
-                            .child(self.composer.clone()),
+                            .flex()
+                            .items_end()
+                            .gap(px(6.))
+                            .child(div().flex_1().min_w_0().child(self.composer.clone()))
+                            // Stickers and GIFs; not while editing a message.
+                            .when(self.editing.is_none(), |field| {
+                                field.child(div().flex_none().h(px(20.)).flex().items_center().mr(px(-6.)).child(self.picker_button(cx)))
+                            }),
                     )
                     // Nothing typed: the button records a voice or video message.
                     .child(if empty && self.editing.is_none() {

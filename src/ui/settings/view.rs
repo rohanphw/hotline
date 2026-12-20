@@ -22,10 +22,11 @@ const BIO_LIMIT: usize = 70;
 const BIO_LIMIT_PREMIUM: usize = 140;
 
 /// Sections listed in the column: page, label, icon and the icon tile's color.
-const MENU: [(Page, &str, &str, u32); 6] = [
+const MENU: [(Page, &str, &str, u32); 7] = [
     (Page::General, "General", ic::GEAR, 0x8e8e93),
     (Page::Notifications, "Notifications", ic::BELL, 0xff453a),
     (Page::Privacy, "Privacy and Security", ic::LOCK, 0x30b0c7),
+    (Page::Folders, "Chat Folders", ic::FOLDER, 0x0a84ff),
     (Page::Devices, "Devices", ic::DEVICES, 0xff9f0a),
     (Page::Storage, "Data and Storage", ic::STORAGE, 0x34c759),
     (Page::Account, "Account", ic::USER, 0x5e5ce6),
@@ -36,7 +37,7 @@ const MENU: [(Page, &str, &str, u32); 6] = [
 // ---------------------------------------------------------------------------
 
 /// Rounded group of rows, separated by hairlines inset from the left.
-fn card(rows: Vec<AnyElement>) -> Div {
+pub(super) fn card(rows: Vec<AnyElement>) -> Div {
     let mut card = div().w_full().rounded(px(14.)).bg(theme::FIELD).flex().flex_col().overflow_hidden();
     for (ix, row) in rows.into_iter().enumerate() {
         if ix > 0 {
@@ -47,7 +48,7 @@ fn card(rows: Vec<AnyElement>) -> Div {
     card
 }
 
-fn row() -> Div {
+pub(super) fn row() -> Div {
     div().w_full().min_h(px(46.)).px(px(16.)).py(px(7.)).gap(px(12.)).flex().items_center()
 }
 
@@ -62,12 +63,12 @@ fn section_label(text: &'static str) -> Div {
         .child(text.to_uppercase())
 }
 
-fn footnote(text: impl Into<SharedString>) -> Div {
+pub(super) fn footnote(text: impl Into<SharedString>) -> Div {
     div().px(px(16.)).pt(px(8.)).text_size(px(12.)).line_height(px(17.)).text_color(theme::TEXT_FAINT).child(text.into())
 }
 
 /// A labelled card, optionally with an explanation underneath.
-fn section(label: Option<&'static str>, rows: Vec<AnyElement>, note: Option<SharedString>) -> AnyElement {
+pub(super) fn section(label: Option<&'static str>, rows: Vec<AnyElement>, note: Option<SharedString>) -> AnyElement {
     div()
         .w_full()
         .flex()
@@ -79,7 +80,7 @@ fn section(label: Option<&'static str>, rows: Vec<AnyElement>, note: Option<Shar
 }
 
 /// Title with an optional second line; takes the free width and truncates.
-fn titled(title: impl Into<SharedString>, subtitle: Option<SharedString>) -> Div {
+pub(super) fn titled(title: impl Into<SharedString>, subtitle: Option<SharedString>) -> Div {
     div()
         .flex_1()
         .min_w_0()
@@ -91,12 +92,12 @@ fn titled(title: impl Into<SharedString>, subtitle: Option<SharedString>) -> Div
         }))
 }
 
-fn value_text(text: impl Into<SharedString>) -> Div {
+pub(super) fn value_text(text: impl Into<SharedString>) -> Div {
     div().flex_none().text_color(theme::TEXT_DIM).child(text.into())
 }
 
 /// Small rounded-square icon on a solid color.
-fn icon_tile(glyph: &'static str, color: Rgba, size: f32) -> Div {
+pub(super) fn icon_tile(glyph: &'static str, color: Rgba, size: f32) -> Div {
     div()
         .size(px(size))
         .flex_none()
@@ -109,7 +110,7 @@ fn icon_tile(glyph: &'static str, color: Rgba, size: f32) -> Div {
 }
 
 /// Pill switch. `slide` carries a fresh id when the knob should animate into place.
-fn switch(on: bool, slide: Option<u64>) -> Div {
+pub(super) fn switch(on: bool, slide: Option<u64>) -> Div {
     const OFF: f32 = 2.;
     const ON: f32 = 18.;
     let (from, to) = if on { (OFF, ON) } else { (ON, OFF) };
@@ -135,7 +136,7 @@ fn switch(on: bool, slide: Option<u64>) -> Div {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Pill {
+pub(super) enum Pill {
     Accent,
     Neutral,
     Danger,
@@ -143,7 +144,7 @@ enum Pill {
 }
 
 /// Pill-shaped button. A disabled one is dimmed and ignores clicks.
-fn pill(
+pub(super) fn pill(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     kind: Pill,
@@ -181,7 +182,7 @@ fn pill(
 }
 
 /// Quiet line for "Loading…" and failures, with a retry for the latter.
-fn status_row(
+pub(super) fn status_row(
     id: impl Into<ElementId>,
     loading: bool,
     error: Option<SharedString>,
@@ -287,7 +288,7 @@ impl Hotline {
 
         let devices = self.settings.sessions.data.as_ref().map(|sessions| sessions.len().to_string());
         let rows = MENU.iter().enumerate().map(|(ix, &(target, label, glyph, color))| {
-            let selected = target == page;
+            let selected = target == page || Some(target) == page.parent();
             let value: Option<SharedString> = match target {
                 Page::General => Some(env!("CARGO_PKG_VERSION").into()),
                 Page::Devices => devices.clone().map(Into::into),
@@ -345,6 +346,10 @@ impl Hotline {
             Page::Devices => self.devices_page(cx),
             Page::Storage => self.storage_page(cx),
             Page::Account => self.account_page(cx),
+            Page::Blocked => self.blocked_page(cx),
+            Page::Password => self.password_page(cx),
+            Page::Folders => self.folders_page(cx),
+            Page::FolderEdit => self.folder_edit_page(cx),
         };
         let content = div()
             .w_full()
@@ -379,9 +384,16 @@ impl Hotline {
             .flex()
             .flex_col()
             .relative()
-            .child(drag_strip().h(px(46.)).flex().items_center().justify_center().child(
+            .child(drag_strip().h(px(46.)).relative().flex().items_center().justify_center().child(
                 div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(page.title()),
             ))
+            // Sub-pages get a way back to the page they came from.
+            .children(page.parent().map(|parent| {
+                div().absolute().top(px(5.)).left(px(10.)).child(
+                    icon_button("settings-back", "icons/chevron-left.svg", 36.)
+                        .on_click(cx.listener(move |this, _, _, cx| this.select_settings_page(parent, cx))),
+                )
+            }))
             .child(
                 div()
                     .id(("settings-scroll", page as usize))
@@ -728,11 +740,14 @@ impl Hotline {
             })
             .collect();
 
-        vec![section(
-            Some("Who can see or reach you"),
-            rows,
-            Some("Exceptions you set up for particular people or groups in another Telegram app are kept when you change a setting here.".into()),
-        )]
+        vec![
+            section(
+                Some("Who can see or reach you"),
+                rows,
+                Some("Exceptions you set up for particular people or groups in another Telegram app are kept when you change a setting here.".into()),
+            ),
+            self.security_links(cx),
+        ]
     }
 
     // -- devices ----------------------------------------------------------------

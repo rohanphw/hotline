@@ -3,7 +3,9 @@
 //! This file holds the state and the actions; `view` draws it and `model`
 //! holds the pure logic (request building, privacy-rule merging, parsing).
 
+mod folders;
 mod model;
+mod security;
 mod view;
 
 use std::{collections::HashSet, time::Duration};
@@ -27,6 +29,12 @@ enum Page {
     Devices,
     Storage,
     Account,
+    /// Sub-pages of Privacy and Security.
+    Blocked,
+    Password,
+    Folders,
+    /// Sub-page of Folders: one folder being created or edited.
+    FolderEdit,
 }
 
 impl Page {
@@ -39,6 +47,19 @@ impl Page {
             Page::Devices => "Devices",
             Page::Storage => "Data and Storage",
             Page::Account => "Account",
+            Page::Blocked => "Blocked Users",
+            Page::Password => "Two-Step Verification",
+            Page::Folders => "Chat Folders",
+            Page::FolderEdit => "Folder",
+        }
+    }
+
+    /// The page a sub-page is reached from.
+    fn parent(self) -> Option<Page> {
+        match self {
+            Page::Blocked | Page::Password => Some(Page::Privacy),
+            Page::FolderEdit => Some(Page::Folders),
+            _ => None,
         }
     }
 }
@@ -82,6 +103,7 @@ enum Confirm {
     AllSessions,
     ClearCache,
     LogOut,
+    Folder(i32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +150,8 @@ pub struct State {
     terminating_all: bool,
     storage: Fetch<Storage>,
     clearing: bool,
+    security: security::State,
+    folders: folders::State,
 
     confirm: Option<Confirm>,
     confirm_seq: u64,
@@ -179,6 +203,8 @@ impl State {
             terminating_all: false,
             storage: Fetch::default(),
             clearing: false,
+            security: security::State::new(window, cx),
+            folders: folders::State::new(window, cx),
             confirm: None,
             confirm_seq: 0,
             toggled: None,
@@ -206,6 +232,8 @@ impl State {
         self.terminating_all = false;
         self.storage = Fetch::default();
         self.clearing = false;
+        self.security.reset();
+        self.folders.reset();
         self.confirm = None;
         self.toggled = None;
     }
@@ -230,13 +258,27 @@ impl Hotline {
         self.close_manage_fully(cx);
         self.close_info(cx);
         self.settings.open = true;
+        self.close_password_form(cx);
+        self.clear_password_inputs(cx);
         self.settings.confirm = None;
         self.settings.toggled = None;
         self.load_settings_page(cx);
         cx.notify();
     }
 
+    /// Escape inside Settings: leave an open form, then a sub-page, then Settings.
+    pub(super) fn settings_escape(&mut self, cx: &mut Context<Self>) {
+        if self.close_password_form(cx) || self.close_folder_picker(cx) {
+            return;
+        }
+        match self.settings.page.parent() {
+            Some(parent) => self.select_settings_page(parent, cx),
+            None => self.close_settings(cx),
+        }
+    }
+
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.close_password_form(cx);
         self.settings.open = false;
         self.settings.confirm = None;
         cx.notify();
@@ -253,6 +295,7 @@ impl Hotline {
             cx.notify();
             return;
         }
+        self.close_password_form(cx);
         self.settings.page = page;
         self.load_settings_page(cx);
         cx.notify();
@@ -263,10 +306,16 @@ impl Hotline {
         match self.settings.page {
             Page::Profile => self.load_profile(cx),
             Page::Notifications => (0..model::SCOPES.len()).for_each(|ix| self.load_scope(ix, cx)),
-            Page::Privacy => (0..model::PRIVACY.len()).for_each(|ix| self.load_privacy(ix, cx)),
+            Page::Privacy => {
+                (0..model::PRIVACY.len()).for_each(|ix| self.load_privacy(ix, cx));
+                self.load_blocked(cx);
+                self.load_password_state(cx);
+            }
+            Page::Blocked => self.load_blocked(cx),
+            Page::Password => self.load_password_state(cx),
             Page::Devices => self.load_sessions(cx),
             Page::Storage => self.load_storage(cx),
-            Page::General | Page::Account => {}
+            Page::General | Page::Account | Page::Folders | Page::FolderEdit => {}
         }
     }
 
