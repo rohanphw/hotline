@@ -21,7 +21,10 @@ written in Rust.
   preserved when you edit a sent message.
 - **Premium.** Premium and verified badges, custom-emoji reactions and voice
   message transcription.
-- **True-black theme**, system notifications and keyboard navigation.
+- **Notifications done properly.** Banners for unmuted chats and mentions,
+  click to open the chat, cleared automatically once read, plus a Dock badge
+  with your unread count.
+- **True-black theme** and keyboard navigation.
 
 ## Install
 
