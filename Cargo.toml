@@ -1,0 +1,26 @@
+[package]
+name = "hotline"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, native Telegram client for macOS"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+async-channel = "2.5.0"
+base64 = "0.23.1"
+dirs = "7.0.0"
+futures = "0.3.34"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
+libc = "0.2.192"
+qrcode = { version = "0.15.0", default-features = false }
+serde_json = "1.0.157"
+unicode-segmentation = "1.14.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

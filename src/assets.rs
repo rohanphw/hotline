@@ -1,0 +1,82 @@
+//! Embedded icon set (24px grid, 2px rounded strokes). Rendered as masks and
+//! tinted with the element's text color.
+
+use std::borrow::Cow;
+
+use gpui::{AssetSource, SharedString};
+
+pub struct Assets;
+
+macro_rules! stroke {
+    ($body:literal) => {
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">"#,
+            $body,
+            "</svg>"
+        )
+    };
+}
+
+macro_rules! solid {
+    ($body:literal) => {
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="black">"#,
+            $body,
+            "</svg>"
+        )
+    };
+}
+
+fn icon(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "search" => stroke!(r#"<circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/>"#),
+        "send" => solid!(r#"<path d="M3.4 20.4 21.8 12.5a.55.55 0 0 0 0-1L3.4 3.6a.55.55 0 0 0-.75.66L4.9 11l9.1 1-9.1 1-2.25 6.74a.55.55 0 0 0 .75.66Z"/>"#),
+        "attach" => stroke!(r#"<path d="m21 11.5-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.9-8.9a3.7 3.7 0 0 1 5.2 5.2l-8.9 8.9a1.85 1.85 0 0 1-2.6-2.6l8.2-8.2"/>"#),
+        "check" => stroke!(r#"<path d="m5 12.5 4.5 4.5L19 7.5"/>"#),
+        "checks" => stroke!(r#"<path d="m1.5 12.5 4.5 4.5 9.5-9.5"/><path d="m11.5 16 1 1 9.5-9.5"/>"#),
+        "clock" => stroke!(r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#),
+        "alert" => stroke!(r#"<circle cx="12" cy="12" r="9"/><path d="M12 7.5v5"/><path d="M12 16.2v.3"/>"#),
+        "pin" => solid!(r#"<path d="M14.6 2.6a1 1 0 0 1 1.4 0l5.4 5.4a1 1 0 0 1 0 1.4l-.9.9a1 1 0 0 1-1.1.2l-.8-.3-3.3 3.3.5 3a1 1 0 0 1-.3.9l-.9.9a1 1 0 0 1-1.4 0L9.6 14.7l-5.2 5.2a.7.7 0 0 1-1-1l5.200-5.2-3.6-3.6a1 1 0 0 1 0-1.400l.9-.9a1 1 0 0 1 .9-.3l3 .5 3.3-3.3-.3-.8a1 1 0 0 1 .2-1.100Z"/>"#),
+        "mute" => stroke!(r#"<path d="M11 5 6.5 9H3v6h3.5L11 19Z"/><path d="m16 9.500 5 5"/><path d="m21 9.500-5 5"/>"#),
+        "play" => solid!(r#"<path d="M8 5.200v13.600a.8.8 0 0 0 1.220.680l10.900-6.800a.8.8 0 0 0 0-1.360L9.220 4.520A.8.8 0 0 0 8 5.200Z"/>"#),
+        "file" => stroke!(r#"<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/>"#),
+        "download" => stroke!(r#"<path d="M12 4v11"/><path d="m7 11 5 5 5-5"/><path d="M5 20h14"/>"#),
+        "reply" => stroke!(r#"<path d="m9 7-5 5 5 5"/><path d="M4 12h9a7 7 0 0 1 7 7"/>"#),
+        "close" => stroke!(r#"<path d="m6 6 12 12"/><path d="M18 6 6 18"/>"#),
+        "edit" => stroke!(r#"<path d="M4 20h4L19 9l-4-4L4 16Z"/><path d="m13.500 6.500 4 4"/>"#),
+        "copy" => stroke!(r#"<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>"#),
+        "trash" => stroke!(r#"<path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/>"#),
+        "phone" => stroke!(r#"<path d="M5 4h4l2 5-2.500 1.500a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2Z"/>"#),
+        "mic" => stroke!(r#"<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/>"#),
+        "music" => stroke!(r#"<path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/>"#),
+        "location" => stroke!(r#"<path d="M12 21s7-6.200 7-11.500a7 7 0 0 0-14 0C5 14.800 12 21 12 21Z"/><circle cx="12" cy="9.500" r="2.500"/>"#),
+        "user" => stroke!(r#"<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>"#),
+        "chevron-down" => stroke!(r#"<path d="m6 9 6 6 6-6"/>"#),
+        "archive" => stroke!(r#"<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/>"#),
+        "eye" => stroke!(r#"<path d="M2 12s3.600-7 10-7 10 7 10 7-3.600 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>"#),
+        "forward" => stroke!(r#"<path d="m15 7 5 5-5 5"/><path d="M20 12h-9a7 7 0 0 0-7 7"/>"#),
+        "megaphone" => stroke!(r#"<path d="M4 10v4a1 1 0 0 0 1 1h2l8 4V5L7 9H5a1 1 0 0 0-1 1Z"/><path d="M18.500 9a4 4 0 0 1 0 6"/>"#),
+        "group" => stroke!(r#"<circle cx="9" cy="8" r="3.500"/><path d="M2.500 20a6.500 6.500 0 0 1 13 0"/><path d="M16 4.700a3.500 3.500 0 0 1 0 6.600"/><path d="M18 14.500a6.500 6.500 0 0 1 3.500 5.500"/>"#),
+        "bot" => stroke!(r#"<rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 8V4"/><circle cx="9" cy="14" r="1"/><circle cx="15" cy="14" r="1"/>"#),
+        "lock" => stroke!(r#"<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>"#),
+        "bolt" => solid!(r#"<path d="M13.600 2.200 4.300 13.400a.6.6 0 0 0 .46.980H11l-1.100 7.200a.4.4 0 0 0 .7.320l9.300-11.200a.6.6 0 0 0-.46-.980H13l1.300-7.200a.4.4 0 0 0-.7-.320Z"/>"#),
+        "unread" => stroke!(r#"<path d="M4 6h16v11H9l-5 4Z"/><circle cx="19" cy="6" r="2.500" fill="black"/>"#),
+        "chats" => solid!(r#"<path d="M12 3C6.480 3 2 6.800 2 11.500c0 2.500 1.280 4.740 3.300 6.290-.130 1.130-.600 2.330-1.500 3.210a.5.5 0 0 0 .380.850c2.050-.100 3.720-.850 4.900-1.650.920.200 1.900.300 2.920.300 5.520 0 10-3.800 10-8.500S17.520 3 12 3Z"/>"#),
+        "folder" => solid!(r#"<path d="M4.500 4A2.500 2.500 0 0 0 2 6.500v11A2.500 2.500 0 0 0 4.500 20h15a2.500 2.500 0 0 0 2.500-2.500v-8A2.500 2.500 0 0 0 19.500 7h-6.670a1 1 0 0 1-.700-.290l-1.500-1.500A2.500 2.500 0 0 0 8.830 4Z"/>"#),
+        "star" => solid!(r#"<path d="M12 2.600c.400 0 .760.230.930.600l2.380 5.080 5.480.700a1.020 1.020 0 0 1 .570 1.750l-4.040 3.830 1.040 5.530a1.020 1.020 0 0 1-1.500 1.080L12 18.500l-4.860 2.670a1.020 1.020 0 0 1-1.500-1.080l1.040-5.530-4.040-3.830a1.020 1.020 0 0 1 .570-1.750l5.480-.700L11.070 3.200c.170-.370.530-.600.930-.600Z"/>"#),
+        "verified" => solid!(r#"<path fill-rule="evenodd" d="M12 1.800l2.400 1.900 3.060-.160.800 2.960 2.560 1.680-1.100 2.860 1.100 2.860-2.560 1.680-.800 2.960-3.060-.160L12 22.200l-2.400-1.820-3.060.160-.800-2.960-2.560-1.680 1.100-2.860-1.100-2.860 2.560-1.680.800-2.960 3.060.160ZM16.300 9.700a.9.9 0 0 0-1.300-1.250l-4.100 4.250-1.900-1.900a.9.9 0 1 0-1.270 1.270l2.550 2.550a.9.9 0 0 0 1.280-.010Z"/>"#),
+        "text" => stroke!(r#"<path d="M4 7V5h12v2"/><path d="M10 5v14"/><path d="M7.500 19h5"/><path d="M15 14h6"/><path d="M18 14v5"/>"#),
+        _ => return None,
+    })
+}
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        let name = path.strip_prefix("icons/").and_then(|p| p.strip_suffix(".svg"));
+        Ok(name.and_then(icon).map(|svg| Cow::Borrowed(svg.as_bytes())))
+    }
+
+    fn list(&self, _path: &str) -> anyhow::Result<Vec<SharedString>> {
+        Ok(Vec::new())
+    }
+}

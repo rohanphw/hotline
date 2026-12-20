@@ -1,0 +1,41 @@
+#!/bin/bash
+# Build Hotline and assemble a self-contained macOS app bundle.
+#   scripts/bundle.sh            release build -> dist/Hotline.app
+#   scripts/bundle.sh debug      debug build   -> dist/Hotline.app
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+profile="${1:-release}"
+if [ "$profile" = "release" ]; then cargo build --release; else cargo build; fi
+
+app="dist/Hotline.app"
+version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "target/$profile/hotline" "$app/Contents/MacOS/Hotline"
+cp assets/Hotline.icns "$app/Contents/Resources/Hotline.icns"
+
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Hotline</string>
+  <key>CFBundleDisplayName</key><string>Hotline</string>
+  <key>CFBundleIdentifier</key><string>app.hotline.mac</string>
+  <key>CFBundleExecutable</key><string>Hotline</string>
+  <key>CFBundleIconFile</key><string>Hotline</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>${version}</string>
+  <key>CFBundleVersion</key><string>${version}</string>
+  <key>LSMinimumSystemVersion</key><string>12.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.social-networking</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+</dict>
+</plist>
+PLIST
+
+# Ad-hoc signature for local runs; scripts/package.sh re-signs for distribution.
+codesign --force --sign - "$app" >/dev/null 2>&1 || true
+echo "Built $app"

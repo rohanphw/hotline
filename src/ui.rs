@@ -1,0 +1,1122 @@
+//! Root view: owns all state, pumps TDLib updates, and routes user intent.
+
+mod auth;
+mod chat;
+mod sidebar;
+mod widgets;
+
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use gpui::{
+    App, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable, KeyBinding,
+    PathPromptOptions, Pixels, Point, ScrollStrategy, SharedString, Subscription,
+    SystemNotification, UniformListScrollHandle, Window, actions, div, prelude::*,
+};
+use serde_json::{Value, json};
+
+use crate::{
+    input::{InputEvent, TextInput},
+    store::{Auth, Changes, ListKey, Store},
+    td::{self, Td},
+    theme,
+    util,
+};
+
+actions!(hotline, [Quit, FocusSearch, NextChat, PreviousChat, Dismiss, HideApp, Minimize, LogOut]);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-h", HideApp, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("cmd-k", FocusSearch, None),
+        KeyBinding::new("alt-down", NextChat, None),
+        KeyBinding::new("alt-up", PreviousChat, None),
+        KeyBinding::new("ctrl-tab", NextChat, None),
+        KeyBinding::new("ctrl-shift-tab", PreviousChat, None),
+        KeyBinding::new("escape", Dismiss, None),
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+pub struct Config {
+    pub api_id: i64,
+    pub api_hash: String,
+}
+
+fn data_dir() -> PathBuf {
+    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join(theme::APP_NAME)
+}
+
+impl Config {
+    /// App key compiled in at build time, if the build had one.
+    fn embedded() -> Option<Config> {
+        let api_id = option_env!("HOTLINE_EMBEDDED_API_ID")?.parse().ok()?;
+        let api_hash = option_env!("HOTLINE_EMBEDDED_API_HASH")?.to_string();
+        Some(Config { api_id, api_hash })
+    }
+
+    fn load() -> Option<Config> {
+        if let Some(config) = Self::embedded() {
+            return Some(config);
+        }
+        if let (Ok(id), Ok(hash)) = (std::env::var("TG_API_ID"), std::env::var("TG_API_HASH")) {
+            if let Ok(api_id) = id.trim().parse() {
+                return Some(Config { api_id, api_hash: hash.trim().to_string() });
+            }
+        }
+        let text = std::fs::read_to_string(data_dir().join("config.json")).ok()?;
+        let value: Value = serde_json::from_str(&text).ok()?;
+        let api_id = value["api_id"].as_i64().filter(|id| *id > 0)?;
+        let api_hash = value["api_hash"].as_str().filter(|h| !h.is_empty())?.to_string();
+        Some(Config { api_id, api_hash })
+    }
+
+    fn save(&self) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = data_dir();
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("config.json");
+        std::fs::write(&path, json!({"api_id": self.api_id, "api_hash": self.api_hash}).to_string())?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// View state
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum MenuTarget {
+    Message(i64),
+    Chat(i64),
+}
+
+#[derive(Clone, Copy)]
+pub struct Menu {
+    pub position: Point<Pixels>,
+    pub target: MenuTarget,
+}
+
+pub struct Hotline {
+    store: Store,
+    config: Option<Config>,
+    demo: bool,
+    focus: FocusHandle,
+
+    // Login
+    api_id: Entity<TextInput>,
+    api_hash: Entity<TextInput>,
+    phone: Entity<TextInput>,
+    code: Entity<TextInput>,
+    password: Entity<TextInput>,
+    email: Entity<TextInput>,
+    first_name: Entity<TextInput>,
+    last_name: Entity<TextInput>,
+    auth_error: Option<SharedString>,
+    auth_note: Option<SharedString>,
+    auth_busy: bool,
+    /// Show the phone-number form even though TDLib is waiting for a QR scan or code.
+    use_phone: bool,
+    /// Resetting the cloud password with an emailed recovery code.
+    recovering: bool,
+    focused_auth: Option<(Auth, bool, bool)>,
+
+    // Sidebar
+    search: Entity<TextInput>,
+    list_key: ListKey,
+    results: Option<Vec<i64>>,
+    search_seq: u64,
+    chats_scroll: UniformListScrollHandle,
+    loading_lists: HashSet<ListKey>,
+    exhausted_lists: HashSet<ListKey>,
+
+    // Chat
+    composer: Entity<TextInput>,
+    reply_to: Option<i64>,
+    editing: Option<i64>,
+    at_bottom: bool,
+    last_typing_sent: Option<Instant>,
+    typing_timer: bool,
+    /// Files to hand to the system once their download finishes.
+    open_when_ready: HashSet<i32>,
+
+    // Overlays
+    notice: Option<SharedString>,
+    notice_seq: u64,
+    menu: Option<Menu>,
+    viewer: Option<SharedString>,
+    drop_hover: bool,
+
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for Hotline {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Hotline {
+    pub fn new(demo: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (td, updates) = if demo { Td::start_demo() } else { Td::start() };
+        Self::pump(updates, cx);
+
+        let input = |cx: &mut Context<Self>, placeholder: &'static str| {
+            cx.new(|cx| TextInput::new(cx, placeholder))
+        };
+        let api_id = input(cx, "API ID");
+        let api_hash = input(cx, "API hash");
+        let phone = input(cx, "+1 555 010 1234");
+        let code = input(cx, "Code");
+        let password = cx.new(|cx| TextInput::new(cx, "Password").masked());
+        let email = input(cx, "you@example.com");
+        let first_name = input(cx, "First name");
+        let last_name = input(cx, "Last name (optional)");
+        let search = input(cx, "Search");
+        let composer = cx.new(|cx| TextInput::new(cx, "Message").multiline(10).markdown());
+
+        let mut subscriptions = Vec::new();
+        for entity in [&api_id, &api_hash, &phone, &code, &password, &email, &first_name, &last_name] {
+            subscriptions.push(cx.subscribe_in(entity, window, |this, _, event, window, cx| {
+                match event {
+                    InputEvent::Submit => this.submit_auth(window, cx),
+                    InputEvent::Changed => {
+                        if this.auth_error.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                }
+            }));
+        }
+        subscriptions.push(cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
+            InputEvent::Changed => this.run_search(cx),
+            InputEvent::Submit => this.open_first_result(window, cx),
+            InputEvent::Escape => this.dismiss(window, cx),
+            InputEvent::UpWhenEmpty => {}
+        }));
+        subscriptions.push(cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
+            InputEvent::Changed => this.composer_changed(cx),
+            InputEvent::Submit => this.send(window, cx),
+            InputEvent::Escape => this.dismiss(window, cx),
+            InputEvent::UpWhenEmpty => this.edit_last_message(window, cx),
+        }));
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.store.mark_open_chat_read();
+                cx.notify();
+            }
+        }));
+
+        Hotline {
+            store: Store::new(td),
+            config: Config::load(),
+            demo,
+            focus: cx.focus_handle(),
+            api_id,
+            api_hash,
+            phone,
+            code,
+            password,
+            email,
+            first_name,
+            last_name,
+            auth_error: None,
+            auth_note: None,
+            auth_busy: false,
+            use_phone: false,
+            recovering: false,
+            focused_auth: None,
+            search,
+            list_key: ListKey::Main,
+            results: None,
+            search_seq: 0,
+            chats_scroll: UniformListScrollHandle::new(),
+            loading_lists: HashSet::new(),
+            exhausted_lists: HashSet::new(),
+            composer,
+            reply_to: None,
+            editing: None,
+            at_bottom: true,
+            last_typing_sent: None,
+            typing_timer: false,
+            open_when_ready: HashSet::new(),
+            notice: None,
+            notice_seq: 0,
+            menu: None,
+            viewer: None,
+            drop_hover: false,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Drain TDLib updates in batches so a burst costs one repaint, not hundreds.
+    fn pump(updates: async_channel::Receiver<Value>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            while let Ok(first) = updates.recv().await {
+                let mut batch = vec![first];
+                while batch.len() < 1024 {
+                    match updates.try_recv() {
+                        Ok(update) => batch.push(update),
+                        Err(_) => break,
+                    }
+                }
+                if this.update(cx, |this, cx| this.apply_updates(batch, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn apply_updates(&mut self, batch: Vec<Value>, cx: &mut Context<Self>) {
+        let auth_before = self.store.auth.clone();
+        let mut changes = Changes::default();
+        let mut repaint = false;
+        for update in &batch {
+            changes.repaint = false;
+            self.store.apply(update, &mut changes);
+            repaint |= changes.repaint;
+        }
+
+        if self.store.auth != auth_before {
+            self.auth_changed(&auth_before, cx);
+        }
+        if changes.typing {
+            self.schedule_typing_expiry(cx);
+        }
+        self.fetch_custom_emoji(cx);
+        for (chat_id, title, body) in changes.notify.drain(..) {
+            cx.show_system_notification(SystemNotification {
+                tag: format!("chat-{chat_id}").into(),
+                title,
+                body,
+                actions: Vec::new(),
+            });
+        }
+        if !self.open_when_ready.is_empty() {
+            let ready: Vec<i32> = self
+                .open_when_ready
+                .iter()
+                .copied()
+                .filter(|id| self.store.file_path(*id).is_some())
+                .collect();
+            for id in ready {
+                self.open_when_ready.remove(&id);
+                if let Some(path) = self.store.file_path(id) {
+                    cx.open_with_system(std::path::Path::new(path.as_ref()));
+                }
+            }
+        }
+        if repaint {
+            cx.notify();
+        }
+    }
+
+    fn auth_changed(&mut self, before: &Auth, cx: &mut Context<Self>) {
+        self.auth_busy = false;
+        // A refreshed QR link or re-sent code is the same step: keep the
+        // user's place. Only a real step change resets the form.
+        if std::mem::discriminant(before) != std::mem::discriminant(&self.store.auth) {
+            self.use_phone = false;
+            self.recovering = false;
+            self.auth_note = None;
+            self.code.update(cx, |input, cx| input.clear(cx));
+        }
+        match &self.store.auth {
+            Auth::WaitParameters => {
+                if self.config.is_some() {
+                    self.send_parameters(cx);
+                }
+            }
+            Auth::Ready => {
+                self.auth_error = None;
+                self.password.update(cx, |input, cx| input.clear(cx));
+                self.code.update(cx, |input, cx| input.clear(cx));
+                self.load_more_chats(ListKey::Main, cx);
+            }
+            Auth::Closed => {
+                // Logged out: start a fresh TDLib instance at the login screen.
+                if !self.demo {
+                    let (td, updates) = Td::start();
+                    self.store = Store::new(td);
+                    self.results = None;
+                    self.loading_lists.clear();
+                    self.exhausted_lists.clear();
+                    Self::pump(updates, cx);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn send_parameters(&mut self, cx: &mut Context<Self>) {
+        let Some(config) = self.config.clone() else { return };
+        let dir = data_dir();
+        self.auth_request(
+            json!({
+                "@type": "setTdlibParameters",
+                "use_test_dc": false,
+                "database_directory": dir.join("tdlib").to_string_lossy(),
+                "files_directory": dir.join("files").to_string_lossy(),
+                "database_encryption_key": "",
+                "use_file_database": true,
+                "use_chat_info_database": true,
+                "use_message_database": true,
+                "use_secret_chats": false,
+                "api_id": config.api_id,
+                "api_hash": config.api_hash,
+                "system_language_code": "en",
+                "device_model": "Mac",
+                "system_version": "macOS",
+                "application_version": env!("CARGO_PKG_VERSION"),
+            }),
+            cx,
+        );
+    }
+
+    /// Run a login-flow request, surfacing any error on the login screen.
+    fn auth_request(&mut self, request: Value, cx: &mut Context<Self>) {
+        self.auth_busy = true;
+        self.auth_error = None;
+        let response = self.store.td.request(request);
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.auth_busy = false;
+                    this.auth_error = Some(error.to_string().into());
+                    // Bad API credentials: forget them and restart TDLib so the
+                    // setup screen can collect a working pair.
+                    if error.message.contains("API_ID") || error.message.contains("api_id") {
+                        this.config = None;
+                        let _ = std::fs::remove_file(data_dir().join("config.json"));
+                        this.store.td.send(json!({"@type": "close"}));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Fire a request whose failure should be shown but is otherwise ignorable.
+    fn request_logged(&self, request: Value, cx: &mut Context<Self>) {
+        let response = self.store.td.request(request);
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = response.await {
+                this.update(cx, |this, cx| this.show_notice(error.to_string(), cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Briefly show a message at the top of the chat (errors, confirmations).
+    fn show_notice(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.notice_seq += 1;
+        let seq = self.notice_seq;
+        self.notice = Some(text.into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            this.update(cx, |this, cx| {
+                if this.notice_seq == seq {
+                    this.notice = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Load artwork for custom-emoji reactions seen in recent messages.
+    fn fetch_custom_emoji(&mut self, cx: &mut Context<Self>) {
+        let ids = self.store.take_wanted_custom_emoji();
+        if ids.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+        let response = self.store.td.request(json!({"@type": "getCustomEmojiStickers", "custom_emoji_ids": ids}));
+        cx.spawn(async move |this, cx| {
+            if let Ok(stickers) = response.await {
+                this.update(cx, |this, cx| {
+                    this.store.note_custom_emoji(&stickers);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Ask Telegram to transcribe a voice message (a Premium feature).
+    fn transcribe(&mut self, message_id: i64, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.store.open.as_ref().map(|o| o.chat_id) else { return };
+        let response = self.store.td.request(json!({
+            "@type": "recognizeSpeech", "chat_id": chat_id, "message_id": message_id,
+        }));
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = response.await {
+                this.update(cx, |this, cx| {
+                    let text = if error.message.contains("PREMIUM") || error.code == 400 {
+                        "Voice transcription needs Telegram Premium.".to_string()
+                    } else {
+                        error.to_string()
+                    };
+                    this.show_notice(text, cx);
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    // -- chat lists ---------------------------------------------------------
+
+    fn load_more_chats(&mut self, key: ListKey, cx: &mut Context<Self>) {
+        if self.exhausted_lists.contains(&key) || !self.loading_lists.insert(key) {
+            return;
+        }
+        let response = self
+            .store
+            .td
+            .request(json!({"@type": "loadChats", "chat_list": key.to_json(), "limit": 60}));
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                this.loading_lists.remove(&key);
+                // TDLib answers 404 once every chat in the list is loaded.
+                if result.is_err() {
+                    this.exhausted_lists.insert(key);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn select_list(&mut self, key: ListKey, cx: &mut Context<Self>) {
+        if self.list_key != key {
+            self.list_key = key;
+            self.chats_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            self.load_more_chats(key, cx);
+            cx.notify();
+        }
+    }
+
+    /// Chat ids currently shown in the sidebar (search results or the list).
+    fn visible_chats(&mut self) -> Vec<i64> {
+        match &self.results {
+            Some(results) => results.clone(),
+            None => self.store.chat_list(self.list_key).to_vec(),
+        }
+    }
+
+    fn run_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).text().trim().to_string();
+        self.search_seq += 1;
+        let seq = self.search_seq;
+        if query.is_empty() {
+            self.results = None;
+            cx.notify();
+            return;
+        }
+        self.chats_scroll.scroll_to_item(0, ScrollStrategy::Top);
+
+        // Local results are instant; server and public results stream in after.
+        let requests = [
+            json!({"@type": "searchChats", "query": query, "limit": 30}),
+            json!({"@type": "searchChatsOnServer", "query": query, "limit": 30}),
+            json!({"@type": "searchPublicChats", "query": query}),
+        ];
+        self.results.get_or_insert_with(Vec::new);
+        let mut first = true;
+        for request in requests {
+            let response = self.store.td.request(request);
+            let replace = first;
+            first = false;
+            cx.spawn(async move |this, cx| {
+                let Ok(value) = response.await else { return };
+                this.update(cx, |this, cx| {
+                    if this.search_seq != seq {
+                        return;
+                    }
+                    let ids = value["chat_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64);
+                    let results = this.results.get_or_insert_with(Vec::new);
+                    if replace {
+                        results.clear();
+                    }
+                    for id in ids {
+                        if !results.contains(&id) {
+                            results.push(id);
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.search_seq += 1;
+        self.results = None;
+        self.search.update(cx, |input, cx| input.clear(cx));
+    }
+
+    fn open_first_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(chat_id) = self.visible_chats().first().copied() {
+            self.select_chat(chat_id, window, cx);
+        }
+    }
+
+    fn step_chat(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let chats = self.visible_chats();
+        if chats.is_empty() {
+            return;
+        }
+        let current = self.store.open.as_ref().and_then(|o| chats.iter().position(|id| *id == o.chat_id));
+        let next = match current {
+            Some(ix) => (ix as isize + delta).clamp(0, chats.len() as isize - 1) as usize,
+            None => 0,
+        };
+        self.chats_scroll.scroll_to_item(next, ScrollStrategy::Center);
+        self.select_chat(chats[next], window, cx);
+    }
+
+    // -- open chat ----------------------------------------------------------
+
+    fn select_chat(&mut self, chat_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        if self.store.open.as_ref().is_some_and(|o| o.chat_id == chat_id) {
+            window.focus(&self.composer.focus_handle(cx), cx);
+            cx.notify();
+            return;
+        }
+        self.save_draft(cx);
+        if !self.store.chats.contains_key(&chat_id) {
+            return;
+        }
+        self.store.open_chat(chat_id);
+        self.reply_to = None;
+        self.editing = None;
+        self.at_bottom = true;
+
+        let draft = self.store.chats.get(&chat_id).map(|c| c.draft.clone()).unwrap_or_default();
+        let placeholder = if self.store.chats.get(&chat_id).is_some_and(|c| c.is_channel()) {
+            "Broadcast"
+        } else {
+            "Message"
+        };
+        self.composer.update(cx, |input, cx| {
+            input.set_text(draft, cx);
+            input.set_placeholder(placeholder, cx);
+        });
+
+        // Notify on scroll so we can page in history and toggle the jump button.
+        if let Some(open) = &self.store.open {
+            let this = cx.weak_entity();
+            open.list.set_scroll_handler(move |event, _window, cx| {
+                let near_top = event.visible_range.start < 12;
+                let at_bottom = event.is_following_tail || event.visible_range.end + 1 >= event.count;
+                this.update(cx, |this, cx| {
+                    if near_top {
+                        this.load_history(cx);
+                    }
+                    if this.at_bottom != at_bottom {
+                        this.at_bottom = at_bottom;
+                        if at_bottom {
+                            this.store.mark_open_chat_read();
+                        }
+                        cx.notify();
+                    }
+                })
+                .ok();
+            });
+        }
+
+        self.load_history(cx);
+        window.focus(&self.composer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn close_chat(&mut self, cx: &mut Context<Self>) {
+        self.save_draft(cx);
+        self.store.close_chat();
+        self.reply_to = None;
+        self.editing = None;
+        self.composer.update(cx, |input, cx| input.clear(cx));
+        cx.notify();
+    }
+
+    fn save_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = &self.store.open else { return };
+        if self.editing.is_some() {
+            return;
+        }
+        let chat_id = open.chat_id;
+        let text = self.composer.read(cx).text().trim().to_string();
+        let existing = self.store.chats.get(&chat_id).map(|c| c.draft.to_string()).unwrap_or_default();
+        if text == existing {
+            return;
+        }
+        let draft = if text.is_empty() {
+            Value::Null
+        } else {
+            json!({
+                "@type": "draftMessage",
+                "date": util::now(),
+                "content": {
+                    "@type": "draftMessageContentText",
+                    "text": {"@type": "formattedText", "text": text},
+                },
+            })
+        };
+        self.request_logged(
+            json!({"@type": "setChatDraftMessage", "chat_id": chat_id, "draft_message": draft}),
+            cx,
+        );
+    }
+
+    fn load_history(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.store.open.as_mut() else { return };
+        if open.loading_older || open.reached_top {
+            return;
+        }
+        open.loading_older = true;
+        let chat_id = open.chat_id;
+        let from = open.messages.first().map(|m| m.id).unwrap_or(0);
+        let response = self.store.td.request(json!({
+            "@type": "getChatHistory", "chat_id": chat_id, "from_message_id": from,
+            "offset": 0, "limit": 50, "only_local": false,
+        }));
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                let page = result.unwrap_or(Value::Null);
+                let returned = page["messages"].as_array().map(|m| m.len()).unwrap_or(0);
+                this.store.merge_history(chat_id, &page);
+                this.fetch_custom_emoji(cx);
+                let Some(open) = this.store.open.as_mut().filter(|o| o.chat_id == chat_id) else {
+                    return;
+                };
+                open.loading_older = false;
+                if returned == 0 {
+                    open.reached_top = true;
+                }
+                // TDLib may return a short first page from cache; keep going
+                // until the viewport is comfortably full.
+                let needs_more = !open.reached_top && open.messages.len() < 40;
+                if needs_more {
+                    this.load_history(cx);
+                }
+                if this.at_bottom && window_is_active(cx) {
+                    this.store.mark_open_chat_read();
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = &self.store.open {
+            open.list.scroll_to_end();
+        }
+        self.at_bottom = true;
+        self.store.mark_open_chat_read();
+        cx.notify();
+    }
+
+    // -- composing ----------------------------------------------------------
+
+    fn composer_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = &self.store.open else { return };
+        if self.composer.read(cx).is_empty() || self.editing.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        if self.last_typing_sent.is_some_and(|at| now.duration_since(at) < Duration::from_secs(4)) {
+            return;
+        }
+        self.last_typing_sent = Some(now);
+        self.store.td.send(json!({
+            "@type": "sendChatAction", "chat_id": open.chat_id,
+            "action": {"@type": "chatActionTyping"},
+        }));
+    }
+
+    fn send(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.store.open.as_ref().map(|o| o.chat_id) else { return };
+        let raw = self.composer.read(cx).text().trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let content = json!({
+            "@type": "inputMessageText",
+            "text": format_outgoing(&raw),
+            "clear_draft": true,
+        });
+
+        if let Some(message_id) = self.editing.take() {
+            self.request_logged(
+                json!({
+                    "@type": "editMessageText", "chat_id": chat_id, "message_id": message_id,
+                    "input_message_content": content,
+                }),
+                cx,
+            );
+        } else {
+            let mut request = json!({
+                "@type": "sendMessage", "chat_id": chat_id, "input_message_content": content,
+            });
+            if let Some(reply) = self.reply_to.take() {
+                request["reply_to"] = json!({"@type": "inputMessageReplyToMessage", "message_id": reply});
+            }
+            self.request_logged(request, cx);
+            self.scroll_to_bottom(cx);
+        }
+        self.last_typing_sent = None;
+        self.composer.update(cx, |input, cx| input.clear(cx));
+        cx.notify();
+    }
+
+    fn send_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.store.open.as_ref().map(|o| o.chat_id) else { return };
+        let mut caption = self.composer.read(cx).text().trim().to_string();
+        for path in paths.into_iter().filter(|p| p.is_file()) {
+            let file = json!({"@type": "inputFileLocal", "path": path.to_string_lossy()});
+            let text = json!({"@type": "formattedText", "text": std::mem::take(&mut caption)});
+            let extension = util::extension(&path.to_string_lossy());
+            let content = if matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp" | "heic") {
+                json!({"@type": "inputMessagePhoto", "photo": file, "caption": text})
+            } else {
+                json!({"@type": "inputMessageDocument", "document": file, "caption": text})
+            };
+            let mut request = json!({
+                "@type": "sendMessage", "chat_id": chat_id, "input_message_content": content,
+            });
+            if let Some(reply) = self.reply_to.take() {
+                request["reply_to"] = json!({"@type": "inputMessageReplyToMessage", "message_id": reply});
+            }
+            self.request_logged(request, cx);
+        }
+        self.composer.update(cx, |input, cx| input.clear(cx));
+        self.scroll_to_bottom(cx);
+    }
+
+    fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Send".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = paths.await {
+                this.update(cx, |this, cx| this.send_files(paths, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn dropped(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
+        self.drop_hover = false;
+        self.send_files(paths.paths().to_vec(), cx);
+    }
+
+    // -- message actions ----------------------------------------------------
+
+    fn start_reply(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.editing = None;
+        self.reply_to = Some(message_id);
+        window.focus(&self.composer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn start_edit(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let Some(message) = self.store.find_message(message_id) else { return };
+        let text = message.markdown_source();
+        self.reply_to = None;
+        self.editing = Some(message_id);
+        self.composer.update(cx, |input, cx| input.set_text(text, cx));
+        window.focus(&self.composer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn edit_last_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let last = self.store.open.as_ref().and_then(|open| {
+            open.messages.iter().rev().find(|m| m.outgoing && m.is_text()).map(|m| m.id)
+        });
+        if let Some(message_id) = last {
+            self.start_edit(message_id, window, cx);
+        }
+    }
+
+    fn cancel_compose_mode(&mut self, cx: &mut Context<Self>) {
+        if self.editing.take().is_some() {
+            self.composer.update(cx, |input, cx| input.clear(cx));
+        }
+        self.reply_to = None;
+        cx.notify();
+    }
+
+    fn copy_message(&mut self, message_id: i64, cx: &mut Context<Self>) {
+        self.menu = None;
+        if let Some(message) = self.store.find_message(message_id) {
+            cx.write_to_clipboard(ClipboardItem::new_string(message.copy_text().to_string()));
+        }
+        cx.notify();
+    }
+
+    fn delete_message(&mut self, message_id: i64, cx: &mut Context<Self>) {
+        self.menu = None;
+        let Some(chat_id) = self.store.open.as_ref().map(|o| o.chat_id) else { return };
+        self.request_logged(
+            json!({
+                "@type": "deleteMessages", "chat_id": chat_id,
+                "message_ids": [message_id], "revoke": true,
+            }),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn react(&mut self, message_id: i64, emoji: SharedString, cx: &mut Context<Self>) {
+        self.menu = None;
+        let Some(chat_id) = self.store.open.as_ref().map(|o| o.chat_id) else { return };
+        let chosen = self
+            .store
+            .find_message(message_id)
+            .is_some_and(|m| m.reactions.iter().any(|r| r.chosen && r.emoji == emoji));
+        let kind = if chosen { "removeMessageReaction" } else { "addMessageReaction" };
+        let mut request = json!({
+            "@type": kind, "chat_id": chat_id, "message_id": message_id,
+            "reaction_type": {"@type": "reactionTypeEmoji", "emoji": emoji.to_string()},
+        });
+        if !chosen {
+            request["is_big"] = json!(false);
+            request["update_recent_reactions"] = json!(true);
+        }
+        self.request_logged(request, cx);
+        cx.notify();
+    }
+
+    /// Open a downloaded file with the default app, downloading first if needed.
+    fn open_file(&mut self, file_id: i32, cx: &mut Context<Self>) {
+        if file_id == 0 {
+            return;
+        }
+        match self.store.file_path(file_id) {
+            Some(path) => cx.open_with_system(std::path::Path::new(path.as_ref())),
+            None => {
+                self.store.download(file_id, 32);
+                self.open_when_ready.insert(file_id);
+            }
+        }
+        cx.notify();
+    }
+
+    // -- chat actions -------------------------------------------------------
+
+    fn toggle_pin(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        self.menu = None;
+        let key = self.list_key;
+        let Some(chat) = self.store.chats.get(&chat_id) else { return };
+        self.request_logged(
+            json!({
+                "@type": "toggleChatIsPinned", "chat_list": key.to_json(),
+                "chat_id": chat_id, "is_pinned": !chat.is_pinned(key),
+            }),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn toggle_mute(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        self.menu = None;
+        let Some(chat) = self.store.chats.get(&chat_id) else { return };
+        let mute = !self.store.is_muted(chat);
+        self.request_logged(
+            json!({
+                "@type": "setChatNotificationSettings", "chat_id": chat_id,
+                "notification_settings": {
+                    "@type": "chatNotificationSettings",
+                    "use_default_mute_for": false,
+                    "mute_for": if mute { 366 * 86_400 } else { 0 },
+                    "use_default_sound": true,
+                    "use_default_show_preview": true,
+                    "use_default_mute_stories": true,
+                    "use_default_story_sound": true,
+                    "use_default_show_story_poster": true,
+                    "use_default_disable_pinned_message_notifications": true,
+                    "use_default_disable_mention_notifications": true,
+                },
+            }),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn toggle_read(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        self.menu = None;
+        let Some(chat) = self.store.chats.get(&chat_id) else { return };
+        if chat.unread > 0 || chat.marked_unread {
+            if chat.marked_unread {
+                self.request_logged(
+                    json!({"@type": "toggleChatIsMarkedAsUnread", "chat_id": chat_id, "is_marked_as_unread": false}),
+                    cx,
+                );
+            }
+            if let Some(last) = chat.last.as_ref().filter(|_| chat.unread > 0) {
+                self.request_logged(
+                    json!({
+                        "@type": "viewMessages", "chat_id": chat_id,
+                        "message_ids": [last.id], "force_read": true,
+                    }),
+                    cx,
+                );
+            }
+        } else {
+            self.request_logged(
+                json!({"@type": "toggleChatIsMarkedAsUnread", "chat_id": chat_id, "is_marked_as_unread": true}),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn toggle_archive(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        self.menu = None;
+        let target = if self.list_key == ListKey::Archive { ListKey::Main } else { ListKey::Archive };
+        self.request_logged(
+            json!({"@type": "addChatToList", "chat_id": chat_id, "chat_list": target.to_json()}),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn log_out(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.store.close_chat();
+        self.request_logged(json!({"@type": "logOut"}), cx);
+        cx.notify();
+    }
+
+    // -- misc ---------------------------------------------------------------
+
+    fn schedule_typing_expiry(&mut self, cx: &mut Context<Self>) {
+        if self.typing_timer {
+            return;
+        }
+        self.typing_timer = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let Ok(active) = this.update(cx, |this, cx| {
+                    cx.notify();
+                    let active = this.store.has_typing();
+                    if !active {
+                        this.typing_timer = false;
+                    }
+                    active
+                }) else {
+                    break;
+                };
+                if !active {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Escape: close the innermost thing that is open.
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.viewer.take().is_some() || self.menu.take().is_some() {
+            cx.notify();
+        } else if self.reply_to.is_some() || self.editing.is_some() {
+            self.cancel_compose_mode(cx);
+        } else if self.results.is_some() || !self.search.read(cx).is_empty() {
+            self.clear_search(cx);
+            if self.store.open.is_some() {
+                window.focus(&self.composer.focus_handle(cx), cx);
+            }
+            cx.notify();
+        } else if self.store.open.is_some() {
+            self.close_chat(cx);
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.search.focus_handle(cx), cx);
+        cx.notify();
+    }
+}
+
+fn window_is_active(cx: &App) -> bool {
+    cx.active_window().is_some()
+}
+
+/// Apply Telegram markdown (**bold**, __italic__, `code`, links) via TDLib's
+/// synchronous parser; fall back to plain text if it doesn't parse.
+fn format_outgoing(text: &str) -> Value {
+    let plain = json!({"@type": "formattedText", "text": text});
+    match td::execute(&json!({"@type": "parseMarkdown", "text": plain})) {
+        Some(parsed) if parsed["@type"] == "formattedText" => parsed,
+        _ => plain,
+    }
+}
+
+impl Render for Hotline {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ready = self.store.auth == Auth::Ready;
+        div()
+            .id("root")
+            .size_full()
+            .bg(theme::BG)
+            .text_color(theme::TEXT)
+            .text_size(gpui::px(14.))
+            .line_height(gpui::px(20.))
+            .font_family(".SystemUIFont")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
+            .on_action(cx.listener(|_, _: &HideApp, _, cx| cx.hide()))
+            .on_action(cx.listener(|_, _: &Minimize, window, _| window.minimize_window()))
+            .on_action(cx.listener(|this, _: &LogOut, _, cx| this.log_out(cx)))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.focus_search(window, cx)))
+            .on_action(cx.listener(|this, _: &NextChat, window, cx| this.step_chat(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousChat, window, cx| this.step_chat(-1, window, cx)))
+            .map(|root| {
+                if ready {
+                    root.flex()
+                        .child(self.render_sidebar(window, cx))
+                        .child(self.render_chat(window, cx))
+                } else {
+                    root.child(self.render_auth(window, cx))
+                }
+            })
+            .children(self.render_menu(window, cx))
+            .children(self.render_viewer(cx))
+    }
+}

@@ -1,0 +1,1284 @@
+//! Text input: single-line (search, login) or wrapping multi-line (composer),
+//! with IME support, selection, word/line navigation and clipboard.
+
+use std::ops::Range;
+
+use gpui::{
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla,
+    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
+    actions, div, fill, point, prelude::*, px, relative, size,
+};
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::theme;
+
+actions!(
+    text_input,
+    [
+        Backspace,
+        Delete,
+        Left,
+        Right,
+        Up,
+        Down,
+        SelectLeft,
+        SelectRight,
+        SelectUp,
+        SelectDown,
+        WordLeft,
+        WordRight,
+        SelectWordLeft,
+        SelectWordRight,
+        SelectAll,
+        Home,
+        End,
+        SelectHome,
+        SelectEnd,
+        DeleteWordLeft,
+        DeleteToStart,
+        ShowCharacterPalette,
+        Paste,
+        Cut,
+        Copy,
+        Submit,
+        Newline,
+        Escape,
+        FormatBold,
+        FormatItalic,
+        FormatStrike,
+        FormatCode,
+        FormatSpoiler,
+    ]
+);
+
+pub fn bind_keys(cx: &mut App) {
+    let c = Some("TextInput");
+    cx.bind_keys([
+        KeyBinding::new("backspace", Backspace, c),
+        KeyBinding::new("delete", Delete, c),
+        KeyBinding::new("left", Left, c),
+        KeyBinding::new("right", Right, c),
+        KeyBinding::new("up", Up, c),
+        KeyBinding::new("down", Down, c),
+        KeyBinding::new("shift-left", SelectLeft, c),
+        KeyBinding::new("shift-right", SelectRight, c),
+        KeyBinding::new("shift-up", SelectUp, c),
+        KeyBinding::new("shift-down", SelectDown, c),
+        KeyBinding::new("alt-left", WordLeft, c),
+        KeyBinding::new("alt-right", WordRight, c),
+        KeyBinding::new("alt-shift-left", SelectWordLeft, c),
+        KeyBinding::new("alt-shift-right", SelectWordRight, c),
+        KeyBinding::new("cmd-a", SelectAll, c),
+        KeyBinding::new("cmd-v", Paste, c),
+        KeyBinding::new("cmd-c", Copy, c),
+        KeyBinding::new("cmd-x", Cut, c),
+        KeyBinding::new("home", Home, c),
+        KeyBinding::new("end", End, c),
+        KeyBinding::new("cmd-left", Home, c),
+        KeyBinding::new("cmd-right", End, c),
+        KeyBinding::new("ctrl-a", Home, c),
+        KeyBinding::new("ctrl-e", End, c),
+        KeyBinding::new("cmd-shift-left", SelectHome, c),
+        KeyBinding::new("cmd-shift-right", SelectEnd, c),
+        KeyBinding::new("alt-backspace", DeleteWordLeft, c),
+        KeyBinding::new("cmd-backspace", DeleteToStart, c),
+        KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, c),
+        KeyBinding::new("enter", Submit, c),
+        KeyBinding::new("shift-enter", Newline, c),
+        KeyBinding::new("alt-enter", Newline, c),
+        KeyBinding::new("escape", Escape, c),
+        KeyBinding::new("cmd-b", FormatBold, c),
+        KeyBinding::new("cmd-i", FormatItalic, c),
+        KeyBinding::new("cmd-shift-x", FormatStrike, c),
+        KeyBinding::new("cmd-shift-m", FormatCode, c),
+        KeyBinding::new("cmd-shift-p", FormatSpoiler, c),
+    ]);
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum InputEvent {
+    Changed,
+    Submit,
+    Escape,
+    /// Up arrow pressed in an empty multi-line input (edit last message).
+    UpWhenEmpty,
+}
+
+pub struct TextInput {
+    focus_handle: FocusHandle,
+    content: SharedString,
+    placeholder: SharedString,
+    selected_range: Range<usize>,
+    selection_reversed: bool,
+    marked_range: Option<Range<usize>>,
+    multiline: bool,
+    masked: bool,
+    /// Style Telegram markdown (**bold**, __italic__, `code`…) as you type.
+    markdown: bool,
+    max_lines: usize,
+    is_selecting: bool,
+    scroll_y: Pixels,
+    layout: Option<Laid>,
+}
+
+/// Result of the last paint, used for hit-testing and vertical movement.
+struct Laid {
+    /// One per `\n`-separated paragraph of the *display* text.
+    lines: Vec<WrappedLine>,
+    /// Display byte offset at which each paragraph starts.
+    starts: Vec<usize>,
+    /// Top of each paragraph relative to the content origin.
+    tops: Vec<Pixels>,
+    line_height: Pixels,
+    bounds: Bounds<Pixels>,
+    scroll_y: Pixels,
+    display: SharedString,
+}
+
+impl Laid {
+    fn paragraph_for(&self, display_offset: usize) -> usize {
+        match self.starts.binary_search(&display_offset) {
+            Ok(ix) => ix,
+            Err(ix) => ix.saturating_sub(1),
+        }
+    }
+
+    /// Position of a display offset relative to the content origin.
+    fn position(&self, display_offset: usize) -> Point<Pixels> {
+        if self.lines.is_empty() {
+            return point(px(0.), px(0.));
+        }
+        let ix = self.paragraph_for(display_offset);
+        let local = (display_offset - self.starts[ix]).min(self.lines[ix].len());
+        let p = self.lines[ix]
+            .position_for_index(local, self.line_height)
+            .unwrap_or(point(px(0.), px(0.)));
+        point(p.x, p.y + self.tops[ix])
+    }
+
+    /// Closest display offset to a point relative to the content origin.
+    fn index_at(&self, position: Point<Pixels>) -> usize {
+        if self.lines.is_empty() {
+            return 0;
+        }
+        if position.y < px(0.) {
+            return 0;
+        }
+        let mut ix = self.lines.len() - 1;
+        for (i, top) in self.tops.iter().enumerate() {
+            let height = self.lines[i].size(self.line_height).height;
+            if position.y < *top + height {
+                ix = i;
+                break;
+            }
+        }
+        let local = point(position.x.max(px(0.)), position.y - self.tops[ix]);
+        let height = self.lines[ix].size(self.line_height).height;
+        if local.y >= height {
+            return self.starts[ix] + self.lines[ix].len();
+        }
+        let index = match self.lines[ix].closest_index_for_position(local, self.line_height) {
+            Ok(index) | Err(index) => index,
+        };
+        self.starts[ix] + index.min(self.lines[ix].len())
+    }
+
+    fn content_height(&self) -> Pixels {
+        match (self.tops.last(), self.lines.last()) {
+            (Some(top), Some(line)) => *top + line.size(self.line_height).height,
+            _ => self.line_height,
+        }
+    }
+}
+
+const MASK: &str = "•";
+
+impl TextInput {
+    pub fn new(cx: &mut Context<Self>, placeholder: impl Into<SharedString>) -> Self {
+        TextInput {
+            focus_handle: cx.focus_handle(),
+            content: SharedString::default(),
+            placeholder: placeholder.into(),
+            selected_range: 0..0,
+            selection_reversed: false,
+            marked_range: None,
+            multiline: false,
+            masked: false,
+            markdown: false,
+            max_lines: 1,
+            is_selecting: false,
+            scroll_y: px(0.),
+            layout: None,
+        }
+    }
+
+    pub fn multiline(mut self, max_lines: usize) -> Self {
+        self.multiline = true;
+        self.max_lines = max_lines.max(1);
+        self
+    }
+
+    pub fn masked(mut self) -> Self {
+        self.masked = true;
+        self
+    }
+
+    pub fn markdown(mut self) -> Self {
+        self.markdown = true;
+        self
+    }
+
+    /// Wrap the selection in a markdown marker, or unwrap it if already wrapped.
+    /// With nothing selected, insert an empty pair and put the cursor inside.
+    fn toggle_wrap(&mut self, marker: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.markdown {
+            return;
+        }
+        let range = self.selected_range.clone();
+        let n = marker.len();
+        let text = self.content.to_string();
+        let wrapped_outside = range.start >= n
+            && text[..range.start].ends_with(marker)
+            && text[range.end..].starts_with(marker);
+        let selected = &text[range.clone()];
+        let wrapped_inside = selected.len() >= 2 * n && selected.starts_with(marker) && selected.ends_with(marker);
+
+        let (new_text, new_range) = if wrapped_outside {
+            (
+                format!("{}{}{}", &text[..range.start - n], selected, &text[range.end + n..]),
+                range.start - n..range.end - n,
+            )
+        } else if wrapped_inside {
+            let inner = &selected[n..selected.len() - n];
+            (
+                format!("{}{}{}", &text[..range.start], inner, &text[range.end..]),
+                range.start..range.start + inner.len(),
+            )
+        } else {
+            (
+                format!("{}{marker}{}{marker}{}", &text[..range.start], selected, &text[range.end..]),
+                range.start + n..range.end + n,
+            )
+        };
+        self.content = new_text.into();
+        self.selected_range = new_range;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(InputEvent::Changed);
+        cx.notify();
+    }
+
+    pub fn text(&self) -> &SharedString {
+        &self.content
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.content.is_empty()
+    }
+
+    pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.content = text.into();
+        let end = self.content.len();
+        self.selected_range = end..end;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.scroll_y = px(0.);
+        cx.notify();
+    }
+
+    pub fn set_placeholder(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.placeholder = text.into();
+        cx.notify();
+    }
+
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.set_text("", cx);
+    }
+
+    // -- display mapping (masked inputs show bullets) -----------------------
+
+    fn display_text(&self) -> SharedString {
+        if self.masked {
+            MASK.repeat(self.content.chars().count()).into()
+        } else {
+            self.content.clone()
+        }
+    }
+
+    fn to_display(&self, offset: usize) -> usize {
+        if self.masked {
+            self.content[..offset].chars().count() * MASK.len()
+        } else {
+            offset
+        }
+    }
+
+    fn from_display(&self, display_offset: usize) -> usize {
+        if self.masked {
+            let chars = display_offset / MASK.len();
+            self.content.char_indices().nth(chars).map(|(ix, _)| ix).unwrap_or(self.content.len())
+        } else {
+            display_offset.min(self.content.len())
+        }
+    }
+
+    // -- movement -----------------------------------------------------------
+
+    fn cursor_offset(&self) -> usize {
+        if self.selection_reversed { self.selected_range.start } else { self.selected_range.end }
+    }
+
+    fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        self.selected_range = offset..offset;
+        self.selection_reversed = false;
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify()
+    }
+
+    fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        if self.selection_reversed {
+            self.selected_range.start = offset
+        } else {
+            self.selected_range.end = offset
+        };
+        if self.selected_range.end < self.selected_range.start {
+            self.selection_reversed = !self.selection_reversed;
+            self.selected_range = self.selected_range.end..self.selected_range.start;
+        }
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify()
+    }
+
+    fn previous_boundary(&self, offset: usize) -> usize {
+        self.content
+            .grapheme_indices(true)
+            .rev()
+            .find_map(|(idx, _)| (idx < offset).then_some(idx))
+            .unwrap_or(0)
+    }
+
+    fn next_boundary(&self, offset: usize) -> usize {
+        self.content
+            .grapheme_indices(true)
+            .find_map(|(idx, _)| (idx > offset).then_some(idx))
+            .unwrap_or(self.content.len())
+    }
+
+    fn previous_word(&self, offset: usize) -> usize {
+        self.content[..offset]
+            .unicode_word_indices()
+            .next_back()
+            .map(|(ix, _)| ix)
+            .unwrap_or(0)
+    }
+
+    fn next_word(&self, offset: usize) -> usize {
+        self.content[offset..]
+            .unicode_word_indices()
+            .next()
+            .map(|(ix, word)| offset + ix + word.len())
+            .unwrap_or(self.content.len())
+    }
+
+    fn line_start(&self, offset: usize) -> usize {
+        self.content[..offset].rfind('\n').map(|ix| ix + 1).unwrap_or(0)
+    }
+
+    fn line_end(&self, offset: usize) -> usize {
+        self.content[offset..].find('\n').map(|ix| offset + ix).unwrap_or(self.content.len())
+    }
+
+    /// Offset one visual row above/below the cursor, or None at the edge.
+    fn vertical_target(&self, direction: f32) -> Option<usize> {
+        let laid = self.layout.as_ref()?;
+        if laid.display != self.display_text() {
+            return None;
+        }
+        let position = laid.position(self.to_display(self.cursor_offset()));
+        let y = position.y + laid.line_height * (0.5 + direction);
+        if y < px(0.) || y >= laid.content_height() {
+            return None;
+        }
+        Some(self.from_display(laid.index_at(point(position.x, y))))
+    }
+
+    fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
+        let Some(laid) = self.layout.as_ref() else { return 0 };
+        if self.content.is_empty() {
+            return 0;
+        }
+        let local = point(
+            position.x - laid.bounds.left(),
+            position.y - laid.bounds.top() + laid.scroll_y,
+        );
+        self.from_display(laid.index_at(local))
+    }
+
+    // -- actions ------------------------------------------------------------
+
+    fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            self.move_to(self.previous_boundary(self.cursor_offset()), window, cx);
+        } else {
+            self.move_to(self.selected_range.start, window, cx)
+        }
+    }
+
+    fn right(&mut self, _: &Right, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            self.move_to(self.next_boundary(self.selected_range.end), window, cx);
+        } else {
+            self.move_to(self.selected_range.end, window, cx)
+        }
+    }
+
+    fn up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
+        if self.content.is_empty() {
+            cx.emit(InputEvent::UpWhenEmpty);
+            return;
+        }
+        let target = self.vertical_target(-1.).unwrap_or(0);
+        self.move_to(target, window, cx);
+    }
+
+    fn down(&mut self, _: &Down, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.vertical_target(1.).unwrap_or(self.content.len());
+        self.move_to(target, window, cx);
+    }
+
+    fn select_up(&mut self, _: &SelectUp, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.vertical_target(-1.).unwrap_or(0);
+        self.select_to(target, window, cx);
+    }
+
+    fn select_down(&mut self, _: &SelectDown, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.vertical_target(1.).unwrap_or(self.content.len());
+        self.select_to(target, window, cx);
+    }
+
+    fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.previous_boundary(self.cursor_offset()), window, cx);
+    }
+
+    fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.next_boundary(self.cursor_offset()), window, cx);
+    }
+
+    fn word_left(&mut self, _: &WordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.previous_word(self.cursor_offset()), window, cx);
+    }
+
+    fn word_right(&mut self, _: &WordRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.next_word(self.cursor_offset()), window, cx);
+    }
+
+    fn select_word_left(&mut self, _: &SelectWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.previous_word(self.cursor_offset()), window, cx);
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.next_word(self.cursor_offset()), window, cx);
+    }
+
+    fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(0, window, cx);
+        self.select_to(self.content.len(), window, cx)
+    }
+
+    fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.line_start(self.cursor_offset()), window, cx);
+    }
+
+    fn end(&mut self, _: &End, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(self.line_end(self.cursor_offset()), window, cx);
+    }
+
+    fn select_home(&mut self, _: &SelectHome, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.line_start(self.cursor_offset()), window, cx);
+    }
+
+    fn select_end(&mut self, _: &SelectEnd, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(self.line_end(self.cursor_offset()), window, cx);
+    }
+
+    fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let prev = self.previous_boundary(self.cursor_offset());
+            if self.cursor_offset() == prev {
+                return;
+            }
+            self.select_to(prev, window, cx)
+        }
+        self.replace_text_in_range(None, "", window, cx)
+    }
+
+    fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            let next = self.next_boundary(self.cursor_offset());
+            if self.cursor_offset() == next {
+                return;
+            }
+            self.select_to(next, window, cx)
+        }
+        self.replace_text_in_range(None, "", window, cx)
+    }
+
+    fn delete_word_left(&mut self, _: &DeleteWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            self.select_to(self.previous_word(self.cursor_offset()), window, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx)
+    }
+
+    fn delete_to_start(&mut self, _: &DeleteToStart, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            self.select_to(self.line_start(self.cursor_offset()), window, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx)
+    }
+
+    fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(InputEvent::Submit);
+    }
+
+    fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+        if self.multiline {
+            self.replace_text_in_range(None, "\n", window, cx);
+        } else {
+            cx.emit(InputEvent::Submit);
+        }
+    }
+
+    fn format_bold(&mut self, _: &FormatBold, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_wrap("**", window, cx);
+    }
+
+    fn format_italic(&mut self, _: &FormatItalic, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_wrap("__", window, cx);
+    }
+
+    fn format_strike(&mut self, _: &FormatStrike, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_wrap("~~", window, cx);
+    }
+
+    fn format_code(&mut self, _: &FormatCode, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_wrap("`", window, cx);
+    }
+
+    fn format_spoiler(&mut self, _: &FormatSpoiler, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_wrap("||", window, cx);
+    }
+
+    fn escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(InputEvent::Escape);
+    }
+
+    fn show_character_palette(&mut self, _: &ShowCharacterPalette, window: &mut Window, _: &mut Context<Self>) {
+        window.show_character_palette();
+    }
+
+    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let text = if self.multiline {
+                text.replace("\r\n", "\n")
+            } else {
+                text.replace(['\n', '\r'], " ")
+            };
+            self.replace_text_in_range(None, &text, window, cx);
+        }
+    }
+
+    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.selected_range.is_empty() && !self.masked {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                self.content[self.selected_range.clone()].to_string(),
+            ));
+        }
+    }
+
+    fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selected_range.is_empty() && !self.masked {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                self.content[self.selected_range.clone()].to_string(),
+            ));
+            self.replace_text_in_range(None, "", window, cx)
+        }
+    }
+
+    fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_selecting = true;
+        let index = self.index_for_mouse_position(event.position);
+        if event.click_count == 2 {
+            let start = self.previous_word(self.next_boundary(index).min(self.content.len()));
+            let end = self.next_word(start);
+            self.move_to(start, window, cx);
+            self.select_to(end, window, cx);
+        } else if event.click_count >= 3 {
+            self.move_to(self.line_start(index), window, cx);
+            self.select_to(self.line_end(index), window, cx);
+        } else if event.modifiers.shift {
+            self.select_to(index, window, cx);
+        } else {
+            self.move_to(index, window, cx)
+        }
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _: &mut Context<Self>) {
+        self.is_selecting = false;
+    }
+
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_selecting {
+            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+        }
+    }
+
+    // -- utf16 --------------------------------------------------------------
+
+    fn offset_from_utf16(&self, offset: usize) -> usize {
+        let mut utf8_offset = 0;
+        let mut utf16_count = 0;
+        for ch in self.content.chars() {
+            if utf16_count >= offset {
+                break;
+            }
+            utf16_count += ch.len_utf16();
+            utf8_offset += ch.len_utf8();
+        }
+        utf8_offset
+    }
+
+    fn offset_to_utf16(&self, offset: usize) -> usize {
+        let mut utf16_offset = 0;
+        let mut utf8_count = 0;
+        for ch in self.content.chars() {
+            if utf8_count >= offset {
+                break;
+            }
+            utf8_count += ch.len_utf8();
+            utf16_offset += ch.len_utf16();
+        }
+        utf16_offset
+    }
+
+    fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
+        self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
+    }
+
+    fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
+        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+    }
+
+    fn sanitize<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        if !self.multiline && text.contains(['\n', '\r']) {
+            text.replace(['\n', '\r'], " ").into()
+        } else {
+            text.into()
+        }
+    }
+}
+
+impl EventEmitter<InputEvent> for TextInput {}
+
+impl EntityInputHandler for TextInput {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        actual_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let range = self.range_from_utf16(&range_utf16);
+        actual_range.replace(self.range_to_utf16(&range));
+        Some(self.content[range].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        Some(UTF16Selection {
+            range: self.range_to_utf16(&self.selected_range),
+            reversed: self.selection_reversed,
+        })
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_range = self.range_from_utf16(&range_utf16);
+        self.selection_reversed = false;
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn text_length_utf16(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
+        Some(self.content.encode_utf16().count())
+    }
+
+    fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked_range.as_ref().map(|range| self.range_to_utf16(range))
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = range_utf16
+            .as_ref()
+            .map(|range_utf16| self.range_from_utf16(range_utf16))
+            .or(self.marked_range.clone())
+            .unwrap_or(self.selected_range.clone());
+        let new_text = self.sanitize(new_text);
+
+        self.content =
+            (self.content[0..range.start].to_owned() + &new_text + &self.content[range.end..]).into();
+        self.selected_range = range.start + new_text.len()..range.start + new_text.len();
+        self.selection_reversed = false;
+        self.marked_range.take();
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(InputEvent::Changed);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = range_utf16
+            .as_ref()
+            .map(|range_utf16| self.range_from_utf16(range_utf16))
+            .or(self.marked_range.clone())
+            .unwrap_or(self.selected_range.clone());
+        let new_text = self.sanitize(new_text);
+
+        self.content =
+            (self.content[0..range.start].to_owned() + &new_text + &self.content[range.end..]).into();
+        if !new_text.is_empty() {
+            self.marked_range = Some(range.start..range.start + new_text.len());
+        } else {
+            self.marked_range = None;
+        }
+        let insertion_start_utf16 = self.offset_to_utf16(range.start);
+        let inserted_length_utf16 = new_text.encode_utf16().count();
+        self.selected_range = new_selected_range_utf16
+            .map(|selected| {
+                self.range_from_utf16(
+                    &(insertion_start_utf16 + selected.start.min(inserted_length_utf16)
+                        ..insertion_start_utf16 + selected.end.min(inserted_length_utf16)),
+                )
+            })
+            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        self.selection_reversed = false;
+
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(InputEvent::Changed);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let range = self.range_from_utf16(&range_utf16);
+        let laid = self.layout.as_ref()?;
+        if laid.display != self.display_text() {
+            return None;
+        }
+        let start = laid.position(self.to_display(range.start));
+        let end = laid.position(self.to_display(range.end));
+        let origin = point(laid.bounds.left(), laid.bounds.top() - laid.scroll_y);
+        Some(Bounds::from_corners(
+            point(origin.x + start.x, origin.y + start.y),
+            point(origin.x + end.x.max(start.x), origin.y + end.y + laid.line_height),
+        ))
+    }
+
+    fn selection_bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Bounds<Pixels>> {
+        self.bounds_for_range(range_utf16, bounds, window, cx).into_iter().collect()
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        self.layout.as_ref()?;
+        Some(self.offset_to_utf16(self.index_for_mouse_position(point)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Element
+// ---------------------------------------------------------------------------
+
+struct TextElement {
+    input: Entity<TextInput>,
+}
+
+struct PrepaintState {
+    laid: Laid,
+    selection: Vec<Bounds<Pixels>>,
+    cursor: Option<Bounds<Pixels>>,
+    is_placeholder: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Span {
+    /// The syntax characters themselves (`**`, backticks…), drawn faint.
+    Marker,
+    Bold,
+    Italic,
+    Strike,
+    Code,
+    Spoiler,
+    Link,
+}
+
+/// Find Telegram-markdown spans in `text`. Mirrors what TDLib's `parseMarkdown`
+/// accepts: **bold**, __italic__, ~~strike~~, ||spoiler||, `code`, ```pre```
+/// and [label](url). Spans never overlap; code wins over everything inside it.
+pub(crate) fn markdown_spans(text: &str) -> Vec<(Range<usize>, Span)> {
+    const PAIRS: [(&str, Span); 6] = [
+        ("```", Span::Code),
+        ("`", Span::Code),
+        ("**", Span::Bold),
+        ("__", Span::Italic),
+        ("~~", Span::Strike),
+        ("||", Span::Spoiler),
+    ];
+    let mut spans = Vec::new();
+    let mut ix = 0;
+    'scan: while ix < text.len() {
+        let rest = &text[ix..];
+        for (marker, kind) in PAIRS {
+            if !rest.starts_with(marker) {
+                continue;
+            }
+            let n = marker.len();
+            let body = &rest[n..];
+            // Inline styles stay on one line; only fenced code may span lines.
+            let limit = if marker == "```" { body.len() } else { body.find('\n').unwrap_or(body.len()) };
+            if let Some(close) = body[..limit].find(marker).filter(|close| *close > 0) {
+                spans.push((ix..ix + n, Span::Marker));
+                spans.push((ix + n..ix + n + close, kind));
+                spans.push((ix + n + close..ix + 2 * n + close, Span::Marker));
+                ix += 2 * n + close;
+                continue 'scan;
+            }
+        }
+        if rest.starts_with('[') {
+            let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
+            if let Some(mid) = line.find("](").filter(|mid| *mid > 1) {
+                if let Some(close) = line[mid + 2..].find(')').filter(|close| *close > 0) {
+                    let end = mid + 2 + close;
+                    spans.push((ix..ix + 1, Span::Marker));
+                    spans.push((ix + 1..ix + mid, Span::Link));
+                    spans.push((ix + mid..ix + end + 1, Span::Marker));
+                    ix += end + 1;
+                    continue 'scan;
+                }
+            }
+        }
+        ix += rest.chars().next().map_or(1, char::len_utf8);
+    }
+    spans
+}
+
+fn shape(
+    display: &SharedString,
+    color: Hsla,
+    marked: Option<Range<usize>>,
+    markdown: bool,
+    wrap_width: Option<Pixels>,
+    window: &mut Window,
+) -> Vec<WrappedLine> {
+    let style = window.text_style();
+    let font_size = style.font_size.to_pixels(window.rem_size());
+    let base = TextRun {
+        len: 0,
+        font: style.font(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+
+    let spans = if markdown { markdown_spans(display) } else { Vec::new() };
+    let marked = marked.filter(|m| m.end <= display.len() && m.start < m.end);
+
+    // Cut the text wherever a style starts or stops, then style each piece.
+    let mut cuts: Vec<usize> = vec![0, display.len()];
+    cuts.extend(spans.iter().flat_map(|(range, _)| [range.start, range.end]));
+    cuts.extend(marked.iter().flat_map(|range| [range.start, range.end]));
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut runs: Vec<TextRun> = Vec::with_capacity(cuts.len());
+    for pair in cuts.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        let mut run = TextRun { len: end - start, ..base.clone() };
+        if let Some((_, span)) = spans.iter().find(|(range, _)| range.start <= start && end <= range.end) {
+            match span {
+                Span::Marker => run.color = theme::TEXT_FAINT.into(),
+                Span::Bold => run.font.weight = gpui::FontWeight::BOLD,
+                Span::Italic => run.font.style = gpui::FontStyle::Italic,
+                Span::Strike => {
+                    run.strikethrough = Some(gpui::StrikethroughStyle { thickness: px(1.), color: None })
+                }
+                Span::Code => {
+                    run.font.family = "Menlo".into();
+                    run.background_color = Some(theme::RAISED.into());
+                }
+                Span::Spoiler => run.background_color = Some(theme::RAISED.into()),
+                Span::Link => run.color = theme::LINK.into(),
+            }
+        }
+        if marked.as_ref().is_some_and(|m| m.start <= start && end <= m.end) {
+            run.underline = Some(UnderlineStyle { color: Some(color), thickness: px(1.), wavy: false });
+        }
+        runs.push(run);
+    }
+    if runs.is_empty() {
+        runs.push(base);
+    }
+
+    window
+        .text_system()
+        .shape_text(display.clone(), font_size, &runs, wrap_width, None)
+        .map(|lines| lines.into_vec())
+        .unwrap_or_default()
+}
+
+impl Element for TextElement {
+    type RequestLayoutState = ();
+    type PrepaintState = PrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let input = self.input.read(cx);
+        let mut style = Style::default();
+        style.size.width = relative(1.).into();
+        let line_height = window.line_height();
+
+        if !input.multiline {
+            style.size.height = line_height.into();
+            return (window.request_layout(style, [], cx), ());
+        }
+
+        // Height depends on wrapping, which depends on the width we're given.
+        let display = if input.content.is_empty() { input.placeholder.clone() } else { input.display_text() };
+        let max_lines = input.max_lines;
+        let markdown = input.markdown && !input.content.is_empty();
+        let id = window.request_measured_layout(style, move |known, available, window, _cx| {
+            let width = known.width.or(match available.width {
+                gpui::AvailableSpace::Definite(width) => Some(width),
+                _ => None,
+            });
+            let lines = shape(&display, Hsla::default(), None, markdown, width, window);
+            let height: Pixels = lines
+                .iter()
+                .map(|line| line.size(line_height).height)
+                .fold(px(0.), |a, b| a + b)
+                .max(line_height)
+                .min(line_height * max_lines as f32);
+            size(width.unwrap_or(px(0.)), height)
+        });
+        (id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let input = self.input.read(cx);
+        let line_height = window.line_height();
+        let is_placeholder = input.content.is_empty();
+        let display = if is_placeholder { input.placeholder.clone() } else { input.display_text() };
+        let color = if is_placeholder { theme::TEXT_FAINT.into() } else { window.text_style().color };
+        let marked = input
+            .marked_range
+            .as_ref()
+            .filter(|_| !is_placeholder)
+            .map(|range| input.to_display(range.start)..input.to_display(range.end));
+        let wrap_width = input.multiline.then_some(bounds.size.width);
+
+        let markdown = input.markdown && !is_placeholder;
+        let lines = shape(&display, color, marked, markdown, wrap_width, window);
+        let mut starts = Vec::with_capacity(lines.len());
+        let mut tops = Vec::with_capacity(lines.len());
+        let (mut offset, mut top) = (0, px(0.));
+        for line in &lines {
+            starts.push(offset);
+            tops.push(top);
+            offset += line.len() + 1;
+            top += line.size(line_height).height;
+        }
+
+        let mut laid = Laid {
+            lines,
+            starts,
+            tops,
+            line_height,
+            bounds,
+            scroll_y: input.scroll_y,
+            display: if is_placeholder { SharedString::default() } else { display },
+        };
+
+        let (cursor_display, selection_display) = if is_placeholder {
+            (0, 0..0)
+        } else {
+            (
+                input.to_display(input.cursor_offset()),
+                input.to_display(input.selected_range.start)..input.to_display(input.selected_range.end),
+            )
+        };
+        let cursor_position = if is_placeholder { point(px(0.), px(0.)) } else { laid.position(cursor_display) };
+
+        // Keep the cursor in view when content is taller than the box.
+        let max_scroll = (laid.content_height() - bounds.size.height).max(px(0.));
+        let mut scroll_y = laid.scroll_y.min(max_scroll).max(px(0.));
+        if cursor_position.y < scroll_y {
+            scroll_y = cursor_position.y;
+        } else if cursor_position.y + line_height > scroll_y + bounds.size.height {
+            scroll_y = cursor_position.y + line_height - bounds.size.height;
+        }
+        laid.scroll_y = scroll_y;
+        let origin = point(bounds.left(), bounds.top() - scroll_y);
+
+        let mut selection = Vec::new();
+        let mut cursor = None;
+        if selection_display.is_empty() {
+            cursor = Some(Bounds::new(
+                point(origin.x + cursor_position.x, origin.y + cursor_position.y + px(1.)),
+                size(px(1.5), line_height - px(2.)),
+            ));
+        } else {
+            let start = laid.position(selection_display.start);
+            let end = laid.position(selection_display.end);
+            if start.y == end.y {
+                selection.push(Bounds::from_corners(
+                    point(origin.x + start.x, origin.y + start.y),
+                    point(origin.x + end.x, origin.y + start.y + line_height),
+                ));
+            } else {
+                selection.push(Bounds::from_corners(
+                    point(origin.x + start.x, origin.y + start.y),
+                    point(bounds.right(), origin.y + start.y + line_height),
+                ));
+                if end.y > start.y + line_height {
+                    selection.push(Bounds::from_corners(
+                        point(origin.x, origin.y + start.y + line_height),
+                        point(bounds.right(), origin.y + end.y),
+                    ));
+                }
+                selection.push(Bounds::from_corners(
+                    point(origin.x, origin.y + end.y),
+                    point(origin.x + end.x, origin.y + end.y + line_height),
+                ));
+            }
+        }
+
+        PrepaintState { laid, selection, cursor, is_placeholder }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let focus_handle = self.input.read(cx).focus_handle.clone();
+        window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.input.clone()), cx);
+
+        let laid = &prepaint.laid;
+        let origin = point(bounds.left(), bounds.top() - laid.scroll_y);
+        let focused = focus_handle.is_focused(window);
+
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if focused {
+                for rect in prepaint.selection.drain(..) {
+                    window.paint_quad(fill(rect, theme::SELECTION));
+                }
+            }
+            for (line, top) in laid.lines.iter().zip(&laid.tops) {
+                let line_origin = point(origin.x, origin.y + *top);
+                // Skip paragraphs scrolled out of view.
+                let height = line.size(laid.line_height).height;
+                if line_origin.y + height < bounds.top() || line_origin.y > bounds.bottom() {
+                    continue;
+                }
+                let _ = line.paint(line_origin, laid.line_height, TextAlign::Left, None, window, cx);
+            }
+            if focused && let Some(cursor) = prepaint.cursor.take() {
+                window.paint_quad(fill(cursor, theme::ACCENT));
+            }
+        });
+
+        let is_placeholder = prepaint.is_placeholder;
+        let laid = std::mem::replace(
+            &mut prepaint.laid,
+            Laid {
+                lines: Vec::new(),
+                starts: Vec::new(),
+                tops: Vec::new(),
+                line_height: px(0.),
+                bounds,
+                scroll_y: px(0.),
+                display: SharedString::default(),
+            },
+        );
+        self.input.update(cx, |input, _cx| {
+            input.scroll_y = laid.scroll_y;
+            input.layout = (!is_placeholder).then_some(laid);
+        });
+    }
+}
+
+impl Render for TextInput {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .w_full()
+            .key_context("TextInput")
+            .track_focus(&self.focus_handle(cx))
+            .cursor(CursorStyle::IBeam)
+            .on_action(cx.listener(Self::backspace))
+            .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::left))
+            .on_action(cx.listener(Self::right))
+            .on_action(cx.listener(Self::up))
+            .on_action(cx.listener(Self::down))
+            .on_action(cx.listener(Self::select_left))
+            .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_up))
+            .on_action(cx.listener(Self::select_down))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
+            .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::home))
+            .on_action(cx.listener(Self::end))
+            .on_action(cx.listener(Self::select_home))
+            .on_action(cx.listener(Self::select_end))
+            .on_action(cx.listener(Self::delete_word_left))
+            .on_action(cx.listener(Self::delete_to_start))
+            .on_action(cx.listener(Self::show_character_palette))
+            .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::newline))
+            .on_action(cx.listener(Self::escape))
+            .on_action(cx.listener(Self::format_bold))
+            .on_action(cx.listener(Self::format_italic))
+            .on_action(cx.listener(Self::format_strike))
+            .on_action(cx.listener(Self::format_code))
+            .on_action(cx.listener(Self::format_spoiler))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .child(TextElement { input: cx.entity() })
+    }
+}
+
+impl Focusable for TextInput {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds(text: &str) -> Vec<(&str, Span)> {
+        markdown_spans(text)
+            .into_iter()
+            .filter(|(_, span)| *span != Span::Marker)
+            .map(|(range, span)| (&text[range], span))
+            .collect()
+    }
+
+    #[test]
+    fn finds_inline_styles() {
+        assert_eq!(kinds("a **b** c"), vec![("b", Span::Bold)]);
+        assert_eq!(kinds("__it__ and ~~no~~"), vec![("it", Span::Italic), ("no", Span::Strike)]);
+        assert_eq!(kinds("run `cargo test` now"), vec![("cargo test", Span::Code)]);
+        assert_eq!(kinds("||secret||"), vec![("secret", Span::Spoiler)]);
+        assert_eq!(kinds("see [docs](https://example.com)!"), vec![("docs", Span::Link)]);
+    }
+
+    #[test]
+    fn code_wins_and_unclosed_is_plain() {
+        assert_eq!(kinds("`a **b** c`"), vec![("a **b** c", Span::Code)]);
+        assert_eq!(kinds("**open"), vec![]);
+        assert_eq!(kinds("**a\nb**"), vec![]);
+        assert_eq!(kinds("```\nfn x() {}\n```"), vec![("\nfn x() {}\n", Span::Code)]);
+        assert_eq!(kinds("héllo **wörld** ✓"), vec![("wörld", Span::Bold)]);
+    }
+
+    #[test]
+    fn spans_cover_disjoint_ranges() {
+        let text = "**a** __b__ `c` [d](e) ~~f~~ ||g||";
+        let spans = markdown_spans(text);
+        for pair in spans.windows(2) {
+            assert!(pair[0].0.end <= pair[1].0.start);
+        }
+    }
+}
