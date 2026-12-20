@@ -51,6 +51,14 @@ pub mod ic {
     pub const TEXT: &str = "icons/text.svg";
     pub const CHATS: &str = "icons/chats.svg";
     pub const FOLDER: &str = "icons/folder.svg";
+    pub const SETTINGS: &str = "icons/settings.svg";
+    pub const CHEVRON_RIGHT: &str = "icons/chevron-right.svg";
+    pub const BELL: &str = "icons/bell.svg";
+    pub const DEVICES: &str = "icons/devices.svg";
+    pub const STORAGE: &str = "icons/storage.svg";
+    pub const GEAR: &str = "icons/gear.svg";
+    pub const LOGOUT: &str = "icons/logout.svg";
+    pub const REFRESH: &str = "icons/refresh.svg";
 }
 
 pub fn icon(path: &'static str, size: f32, color: impl Into<Hsla>) -> Svg {
@@ -99,6 +107,12 @@ pub fn saved_avatar(size: f32) -> Div {
         .child(icon(ic::ARCHIVE, size * 0.46, gpui::white()))
 }
 
+/// A floating rounded panel: the building block of the app shell. Children
+/// should not paint their own background into its corners.
+pub fn panel() -> Div {
+    div().bg(theme::SURFACE).rounded(px(theme::RADIUS_PANEL))
+}
+
 /// Verified tick and Premium star shown after a name.
 pub fn name_badges(premium: bool, verified: bool, size: f32) -> impl IntoIterator<Item = Svg> {
     let verified = verified.then(|| icon(ic::VERIFIED, size, theme::ACCENT));
@@ -118,7 +132,8 @@ pub fn icon_button(id: impl Into<ElementId>, path: &'static str, size: f32) -> S
         .justify_center()
         .cursor_pointer()
         .text_color(theme::TEXT_DIM)
-        .hover(|s| s.bg(theme::HOVER).text_color(theme::TEXT))
+        .hover(|s| s.bg(theme::hexa(0xffffff, 0.07)).text_color(theme::TEXT))
+        .active(|s| s.bg(theme::hexa(0xffffff, 0.12)).opacity(0.8))
         .child(svg().path(path).size(px((size * 0.56).round())).text_color(theme::TEXT_DIM))
 }
 
@@ -128,7 +143,7 @@ pub fn primary_button(id: impl Into<ElementId>, label: impl Into<SharedString>, 
         .id(id)
         .h(px(44.))
         .w_full()
-        .rounded(px(12.))
+        .rounded_full()
         .flex()
         .items_center()
         .justify_center()
@@ -136,7 +151,7 @@ pub fn primary_button(id: impl Into<ElementId>, label: impl Into<SharedString>, 
         .text_color(gpui::white())
         .font_weight(FontWeight::SEMIBOLD)
         .when(busy, |b| b.opacity(0.6))
-        .when(!busy, |b| b.cursor_pointer().hover(|s| s.opacity(0.92)))
+        .when(!busy, |b| b.cursor_pointer().hover(|s| s.opacity(0.92)).active(|s| s.opacity(0.75)))
         .child(label.into())
 }
 

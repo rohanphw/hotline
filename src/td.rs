@@ -59,6 +59,34 @@ pub fn humanize_error(message: &str) -> String {
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
 
+/// The live TDLib client, so the quit hook can close it without a handle.
+static ACTIVE_CLIENT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Close TDLib cleanly and end the process.
+///
+/// TDLib keeps running on its own threads, so a normal `exit` (which tears
+/// down C++ statics while those threads are still using them) can crash.
+/// Instead: ask TDLib to close, give it a moment to flush its database, then
+/// leave without running static destructors.
+pub fn shutdown() -> ! {
+    // Never cut an update off while it is swapping the app bundle.
+    let patience = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while crate::update::INSTALLING.load(Ordering::SeqCst) && std::time::Instant::now() < patience {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let client_id = ACTIVE_CLIENT.load(Ordering::SeqCst);
+    if client_id != 0 && !QUITTING.swap(true, Ordering::SeqCst) {
+        send_raw(client_id, &json!({"@type": "close"}));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+        while !CLOSED.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    unsafe { libc::_exit(0) }
+}
+
 enum Backend {
     Tdlib { client_id: c_int },
     Demo(crate::demo::Demo),
@@ -76,6 +104,7 @@ impl Td {
     pub fn start() -> (Arc<Td>, async_channel::Receiver<Value>) {
         execute(&json!({"@type": "setLogVerbosityLevel", "new_verbosity_level": 1}));
         let client_id = unsafe { td_create_client_id() };
+        ACTIVE_CLIENT.store(client_id, Ordering::SeqCst);
         let (updates_tx, updates_rx) = async_channel::unbounded();
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
 
@@ -230,11 +259,99 @@ fn receive_loop(pending: Pending, updates_tx: async_channel::Sender<Value>) {
             Some(kind) if kind.starts_with("update") => {
                 let closed = kind == "updateAuthorizationState"
                     && value["authorization_state"]["@type"] == "authorizationStateClosed";
+                if closed && QUITTING.load(Ordering::SeqCst) {
+                    // The app is quitting: stop touching TDLib and let `shutdown` finish.
+                    CLOSED.store(true, Ordering::SeqCst);
+                    return;
+                }
                 if updates_tx.send_blocking(value).is_err() || closed {
                     return;
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// Format a phone number the way its country writes it, e.g. "+91 90505 71190".
+///
+/// Uses TDLib's built-in table of country codes and number patterns, so it
+/// works before login and offline. Partial numbers are formatted as far as
+/// they go, which makes this usable while typing.
+pub fn format_phone(raw: &str) -> String {
+    use std::cell::RefCell;
+    thread_local! {
+        static CACHE: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    }
+
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return if raw.trim_start().starts_with('+') { "+".into() } else { String::new() };
+    }
+    if let Some(hit) = CACHE.with(|cache| cache.borrow().get(&digits).cloned()) {
+        return hit;
+    }
+
+    let info = execute(&json!({"@type": "getPhoneNumberInfoSync", "language_code": "en", "phone_number_prefix": digits}));
+    let code = info.as_ref().and_then(|i| i["country_calling_code"].as_str()).unwrap_or("");
+    // Digits not typed yet come back as '-' placeholders; drop them.
+    let local: String = info
+        .as_ref()
+        .and_then(|i| i["formatted_phone_number"].as_str())
+        .unwrap_or("")
+        .chars()
+        .filter(|c| *c != '-')
+        .collect();
+    let local = local.trim();
+
+    let formatted = if code.is_empty() || !digits.starts_with(code) {
+        format!("+{digits}")
+    } else if local.is_empty() {
+        // Country known but no pattern (or nothing after the code yet).
+        let rest = &digits[code.len()..];
+        if rest.is_empty() { format!("+{code}") } else { format!("+{code} {rest}") }
+    } else {
+        format!("+{code} {local}")
+    };
+
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() > 512 {
+            cache.clear();
+        }
+        cache.insert(digits, formatted.clone());
+    });
+    formatted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_phone;
+
+    #[test]
+    fn formats_phone_numbers_by_country() {
+        assert_eq!(format_phone("919050571190"), "+91 90505 71190");
+        assert_eq!(format_phone("+91 9050571190"), "+91 90505 71190");
+        assert_eq!(format_phone("14155550123"), "+1 415 555 0123");
+        assert_eq!(format_phone("+33612345678"), "+33 6 12 34 56 78");
+    }
+
+    #[test]
+    fn formats_partial_numbers_while_typing() {
+        assert_eq!(format_phone(""), "");
+        assert_eq!(format_phone("+"), "+");
+        assert_eq!(format_phone("+9"), "+9");
+        assert_eq!(format_phone("+91"), "+91");
+        assert_eq!(format_phone("+91905"), "+91 905");
+        assert_eq!(format_phone("+919050"), "+91 9050");
+        assert_eq!(format_phone("+9190505 7"), "+91 90505 7");
+    }
+
+    #[test]
+    fn keeps_every_digit() {
+        for number in ["919050571190", "14155550123999", "4915112345678", "999999999999", "79161234567"] {
+            let digits: String = format_phone(number).chars().filter(char::is_ascii_digit).collect();
+            assert_eq!(digits, number);
         }
     }
 }

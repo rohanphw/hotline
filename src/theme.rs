@@ -1,4 +1,5 @@
-//! Colors and metrics. A true-black theme: black canvas, neutral greys, one accent.
+//! Colors and metrics. A true-black theme: black canvas, soft rounded panels,
+//! neutral greys, one accent.
 
 use gpui::{Background, Rgba, linear_color_stop, linear_gradient};
 
@@ -19,20 +20,28 @@ pub const fn hexa(value: u32, alpha: f32) -> Rgba {
     color
 }
 
-// Surfaces: true black canvas, with near-black layers for depth.
+// Surfaces: a true black canvas with softly lifted, rounded panels floating
+// on it, and slightly lighter layers inside the panels for depth.
 pub const BG: Rgba = hex(0x000000);
-pub const SIDEBAR: Rgba = hex(0x000000);
-pub const PANEL: Rgba = hex(0x000000);
-pub const FIELD: Rgba = hex(0x131314);
-pub const HOVER: Rgba = hex(0x111112);
-pub const RAISED: Rgba = hex(0x1a1a1c);
-pub const BORDER: Rgba = hex(0x1c1c1e);
+/// Fill of the floating panels (folder rail, chat list, conversation).
+pub const SURFACE: Rgba = hex(0x0c0c0e);
+pub const SIDEBAR: Rgba = SURFACE;
+#[allow(dead_code)] // Same surface under its older name.
+pub const PANEL: Rgba = SURFACE;
+pub const FIELD: Rgba = hex(0x18181b);
+pub const HOVER: Rgba = hex(0x151518);
+pub const RAISED: Rgba = hex(0x202023);
+pub const BORDER: Rgba = hex(0x1e1e21);
+/// Barely-there separator for use inside panels.
+pub const HAIRLINE: Rgba = hexa(0xffffff, 0.05);
+/// Soft edge for floating things (menus, toasts) so they lift off the panel.
+pub const EDGE: Rgba = hexa(0xffffff, 0.08);
 pub const SCRIM: Rgba = hexa(0x000000, 0.9);
 
 // Text
 pub const TEXT: Rgba = hex(0xf5f5f7);
-pub const TEXT_DIM: Rgba = hex(0x8d8d93);
-pub const TEXT_FAINT: Rgba = hex(0x58585e);
+pub const TEXT_DIM: Rgba = hex(0x8f8f96);
+pub const TEXT_FAINT: Rgba = hex(0x6a6a72);
 
 // Brand
 pub const ACCENT: Rgba = hex(0x3b8bff);
@@ -42,22 +51,41 @@ pub const ONLINE: Rgba = hex(0x30d158);
 pub const DANGER: Rgba = hex(0xff5a52);
 
 // Chat list
-pub const ROW_ACTIVE: Rgba = hex(0x1d1d20);
+pub const ROW_ACTIVE: Rgba = hex(0x222226);
 pub const BADGE_MUTED: Rgba = hex(0x3a3a3f);
 
 // Bubbles
-pub const BUBBLE_IN: Rgba = hex(0x18181a);
+pub const BUBBLE_IN: Rgba = hex(0x1c1c1f);
 pub const BUBBLE_OUT: Rgba = hex(0x2475f0);
 pub const OUT_DIM: Rgba = hexa(0xffffff, 0.7);
 pub const OUT_TINT: Rgba = hexa(0xffffff, 0.15);
 pub const IN_TINT: Rgba = hexa(0xffffff, 0.07);
 pub const LINK: Rgba = hex(0x6aa8ff);
 pub const CODE_BG: Rgba = hexa(0x000000, 0.3);
-pub const PILL: Rgba = hex(0x131314);
+pub const PILL: Rgba = hex(0x18181b);
 
-pub const RAIL_WIDTH: f32 = 78.;
+// Layout
+pub const RAIL_WIDTH: f32 = 72.;
 pub const SIDEBAR_WIDTH: f32 = 336.;
 pub const ROW_HEIGHT: f32 = 78.;
+/// Space between the floating panels, and between them and the window edge.
+pub const GAP: f32 = 8.;
+
+// Corner radii. Everything is rounded; nested shapes use a radius smaller
+// than their container by the padding between them, so curves stay concentric.
+pub const RADIUS_PANEL: f32 = 18.;
+pub const RADIUS_ROW: f32 = 14.;
+pub const RADIUS_BUBBLE: f32 = 19.;
+/// The corner of a bubble that points at its sender.
+pub const RADIUS_BUBBLE_TAIL: f32 = 7.;
+/// Photos and videos inside a bubble (bubble radius minus the 4px inset).
+pub const RADIUS_MEDIA: f32 = 15.;
+pub const RADIUS_MENU: f32 = 14.;
+pub const RADIUS_MENU_ITEM: f32 = 9.;
+pub const RADIUS_FIELD: f32 = 14.;
+/// Small blocks inside bubbles: quotes, tiles, chips.
+pub const RADIUS_INSET: f32 = 10.;
+pub const RADIUS_TOAST: f32 = 16.;
 
 /// Telegram's seven peer colors, as top/bottom gradient pairs.
 const AVATAR_COLORS: [(u32, u32); 7] = [

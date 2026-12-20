@@ -9,7 +9,7 @@ use gpui::{
 };
 use serde_json::json;
 
-use super::{Config, Hotline, widgets::*};
+use super::{Config, Hotline, motion, widgets::*};
 use crate::{input::TextInput, store::Auth, theme};
 
 impl Hotline {
@@ -166,11 +166,11 @@ impl Hotline {
         div()
             .h(px(44.))
             .w_full()
-            .px(px(14.))
-            .rounded(px(12.))
+            .px(px(16.))
+            .rounded(px(theme::RADIUS_FIELD))
             .bg(theme::FIELD)
             .border_1()
-            .border_color(if focused { theme::ACCENT } else { theme::BORDER })
+            .border_color(if focused { theme::hexa(0x4c8dff, 0.7) } else { theme::BORDER })
             .flex()
             .items_center()
             .text_size(px(15.))
@@ -207,18 +207,18 @@ impl Hotline {
                 .on_click(cx.listener(|this, _, window, cx| this.submit_auth(window, cx)))
         };
 
-        let mut card = div().w(px(340.)).flex().flex_col().items_center().gap(px(12.)).child(
-            div()
-                .size(px(76.))
-                .mb(px(8.))
-                .rounded(px(22.))
-                .bg(theme::accent_gradient())
-                .shadow_lg()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon(ic::BOLT, 40., gpui::white())),
-        );
+        // The logo stays put; everything under it belongs to the current step.
+        let logo = div()
+            .size(px(76.))
+            .mb(px(20.))
+            .rounded(px(24.))
+            .bg(theme::accent_gradient())
+            .shadow_lg()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(ic::BOLT, 40., gpui::white()));
+        let mut card = div().w_full().flex().flex_col().items_center().gap(px(12.));
 
         card = if show_phone {
             card.child(heading("Sign in", "Enter your phone number, including the country code."))
@@ -253,7 +253,7 @@ impl Hotline {
                     let number = if phone.is_empty() {
                         "your number".to_string()
                     } else {
-                        format!("+{}", phone.trim_start_matches('+'))
+                        crate::td::format_phone(phone)
                     };
                     card.child(heading("Enter the code", format!("We sent a login code for {number} {via}.")))
                         .child(self.field(&self.code, window, cx))
@@ -341,9 +341,9 @@ impl Hotline {
             card = card.child(
                 div()
                     .w_full()
-                    .px(px(12.))
-                    .py(px(9.))
-                    .rounded(px(10.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(theme::RADIUS_FIELD))
                     .bg(theme::hexa(0xff6b6b, 0.12))
                     .text_color(theme::DANGER)
                     .text_size(px(13.))
@@ -360,8 +360,43 @@ impl Hotline {
             .flex()
             .flex_col()
             .child(drag_strip())
-            .child(div().flex_1().flex().items_center().justify_center().pb(px(60.)).child(card))
+            .child(
+                div().flex_1().flex().items_center().justify_center().pb(px(60.)).child(
+                    div()
+                        .w(px(340.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .child(logo)
+                        // Each step fades and rises in; typing within a step
+                        // keeps the same key, so it never replays mid-step.
+                        .child(motion::appear(card, ("auth-step", step_key(&step, show_phone, self.recovering)), motion::MEDIUM, 10.)),
+                ),
+            )
             .into_any_element()
+    }
+}
+
+/// Identifies the form on screen, so a new one animates in.
+fn step_key(step: &Auth, phone: bool, recovering: bool) -> u64 {
+    if phone {
+        return 100;
+    }
+    match step {
+        Auth::Starting => 0,
+        Auth::WaitParameters => 1,
+        Auth::WaitPhone => 2,
+        Auth::WaitCode { .. } => 3,
+        Auth::WaitPassword { .. } if recovering => 4,
+        Auth::WaitPassword { .. } => 5,
+        Auth::WaitQr { .. } => 6,
+        Auth::WaitEmailAddress => 7,
+        Auth::WaitEmailCode { .. } => 8,
+        Auth::WaitRegistration => 9,
+        Auth::Unsupported(_) => 10,
+        Auth::Ready => 11,
+        Auth::LoggingOut => 12,
+        Auth::Closed => 13,
     }
 }
 
@@ -391,6 +426,7 @@ fn link(id: &'static str, label: &'static str) -> Stateful<Div> {
         .text_color(theme::ACCENT)
         .cursor_pointer()
         .hover(|s| s.opacity(0.8))
+        .active(|s| s.opacity(0.6))
         .child(label)
 }
 
@@ -419,7 +455,7 @@ fn qr_code(link: &str) -> AnyElement {
     div()
         .size(px(232.))
         .p(px(16.))
-        .rounded(px(18.))
+        .rounded(px(24.))
         .bg(gpui::white())
         .child(
             canvas(

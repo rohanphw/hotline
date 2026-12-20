@@ -2,7 +2,10 @@
 
 mod auth;
 mod chat;
+mod motion;
+mod settings;
 mod sidebar;
+mod updater;
 mod widgets;
 
 use std::{
@@ -20,13 +23,17 @@ use serde_json::{Value, json};
 
 use crate::{
     input::{InputEvent, TextInput},
+    prefs::Prefs,
     store::{Auth, Changes, ListKey, Store},
     td::{self, Td},
     theme,
     util,
 };
 
-actions!(hotline, [Quit, FocusSearch, NextChat, PreviousChat, Dismiss, HideApp, Minimize, LogOut]);
+actions!(
+    hotline,
+    [Quit, FocusSearch, NextChat, PreviousChat, Dismiss, HideApp, Minimize, LogOut, OpenSettings, CheckForUpdates]
+);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -34,6 +41,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-h", HideApp, None),
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("cmd-k", FocusSearch, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("alt-down", NextChat, None),
         KeyBinding::new("alt-up", PreviousChat, None),
         KeyBinding::new("ctrl-tab", NextChat, None),
@@ -155,6 +163,11 @@ pub struct Hotline {
     notified: HashSet<i64>,
     dock_badge: i32,
 
+    // Preferences, settings and updates
+    prefs: Prefs,
+    settings: settings::State,
+    updater: updater::State,
+
     // Overlays
     notice: Option<SharedString>,
     notice_seq: u64,
@@ -204,6 +217,17 @@ impl Hotline {
                 }
             }));
         }
+        // Space the phone number the way its country writes it, as it is typed.
+        subscriptions.push(cx.subscribe_in(&phone, window, |_, input, event, _, cx| {
+            if matches!(event, InputEvent::Changed) {
+                let current = input.read(cx).text().to_string();
+                let formatted = td::format_phone(&current);
+                // Leave a trailing space alone so deleting across a gap works.
+                if formatted != current && formatted != current.trim_end() {
+                    input.update(cx, |input, cx| input.set_text(formatted, cx));
+                }
+            }
+        }));
         subscriptions.push(cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
             InputEvent::Changed => this.run_search(cx),
             InputEvent::Submit => this.open_first_result(window, cx),
@@ -218,14 +242,36 @@ impl Hotline {
         }));
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
+            motion::set_window_active(this.window_active);
             if this.window_active {
                 this.store.mark_open_chat_read();
                 if let Some(chat_id) = this.store.open.as_ref().map(|o| o.chat_id) {
                     this.retract_notification(chat_id, cx);
                 }
-                cx.notify();
             }
+            // Repaint either way: going to the background drops any
+            // animation in flight so nothing is left half-shown.
+            cx.notify();
         }));
+
+        let prefs = Prefs::load();
+        motion::set_reduced(prefs.reduce_motion);
+        motion::set_window_active(window.is_window_active());
+        let settings = settings::State::new(window, cx);
+
+        // Look for a new version shortly after launch, then every few hours.
+        if !demo || crate::update::has_test_feed() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                loop {
+                    if this.update(cx, |this, cx| if this.prefs.auto_update { this.check_for_updates(false, cx) }).is_err() {
+                        return;
+                    }
+                    cx.background_executor().timer(Duration::from_secs(4 * 60 * 60)).await;
+                }
+            })
+            .detach();
+        }
 
         Hotline {
             store: Store::new(td),
@@ -263,6 +309,9 @@ impl Hotline {
             window_active: window.is_window_active(),
             notified: HashSet::new(),
             dock_badge: 0,
+            prefs,
+            settings,
+            updater: updater::State::default(),
             notice: None,
             notice_seq: 0,
             menu: None,
@@ -312,6 +361,7 @@ impl Hotline {
             // No banner for the conversation the user is looking at right now.
             let watching = self.window_active
                 && self.at_bottom
+                && !self.settings.open
                 && self.store.open.as_ref().is_some_and(|o| o.chat_id == chat_id);
             if watching {
                 continue;
@@ -319,8 +369,11 @@ impl Hotline {
             // One banner per chat: a newer message replaces the older one.
             // The Dock icon also bounces once, which works even if banners
             // are switched off in System Settings.
-            if !self.window_active {
+            if !self.window_active && self.prefs.dock_bounce {
                 bounce_dock_icon();
+            }
+            if !self.prefs.banners {
+                continue;
             }
             self.notified.insert(chat_id);
             cx.show_system_notification(SystemNotification {
@@ -342,10 +395,7 @@ impl Hotline {
                 self.retract_notification(chat_id, cx);
             }
         }
-        if self.dock_badge != self.store.badge_count {
-            self.dock_badge = self.store.badge_count;
-            set_dock_badge(self.dock_badge);
-        }
+        self.refresh_dock_badge();
         if !self.open_when_ready.is_empty() {
             let ready: Vec<i32> = self
                 .open_when_ready
@@ -367,6 +417,12 @@ impl Hotline {
 
     fn auth_changed(&mut self, before: &Auth, cx: &mut Context<Self>) {
         self.auth_busy = false;
+        // Settings belong to the signed-in account: never carry them across
+        // a logout, however it happened (here, or ended from another device).
+        if self.store.auth != Auth::Ready {
+            self.settings.open = false;
+            self.settings.reset();
+        }
         // A refreshed QR link or re-sent code is the same step: keep the
         // user's place. Only a real step change resets the form.
         if std::mem::discriminant(before) != std::mem::discriminant(&self.store.auth) {
@@ -527,6 +583,52 @@ impl Hotline {
         .detach();
     }
 
+    fn refresh_dock_badge(&mut self) {
+        let badge = if self.prefs.dock_badge { self.store.badge_count } else { 0 };
+        if self.dock_badge != badge {
+            self.dock_badge = badge;
+            set_dock_badge(badge);
+        }
+    }
+
+    /// Notices are drawn by the conversation and by Settings; this covers
+    /// the screens that have neither (no chat selected, signing in).
+    fn render_root_notice(&self) -> Option<gpui::AnyElement> {
+        let ready = self.store.auth == Auth::Ready;
+        if ready && (self.store.open.is_some() || self.settings.open) {
+            return None;
+        }
+        let text = self.notice.clone()?;
+        let toast = div()
+            .max_w(gpui::px(460.))
+            .px(gpui::px(16.))
+            .py(gpui::px(8.))
+            .rounded(gpui::px(theme::RADIUS_TOAST))
+            .bg(theme::RAISED)
+            .border_1()
+            .border_color(theme::EDGE)
+            .shadow_lg()
+            .text_size(gpui::px(13.))
+            .child(text);
+        Some(
+            div()
+                .absolute()
+                .top(gpui::px(70.))
+                .left_0()
+                .w_full()
+                .px(gpui::px(16.))
+                .flex()
+                .justify_center()
+                .child(motion::appear(
+                    toast,
+                    gpui::ElementId::NamedInteger("root-notice-in".into(), self.notice_seq),
+                    motion::MEDIUM,
+                    -10.,
+                ))
+                .into_any_element(),
+        )
+    }
+
     fn retract_notification(&mut self, chat_id: i64, cx: &mut Context<Self>) {
         if self.notified.remove(&chat_id) {
             cx.dismiss_system_notification(&notification_tag(chat_id)).detach();
@@ -663,6 +765,8 @@ impl Hotline {
     // -- open chat ----------------------------------------------------------
 
     fn select_chat(&mut self, chat_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        // Opening a chat always shows it, even from Settings.
+        self.settings.open = false;
         self.menu = None;
         if self.store.open.as_ref().is_some_and(|o| o.chat_id == chat_id) {
             window.focus(&self.composer.focus_handle(cx), cx);
@@ -1078,6 +1182,7 @@ impl Hotline {
 
     fn log_out(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
+        self.settings.open = false;
         self.store.close_chat();
         self.request_logged(json!({"@type": "logOut"}), cx);
         cx.notify();
@@ -1115,6 +1220,8 @@ impl Hotline {
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.viewer.take().is_some() || self.menu.take().is_some() {
             cx.notify();
+        } else if self.settings.open {
+            self.close_settings(cx);
         } else if self.reply_to.is_some() || self.editing.is_some() {
             self.cancel_compose_mode(cx);
         } else if self.results.is_some() || !self.search.read(cx).is_empty() {
@@ -1130,6 +1237,7 @@ impl Hotline {
     }
 
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.open = false;
         window.focus(&self.search.focus_handle(cx), cx);
         cx.notify();
     }
@@ -1184,6 +1292,7 @@ fn format_outgoing(text: &str) -> Value {
 impl Render for Hotline {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ready = self.store.auth == Auth::Ready;
+        self.track_motion();
         div()
             .id("root")
             .size_full()
@@ -1197,19 +1306,38 @@ impl Render for Hotline {
             .on_action(cx.listener(|_, _: &HideApp, _, cx| cx.hide()))
             .on_action(cx.listener(|_, _: &Minimize, window, _| window.minimize_window()))
             .on_action(cx.listener(|this, _: &LogOut, _, cx| this.log_out(cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                if this.store.auth == Auth::Ready {
+                    this.open_settings(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| this.check_for_updates(true, cx)))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.focus_search(window, cx)))
             .on_action(cx.listener(|this, _: &NextChat, window, cx| this.step_chat(1, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousChat, window, cx| this.step_chat(-1, window, cx)))
             .map(|root| {
                 if ready {
+                    let main = if self.settings.open {
+                        self.render_settings_page(window, cx)
+                    } else {
+                        self.render_chat(window, cx)
+                    };
+                    // Floating rounded panels on the black canvas. The shell owns
+                    // the panel look, so chats and settings share the same cards.
+                    let gap = gpui::px(theme::GAP);
                     root.flex()
+                        .p(gap)
+                        .gap(gap)
+                        // The margin above the panels still moves the window.
+                        .child(auth::drag_strip().absolute().top_0().left_0().h(gap))
                         .child(self.render_sidebar(window, cx))
-                        .child(self.render_chat(window, cx))
+                        .child(widgets::panel().flex_1().min_w_0().h_full().flex().overflow_hidden().child(main))
                 } else {
                     root.child(self.render_auth(window, cx))
                 }
             })
+            .children(self.render_root_notice())
             .children(self.render_menu(window, cx))
             .children(self.render_viewer(cx))
     }

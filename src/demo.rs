@@ -18,6 +18,83 @@ struct State {
     next_id: i64,
     /// (chat_id, messages ascending)
     history: Vec<(i64, Vec<Value>)>,
+    /// Account settings: profile, notification scopes, privacy rules, sessions, cache size.
+    account: Value,
+}
+
+const MY_PHONE: &str = "15550104477";
+
+fn account() -> Value {
+    let t = now();
+    let scope = |muted: bool, preview: bool| json!({
+        "@type": "scopeNotificationSettings", "mute_for": if muted { i32::MAX } else { 0 },
+        "sound_id": "0", "show_preview": preview, "use_default_mute_stories": true, "mute_stories": false,
+        "story_sound_id": "0", "show_story_poster": true,
+        "disable_pinned_message_notifications": false, "disable_mention_notifications": false,
+    });
+    let rule = |kind: &str| json!({"@type": kind});
+    json!({
+        "first_name": "You", "last_name": "", "username": "you",
+        "bio": "Building a fast Telegram client for the Mac.",
+        "scopes": {
+            "notificationSettingsScopePrivateChats": scope(false, true),
+            "notificationSettingsScopeGroupChats": scope(false, true),
+            "notificationSettingsScopeChannelChats": scope(true, false),
+        },
+        "privacy": {
+            "userPrivacySettingShowStatus": [
+                {"@type": "userPrivacySettingRuleRestrictUsers", "user_ids": [7]},
+                rule("userPrivacySettingRuleAllowContacts"),
+                rule("userPrivacySettingRuleRestrictAll"),
+            ],
+            "userPrivacySettingShowProfilePhoto": [rule("userPrivacySettingRuleAllowAll")],
+            "userPrivacySettingShowPhoneNumber": [
+                {"@type": "userPrivacySettingRuleAllowUsers", "user_ids": [2, 8]},
+                rule("userPrivacySettingRuleRestrictAll"),
+            ],
+            "userPrivacySettingShowLinkInForwardedMessages": [rule("userPrivacySettingRuleAllowAll")],
+            "userPrivacySettingAllowCalls": [
+                rule("userPrivacySettingRuleAllowContacts"),
+                rule("userPrivacySettingRuleRestrictAll"),
+            ],
+            "userPrivacySettingAllowChatInvites": [
+                {"@type": "userPrivacySettingRuleAllowChatMembers", "chat_ids": [20]},
+                rule("userPrivacySettingRuleAllowContacts"),
+                rule("userPrivacySettingRuleRestrictAll"),
+            ],
+            "userPrivacySettingShowBio": [rule("userPrivacySettingRuleAllowAll")],
+        },
+        "sessions": [
+            {"@type": "session", "id": "7205759403792793601", "is_current": true,
+             "application_name": "Hotline", "application_version": env!("CARGO_PKG_VERSION"),
+             "is_official_application": false, "device_model": "MacBook Pro", "platform": "macOS", "system_version": "",
+             "log_in_date": t - 40 * 86_400, "last_active_date": t, "ip_address": "198.51.100.24", "location": "Berlin, Germany"},
+            {"@type": "session", "id": "7205759403792793602", "is_current": false,
+             "application_name": "Telegram iOS", "application_version": "11.5",
+             "is_official_application": true, "device_model": "iPhone 16", "platform": "iOS", "system_version": "18.2",
+             "log_in_date": t - 200 * 86_400, "last_active_date": t - 1500, "ip_address": "198.51.100.61", "location": "Berlin, Germany"},
+            {"@type": "session", "id": "7205759403792793603", "is_current": false,
+             "application_name": "Telegram Web", "application_version": "2.1",
+             "is_official_application": true, "device_model": "Firefox 133", "platform": "Linux", "system_version": "",
+             "log_in_date": t - 9 * 86_400, "last_active_date": t - 6 * 86_400, "ip_address": "203.0.113.80", "location": "Lisbon, Portugal"},
+        ],
+        "files_size": 1_284_505_600_i64, "file_count": 2317,
+    })
+}
+
+/// The signed-in user as an update, built from the editable account state.
+fn me_update(account: &Value) -> Value {
+    let name = account["username"].as_str().unwrap_or("");
+    let mut update = user(
+        ME,
+        account["first_name"].as_str().unwrap_or(""),
+        account["last_name"].as_str().unwrap_or(""),
+        5,
+        json!({"@type": "userStatusOnline"}),
+    );
+    update["user"]["phone_number"] = json!(MY_PHONE);
+    update["user"]["usernames"] = json!({"active_usernames": if name.is_empty() { vec![] } else { vec![name] }});
+    update
 }
 
 fn text(body: &str) -> Value {
@@ -54,6 +131,10 @@ fn message(id: i64, chat: i64, sender: i64, date: i64, content: Value) -> Value 
         "is_outgoing": sender == ME, "date": date, "edit_date": 0,
         "media_album_id": "0", "content": content,
     })
+}
+
+fn failure(message: &str) -> Value {
+    json!({"@type": "error", "code": 400, "message": message})
 }
 
 fn user(id: i64, first: &str, last: &str, accent: i64, status: Value) -> Value {
@@ -175,6 +256,7 @@ impl Demo {
             state: Mutex::new(State {
                 next_id: 1000,
                 history: vec![(10, maya), (20, group), (30, channel), (40, leo), (ME, saved), (50, family)],
+                account: account(),
             }),
         }
     }
@@ -185,7 +267,7 @@ impl Demo {
         let offline = |ago: i64| json!({"@type": "userStatusOffline", "was_online": t - ago});
         let mut out = vec![
             json!({"@type": "updateOption", "name": "my_id", "value": {"@type": "optionValueInteger", "value": ME.to_string()}}),
-            user(ME, "You", "", 5, online.clone()),
+            me_update(&account()),
             user(2, "Maya", "Okafor", 2, online.clone()),
             user(3, "Tomás", "Rivera", 0, offline(600)),
             user(4, "Ingrid", "Solberg", 3, online.clone()),
@@ -343,6 +425,87 @@ impl Demo {
                 let info = json!({"view_count": 0, "reactions": {"reactions": [
                     {"type": request["reaction_type"], "total_count": 1, "is_chosen": true}]}});
                 (ok, vec![json!({"@type": "updateMessageInteractionInfo", "chat_id": chat_id, "message_id": message_id, "interaction_info": info})])
+            }
+            // -- settings ---------------------------------------------------
+            "getUserFullInfo" => {
+                let bio = if request["user_id"].as_i64() == Some(ME) { state.account["bio"].clone() } else { json!("") };
+                (json!({"@type": "userFullInfo", "bio": {"@type": "formattedText", "text": bio, "entities": []}}), vec![])
+            }
+            "setName" => {
+                let first = request["first_name"].as_str().unwrap_or("").trim().to_string();
+                if first.is_empty() {
+                    return (failure("FIRSTNAME_INVALID"), vec![]);
+                }
+                state.account["first_name"] = json!(first);
+                state.account["last_name"] = request["last_name"].clone();
+                (ok, vec![me_update(&state.account)])
+            }
+            "setBio" => {
+                let bio = request["bio"].as_str().unwrap_or("");
+                if bio.chars().count() > 70 {
+                    return (failure("ABOUT_TOO_LONG"), vec![]);
+                }
+                state.account["bio"] = json!(bio);
+                (ok, vec![])
+            }
+            "setUsername" => {
+                let name = request["username"].as_str().unwrap_or("");
+                let valid = name.is_empty()
+                    || (name.len() >= 5 && name.len() <= 32 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+                // The other demo users hold their first names; "taken" is there to try the error.
+                let taken = ["maya", "tomas", "ingrid", "kenji", "amara", "priya", "taken", "telegram"];
+                if !valid {
+                    return (failure("USERNAME_INVALID"), vec![]);
+                }
+                if taken.contains(&name.to_lowercase().as_str()) {
+                    return (failure("USERNAME_OCCUPIED"), vec![]);
+                }
+                state.account["username"] = json!(name);
+                (ok, vec![me_update(&state.account)])
+            }
+            "getScopeNotificationSettings" => {
+                (state.account["scopes"][request["scope"]["@type"].as_str().unwrap_or("")].clone(), vec![])
+            }
+            "setScopeNotificationSettings" => {
+                let scope = request["scope"]["@type"].as_str().unwrap_or("").to_string();
+                state.account["scopes"][scope] = request["notification_settings"].clone();
+                (ok, vec![])
+            }
+            "getUserPrivacySettingRules" => {
+                let rules = state.account["privacy"][request["setting"]["@type"].as_str().unwrap_or("")].clone();
+                (json!({"@type": "userPrivacySettingRules", "rules": if rules.is_array() { rules } else { json!([]) }}), vec![])
+            }
+            "setUserPrivacySettingRules" => {
+                let setting = request["setting"]["@type"].as_str().unwrap_or("").to_string();
+                state.account["privacy"][setting] = request["rules"]["rules"].clone();
+                (ok, vec![])
+            }
+            "getActiveSessions" => {
+                (json!({"@type": "sessions", "sessions": state.account["sessions"], "inactive_session_ttl_days": 180}), vec![])
+            }
+            "terminateSession" => {
+                let id = request["session_id"].clone();
+                if let Some(sessions) = state.account["sessions"].as_array_mut() {
+                    sessions.retain(|s| s["id"] != id);
+                }
+                (ok, vec![])
+            }
+            "terminateAllOtherSessions" => {
+                if let Some(sessions) = state.account["sessions"].as_array_mut() {
+                    sessions.retain(|s| s["is_current"] == true);
+                }
+                (ok, vec![])
+            }
+            "getStorageStatisticsFast" => (
+                json!({"@type": "storageStatisticsFast", "files_size": state.account["files_size"],
+                       "file_count": state.account["file_count"], "database_size": 48_332_800,
+                       "language_pack_database_size": 1_376_256, "log_size": 212_480}),
+                vec![],
+            ),
+            "optimizeStorage" => {
+                state.account["files_size"] = json!(0);
+                state.account["file_count"] = json!(0);
+                (json!({"@type": "storageStatistics", "size": 0, "count": 0, "by_chat": []}), vec![])
             }
             "loadChats" => (json!({"@type": "error", "code": 404, "message": "Not Found"}), vec![]),
             "searchChats" | "searchChatsOnServer" | "searchPublicChats" => {

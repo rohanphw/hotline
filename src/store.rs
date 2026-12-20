@@ -113,9 +113,10 @@ pub enum Status {
 #[derive(Clone, Debug)]
 pub struct User {
     pub first_name: SharedString,
+    pub last_name: SharedString,
     pub name: SharedString,
-    #[allow(dead_code)]
     pub username: SharedString,
+    pub phone: SharedString,
     pub photo: Option<i32>,
     pub accent: i32,
     pub status: Status,
@@ -1108,8 +1109,17 @@ impl Store {
         let photo = self.small_photo(&v["profile_photo"]);
         let user = User {
             first_name: if is_deleted { "Deleted".into() } else { first.to_string().into() },
+            last_name: last.to_string().into(),
             name: name.into(),
-            username: st(&v["usernames"]["active_usernames"][0]).to_string().into(),
+            // The username the account can edit; collectible ones are shown
+            // first by Telegram but can't be changed from here.
+            username: match st(&v["usernames"]["editable_username"]) {
+                "" => st(&v["usernames"]["active_usernames"][0]),
+                editable => editable,
+            }
+            .to_string()
+            .into(),
+            phone: st(&v["phone_number"]).to_string().into(),
             photo,
             accent: int(&v["accent_color_id"]) as i32,
             status: parse_status(&v["status"]),
@@ -1211,6 +1221,10 @@ impl Store {
                 self.files.insert(id, path.to_string().into());
                 return true;
             }
+        } else if self.files.remove(&id).is_some() {
+            // The local copy is gone (cache cleared); ask again when it is next shown.
+            self.requested_files.borrow_mut().remove(&id);
+            return true;
         }
         false
     }
@@ -1413,7 +1427,7 @@ impl Store {
                         .trim()
                         .to_string()
                         .into(),
-                    phone: st(&contact["phone_number"]).to_string().into(),
+                    phone: crate::td::format_phone(st(&contact["phone_number"])).into(),
                 }
             }
             "messagePoll" => {

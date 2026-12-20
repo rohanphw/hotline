@@ -6,10 +6,12 @@
 mod assets;
 mod demo;
 mod input;
+mod prefs;
 mod store;
 mod td;
 mod theme;
 mod ui;
+mod update;
 mod util;
 
 use gpui::{
@@ -46,8 +48,13 @@ fn main() {
     application().with_assets(assets::Assets).run(move |cx: &mut App| {
         input::bind_keys(cx);
         ui::bind_keys(cx);
+        // Every way of quitting (menu, Dock, logout, update) ends here.
+        cx.on_app_quit(|_| async { td::shutdown() }).detach();
         cx.set_menus([
             Menu::new(theme::APP_NAME).items([
+                MenuItem::action("Settings…", ui::OpenSettings),
+                MenuItem::action("Check for Updates…", ui::CheckForUpdates),
+                MenuItem::separator(),
                 MenuItem::action("Log Out", ui::LogOut),
                 MenuItem::separator(),
                 MenuItem::action(format!("Hide {}", theme::APP_NAME), ui::HideApp),

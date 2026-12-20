@@ -5,7 +5,7 @@ use gpui::{
     SharedString, Window, div, prelude::*, px, uniform_list,
 };
 
-use super::{Hotline, Menu, MenuTarget, auth::drag_strip, widgets::*};
+use super::{Hotline, Menu, MenuTarget, auth::drag_strip, motion, widgets::*};
 use crate::{
     store::{ChatKind, Connection, ListKey, Sending, Status},
     theme, util,
@@ -13,12 +13,29 @@ use crate::{
 
 impl Hotline {
     pub(super) fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // The shell owns the panel look: whatever fills the list slot (chats or
+        // the settings menu) is drawn on the same floating card.
         div()
             .h_full()
             .flex_none()
             .flex()
+            .gap(px(theme::GAP))
             .child(self.render_rail(cx))
-            .child(self.render_chat_column(window, cx))
+            .child(
+                panel()
+                    .w(px(theme::SIDEBAR_WIDTH))
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(div().flex_1().min_h_0().flex().flex_col().child(if self.settings.open {
+                        self.render_settings_column(window, cx)
+                    } else {
+                        self.render_chat_column(window, cx)
+                    }))
+                    .children(self.render_update_banner(cx)),
+            )
             .into_any_element()
     }
 
@@ -30,24 +47,26 @@ impl Hotline {
         let active = self.list_key;
         let searching = self.results.is_some();
 
-        div()
+        // The traffic lights float over the top of this panel; the drag strip
+        // keeps that area clear and lets the window be moved from it.
+        panel()
             .w(px(theme::RAIL_WIDTH))
             .h_full()
             .flex_none()
             .flex()
             .flex_col()
-            .bg(theme::SIDEBAR)
-            .border_r_1()
-            .border_color(theme::BORDER)
-            .child(drag_strip().h(px(46.)))
+            .overflow_hidden()
+            .child(drag_strip().h(px(38.)))
             .child(
                 div()
                     .id("rail")
                     .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
-                    .px(px(7.))
+                    .gap(px(4.))
+                    .px(px(6.))
+                    .pt(px(2.))
                     .overflow_y_scroll()
                     .children(tabs.into_iter().enumerate().map(|(ix, (key, name, glyph))| {
                         let selected = key == active && !searching;
@@ -55,16 +74,34 @@ impl Hotline {
                         let color: Rgba = if selected { theme::ACCENT } else { theme::TEXT_DIM };
                         div()
                             .id(("rail-item", ix))
-                            .h(px(60.))
+                            .h(px(58.))
                             .flex_none()
-                            .rounded(px(12.))
+                            .relative()
+                            .rounded(px(theme::RADIUS_ROW))
                             .flex()
                             .flex_col()
                             .items_center()
                             .justify_center()
                             .gap(px(5.))
                             .cursor_pointer()
-                            .map(|item| if selected { item.bg(theme::ACCENT_SOFT) } else { item.hover(|s| s.bg(theme::HOVER)) })
+                            .when(!selected, |item| {
+                                item.hover(|s| s.bg(theme::hexa(0xffffff, 0.05))).active(|s| s.bg(theme::hexa(0xffffff, 0.09)))
+                            })
+                            // The selected tint fades in when the folder changes:
+                            // this layer only exists while the tab is selected.
+                            .when(selected, |item| {
+                                item.child(motion::fade(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .size_full()
+                                        .rounded(px(theme::RADIUS_ROW))
+                                        .bg(theme::ACCENT_SOFT),
+                                    ("rail-selected", ix),
+                                    motion::FAST,
+                                ))
+                            })
                             .child(
                                 div().relative().child(icon(glyph, 24., color)).when(unread > 0 && key != ListKey::Archive, |wrap| {
                                     wrap.child(
@@ -103,11 +140,25 @@ impl Hotline {
                                     .child(name),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_settings(cx);
                                 this.clear_search(cx);
                                 this.select_list(key, cx);
                                 cx.notify();
                             }))
                     })),
+            )
+            .child(
+                div().flex_none().pt(px(6.)).pb(px(12.)).flex().justify_center().child(
+                    icon_button("open-settings", ic::SETTINGS, 40.)
+                        .when(self.settings.open, |b| b.bg(theme::ACCENT_SOFT))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.settings.open {
+                                this.close_settings(cx);
+                            } else {
+                                this.open_settings(window, cx);
+                            }
+                        })),
+                ),
             )
             .into_any_element()
     }
@@ -138,19 +189,28 @@ impl Hotline {
                     .unwrap_or_else(|| "Chats".into()),
             },
         };
-        let header = drag_strip().h(px(46.)).flex().items_center().justify_center().child(
-            div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(title),
+        let title = div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(title);
+        let header = drag_strip().h(px(48.)).flex().items_center().justify_center().child(
+            // While the connection is being established the title breathes.
+            // Not while simply offline: that can last for hours, and a
+            // repeating animation repaints the whole time.
+            if matches!(self.store.connection, Connection::Ready | Connection::WaitingForNetwork) {
+                title.into_any_element()
+            } else {
+                motion::pulse(title, "connection-title")
+            },
         );
 
-        let search = div().px(px(12.)).pb(px(8.)).flex_none().child(
+        let search = div().px(px(12.)).pb(px(10.)).flex_none().child(
             div()
                 .h(px(36.))
-                .px(px(11.))
+                .pl(px(13.))
+                .pr(px(9.))
                 .gap(px(8.))
-                .rounded(px(11.))
+                .rounded_full()
                 .bg(theme::FIELD)
                 .border_1()
-                .border_color(if search_focused { theme::ACCENT } else { theme::FIELD })
+                .border_color(if search_focused { theme::hexa(0x4c8dff, 0.6) } else { theme::FIELD })
                 .flex()
                 .items_center()
                 .child(icon(ic::SEARCH, 15., theme::TEXT_FAINT))
@@ -170,6 +230,8 @@ impl Hotline {
                             .justify_center()
                             .cursor_pointer()
                             .bg(theme::RAISED)
+                            .hover(|s| s.bg(theme::BADGE_MUTED))
+                            .active(|s| s.opacity(0.7))
                             .child(icon(ic::CLOSE, 11., theme::TEXT_DIM))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.clear_search(cx);
@@ -180,21 +242,22 @@ impl Hotline {
         );
 
         let list: AnyElement = if count == 0 {
+            let loading = !searching && self.loading_lists.contains(&self.list_key);
             let message = if searching {
                 "No chats found"
-            } else if self.loading_lists.contains(&self.list_key) {
+            } else if loading {
                 "Loading chats…"
             } else {
                 "No chats here yet"
             };
+            let label = div().text_color(theme::TEXT_FAINT).child(message);
             div()
                 .flex_1()
                 .flex()
                 .items_center()
                 .justify_center()
                 .pb(px(60.))
-                .text_color(theme::TEXT_FAINT)
-                .child(message)
+                .child(if loading { motion::pulse(label, "chats-loading") } else { label.into_any_element() })
                 .into_any_element()
         } else {
             uniform_list(
@@ -221,15 +284,15 @@ impl Hotline {
             .into_any_element()
         };
 
+        // Transparent: the shell draws the panel. The bottom padding keeps the
+        // list's square clip clear of the panel's rounded corners.
         div()
-            .w(px(theme::SIDEBAR_WIDTH))
-            .h_full()
-            .flex_none()
+            .w_full()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
-            .bg(theme::SIDEBAR)
-            .border_r_1()
-            .border_color(theme::BORDER)
+            .pb(px(6.))
             .child(header)
             .child(search)
             .child(list)
@@ -243,7 +306,7 @@ impl Hotline {
             .h(px(theme::ROW_HEIGHT))
             .w_full()
             .px(px(8.))
-            .py(px(2.));
+            .py(px(1.));
         let Some(chat) = store.chats.get(&chat_id) else {
             return row.into_any_element();
         };
@@ -361,16 +424,43 @@ impl Hotline {
             .child(preview.flex_1().min_w_0().text_size(px(13.5)).line_height(px(18.)))
             .child(markers);
 
+        // Selection highlight, as a layer under the row's content so it can
+        // fade in on the newly opened chat and out on the previous one. Only
+        // rows whose state changed a moment ago are animated, so rows scrolling
+        // into view never replay it and the list stays as cheap as before.
+        let layer = || {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .rounded(px(theme::RADIUS_ROW))
+                .bg(theme::ROW_ACTIVE)
+        };
+        let switched = motion::recent("open-chat", motion::FAST);
+        let highlight: Option<AnyElement> = if active {
+            Some(match switched {
+                Some(_) => motion::fade(layer(), ElementId::NamedInteger("row-on".into(), chat_id as u64), motion::FAST),
+                None => layer().into_any_element(),
+            })
+        } else if switched == Some(Some(chat_id as u64)) {
+            Some(motion::fade_out(layer(), ElementId::NamedInteger("row-off".into(), chat_id as u64), motion::FAST))
+        } else {
+            None
+        };
+
         row.child(
             div()
                 .size_full()
+                .relative()
                 .px(px(9.))
                 .gap(px(12.))
-                .rounded(px(14.))
+                .rounded(px(theme::RADIUS_ROW))
                 .flex()
                 .items_center()
                 .cursor_pointer()
-                .map(|inner| if active { inner.bg(theme::ROW_ACTIVE) } else { inner.hover(|s| s.bg(theme::HOVER)) })
+                .when(!active, |inner| inner.hover(|s| s.bg(theme::HOVER)))
+                .children(highlight)
                 .child(picture)
                 .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.)).child(top).child(bottom)),
         )
