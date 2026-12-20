@@ -1,0 +1,1778 @@
+//! Conversation features beyond plain messages: membership, pinned messages,
+//! jumping to a message, forwarding, mentions, Telegram links, comment
+//! threads and delete options. Rendering of the dialogs lives in `overlay`.
+
+mod logic;
+mod overlay;
+
+use std::{collections::HashMap, ops::Range, time::Duration};
+
+use gpui::{AnyWindowHandle, App, AppContext, Context, Entity, Focusable, ListOffset, SharedString, Subscription, Window, px};
+use serde_json::{Value, json};
+
+use logic::TgLink;
+pub(super) use logic::{BottomBar, Gone};
+
+use super::Hotline;
+use crate::{
+    input::{InputEvent, TextInput},
+    store::{Chat, ChatKind, ListKey, Membership, Message, Origin, Sender, Sending, Thread, preview_text},
+};
+
+/// One pinned message, as the bar under the header shows it.
+pub(super) struct Pin {
+    pub id: i64,
+    pub text: SharedString,
+}
+
+pub(super) struct MentionItem {
+    pub user_id: i64,
+    pub name: SharedString,
+    pub first_name: SharedString,
+    pub username: SharedString,
+    pub photo: Option<i32>,
+    pub accent: i32,
+}
+
+/// The member list offered while an "@name" is being typed.
+pub(super) struct MentionPopup {
+    /// Bytes of the composer text from the "@" to the caret.
+    range: Range<usize>,
+    query: String,
+    pub items: Vec<MentionItem>,
+    pub selected: usize,
+}
+
+pub(super) struct Forward {
+    from_chat: i64,
+    ids: Vec<i64>,
+    /// Saved Messages, then recent chats that can be written to.
+    base: Vec<i64>,
+    results: Option<Vec<i64>>,
+    selected: usize,
+    seq: u64,
+    sending: bool,
+    error: Option<SharedString>,
+}
+
+impl Forward {
+    fn shown(&self) -> &[i64] {
+        self.results.as_deref().unwrap_or(&self.base)
+    }
+}
+
+/// What an invite link leads to, before joining.
+pub(super) struct Invite {
+    link: String,
+    title: SharedString,
+    description: SharedString,
+    photo: Option<i32>,
+    accent: i32,
+    members: i32,
+    channel: bool,
+    /// Joining sends a request an admin has to approve.
+    request: bool,
+    busy: bool,
+    error: Option<SharedString>,
+}
+
+pub(super) struct DeleteDialog {
+    chat_id: i64,
+    message_id: i64,
+    for_all: bool,
+    for_self: bool,
+    /// Offer to delete everything this member sent (group admins only).
+    sender: Option<(i64, SharedString)>,
+}
+
+/// What Telegram allows for one message.
+#[derive(Clone, Copy)]
+pub(super) struct Props {
+    pub edit: bool,
+    pub pin: bool,
+    pub forward: bool,
+    pub copy: bool,
+    pub delete_self: bool,
+    pub delete_all: bool,
+}
+
+pub struct State {
+    window: AnyWindowHandle,
+    /// Chat the per-chat state below belongs to.
+    chat_id: i64,
+
+    /// Newest first.
+    pub(super) pinned: Vec<Pin>,
+    pub(super) pinned_ix: usize,
+    pinned_seq: u64,
+    /// Chat -> newest pinned message when the user hid the bar.
+    pinned_hidden: HashMap<i64, i64>,
+
+    /// Administrators of the open group: user -> title to show.
+    admins: HashMap<i64, SharedString>,
+
+    /// A message to show once its chat is open.
+    pending_jump: Option<(i64, i64)>,
+    jump_seq: u64,
+    /// Message that was just jumped to; it flashes briefly.
+    pub(super) highlight: Option<i64>,
+    highlight_seq: u64,
+
+    pub(super) mention: Option<MentionPopup>,
+    mention_seq: u64,
+    /// Names inserted for people without usernames, who they stand for and
+    /// where in the composer text they are.
+    text_mentions: Vec<logic::PendingMention>,
+    /// The composer text those positions refer to.
+    mention_text: String,
+    composer_sub: Option<Subscription>,
+    mention_jump_busy: bool,
+
+    pub(super) forward: Option<Forward>,
+    forward_search: Entity<TextInput>,
+    pub(super) invite: Option<Invite>,
+    pub(super) delete: Option<DeleteDialog>,
+
+    /// Properties of the message the context menu is open on.
+    props: Option<(i64, Props)>,
+    /// A notice that offers to open a chat: (notice number, chat).
+    notice_action: Option<(u64, i64)>,
+    pub(super) joining: Option<i64>,
+    comments_busy: bool,
+    /// "Delete chat" under a chat we are no longer in was clicked once and
+    /// waits for its confirming click.
+    pub(super) delete_chat_armed: Option<i64>,
+    delete_chat_seq: u64,
+    deleting_chat: Option<i64>,
+    /// Bumped when a chat opens; its first fetches wait a moment for it.
+    opened_seq: u64,
+    /// Chat whose pinned messages are about to be fetched again.
+    pinned_reload: Option<i64>,
+
+    _subscriptions: Vec<Subscription>,
+}
+
+impl State {
+    pub fn new(window: &mut Window, cx: &mut Context<Hotline>) -> Self {
+        let forward_search = cx.new(|cx| TextInput::new(cx, "Search chats"));
+        let subscription = cx.subscribe_in(&forward_search, window, |this, _, event, window, cx| match event {
+            InputEvent::Changed => this.forward_search_changed(cx),
+            InputEvent::Submit => this.forward_pick_selected(cx),
+            InputEvent::Escape => this.close_forward(window, cx),
+            InputEvent::UpWhenEmpty => {}
+        });
+        State {
+            window: window.window_handle(),
+            chat_id: 0,
+            pinned: Vec::new(),
+            pinned_ix: 0,
+            pinned_seq: 0,
+            pinned_hidden: HashMap::new(),
+            admins: HashMap::new(),
+            pending_jump: None,
+            jump_seq: 0,
+            highlight: None,
+            highlight_seq: 0,
+            mention: None,
+            mention_seq: 0,
+            text_mentions: Vec::new(),
+            mention_text: String::new(),
+            composer_sub: None,
+            mention_jump_busy: false,
+            forward: None,
+            forward_search,
+            invite: None,
+            delete: None,
+            props: None,
+            notice_action: None,
+            joining: None,
+            comments_busy: false,
+            delete_chat_armed: None,
+            delete_chat_seq: 0,
+            deleting_chat: None,
+            opened_seq: 0,
+            pinned_reload: None,
+            _subscriptions: vec![subscription],
+        }
+    }
+
+    /// Forget everything; the account changed.
+    pub fn reset(&mut self) {
+        self.chat_id = 0;
+        self.pinned.clear();
+        self.pinned_ix = 0;
+        self.pinned_seq += 1;
+        self.pinned_hidden.clear();
+        self.admins.clear();
+        self.pending_jump = None;
+        self.jump_seq += 1;
+        self.highlight = None;
+        self.mention = None;
+        self.mention_seq += 1;
+        self.text_mentions.clear();
+        self.mention_jump_busy = false;
+        self.forward = None;
+        self.invite = None;
+        self.delete = None;
+        self.props = None;
+        self.notice_action = None;
+        self.joining = None;
+        self.comments_busy = false;
+        self.delete_chat_armed = None;
+        self.delete_chat_seq += 1;
+        self.deleting_chat = None;
+        self.opened_seq += 1;
+        self.pinned_reload = None;
+    }
+}
+
+/// How long a chat has to stay open before its extras are fetched, and how
+/// long a burst of pin changes is gathered into one reload.
+const SETTLE: Duration = Duration::from_millis(150);
+
+/// Small helpers on JSON that TDLib returns.
+fn int(v: &Value) -> i64 {
+    match v {
+        Value::Number(n) => n.as_i64().unwrap_or(0),
+        Value::String(s) => s.parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+impl Hotline {
+    // -- plumbing -----------------------------------------------------------
+
+    /// Run `f` with the window, from somewhere that has none (a finished
+    /// request, an update). Runs on the next turn of the event loop.
+    fn in_window(
+        &self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let handle = self.convo.window;
+        cx.spawn(async move |this, cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    this.update(cx, |this, cx| f(this, window, cx)).ok();
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Sees every TDLib update, after the store has applied it.
+    pub(super) fn convo_update(&mut self, update: &Value, cx: &mut Context<Self>) {
+        let Some(kind) = update["@type"].as_str() else { return };
+        match kind {
+            "updateMessageIsPinned" => {
+                if int(&update["chat_id"]) == self.convo.chat_id && self.shows_whole_chat() {
+                    self.reload_pinned_soon(cx);
+                }
+            }
+            "updateMessageContent" => {
+                let id = int(&update["message_id"]);
+                if int(&update["chat_id"]) == self.convo.chat_id && self.convo.pinned.iter().any(|p| p.id == id) {
+                    self.load_pinned(cx);
+                }
+            }
+            "updateDeleteMessages" => {
+                if int(&update["chat_id"]) == self.convo.chat_id
+                    && !update["from_cache"].as_bool().unwrap_or(false)
+                    && !self.convo.pinned.is_empty()
+                {
+                    let deleted: Vec<i64> = update["message_ids"].as_array().into_iter().flatten().map(int).collect();
+                    let before = self.convo.pinned.len();
+                    self.convo.pinned.retain(|p| !deleted.contains(&p.id));
+                    if self.convo.pinned.len() != before {
+                        self.convo.pinned_ix = self.convo.pinned_ix.min(self.convo.pinned.len().saturating_sub(1));
+                        cx.notify();
+                    }
+                }
+            }
+            "updateNewMessage" => {
+                // Our own message while looking at old history: go to it.
+                let message = &update["message"];
+                let detached = self.store.open.as_ref().is_some_and(|o| {
+                    o.chat_id == int(&message["chat_id"])
+                        && !o.at_tail
+                        && o.thread.as_ref().is_none_or(|t| {
+                            message["topic_id"]["@type"] == "messageTopicThread"
+                                && int(&message["topic_id"]["message_thread_id"]) == t.thread_id
+                        })
+                });
+                if detached && message["is_outgoing"].as_bool().unwrap_or(false) {
+                    self.jump_to_latest(cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Escape: close whatever this area has open. True if something closed.
+    pub(super) fn convo_dismiss(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.convo.delete.take().is_some() || self.convo.invite.take().is_some() {
+            cx.notify();
+            return true;
+        }
+        if self.convo.forward.is_some() {
+            self.in_window(cx, |this, window, cx| this.close_forward(window, cx));
+            return true;
+        }
+        // A list with no matches isn't on screen: nothing to close.
+        let listed = self.convo.mention.take().is_some_and(|popup| !popup.items.is_empty());
+        self.convo.mention_seq += 1;
+        if listed {
+            cx.notify();
+            return true;
+        }
+        // In a comment thread, Escape goes back to the channel once nothing
+        // else is left to close.
+        let in_thread = self.store.open.as_ref().is_some_and(|o| o.thread.is_some());
+        let nothing_else = self.manage.open.is_none()
+            && self.info.open.is_none()
+            && !self.settings.open
+            && self.reply_to.is_none()
+            && self.editing.is_none()
+            && self.results.is_none()
+            && self.search.read(cx).is_empty();
+        if in_thread && nothing_else {
+            self.in_window(cx, |this, window, cx| this.close_thread(window, cx));
+            return true;
+        }
+        false
+    }
+
+    /// Whether the open conversation is a chat's own history (not a thread).
+    fn shows_whole_chat(&self) -> bool {
+        self.store.open.as_ref().is_some_and(|o| o.thread.is_none())
+    }
+
+    /// A chat (or comment thread) was just put on screen.
+    pub(super) fn convo_chat_opened(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        let convo = &mut self.convo;
+        convo.chat_id = chat_id;
+        convo.pinned.clear();
+        convo.pinned_ix = 0;
+        convo.pinned_seq += 1;
+        convo.admins.clear();
+        convo.mention = None;
+        convo.mention_seq += 1;
+        convo.text_mentions.clear();
+        convo.mention_jump_busy = false;
+        convo.props = None;
+        convo.highlight = None;
+        convo.jump_seq += 1;
+        if convo.pinned_hidden.len() > 256 {
+            convo.pinned_hidden.clear();
+        }
+        if convo.composer_sub.is_none() {
+            let composer = self.composer.clone();
+            convo.composer_sub = Some(cx.subscribe(&composer, |this, _, event, cx| {
+                if matches!(event, InputEvent::Changed) {
+                    this.mention_refresh(cx);
+                }
+            }));
+        }
+        convo.delete_chat_armed = None;
+        convo.pinned_reload = None;
+        // Pinned messages and admin titles wait until the chat has stayed
+        // open for a moment, so stepping through chats doesn't fetch them
+        // for every chat passed on the way.
+        convo.opened_seq += 1;
+        let seq = convo.opened_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTLE).await;
+            this.update(cx, |this, cx| {
+                if this.convo.opened_seq != seq || this.convo.chat_id != chat_id {
+                    return;
+                }
+                let Some(chat) = this.store.chats.get(&chat_id) else { return };
+                let (group, secret) = (chat.is_group(), matches!(chat.kind, ChatKind::Secret { .. }));
+                if this.shows_whole_chat() && !secret {
+                    this.load_pinned(cx);
+                }
+                if group {
+                    this.load_admins(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Pins changed: fetch them again shortly, once for a burst of changes.
+    fn reload_pinned_soon(&mut self, cx: &mut Context<Self>) {
+        let chat_id = self.convo.chat_id;
+        if self.convo.pinned_reload == Some(chat_id) {
+            return;
+        }
+        self.convo.pinned_reload = Some(chat_id);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTLE).await;
+            this.update(cx, |this, cx| {
+                if this.convo.pinned_reload != Some(chat_id) {
+                    return;
+                }
+                this.convo.pinned_reload = None;
+                if this.convo.chat_id == chat_id && this.shows_whole_chat() {
+                    this.load_pinned(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Whether one of this area's dialogs covers the window.
+    pub(super) fn convo_overlay_open(&self) -> bool {
+        self.convo.delete.is_some() || self.convo.invite.is_some() || self.convo.forward.is_some()
+    }
+
+    // -- membership ---------------------------------------------------------
+
+    /// What belongs under the messages of the open conversation.
+    pub(super) fn bottom_bar(&self, chat: &Chat) -> BottomBar {
+        let group = self.store.group(chat);
+        let bar = logic::bottom_bar(chat.kind, group, chat.permissions);
+        // Comments are open to everyone unless the group insists on joining.
+        let thread = self.store.open.as_ref().is_some_and(|o| o.chat_id == chat.id && o.thread.is_some());
+        if thread && matches!(bar, BottomBar::Join { .. } | BottomBar::Gone(Gone::Left)) && group.is_some_and(|g| !g.join_to_send) {
+            return BottomBar::Composer;
+        }
+        bar
+    }
+
+    /// Whether messages can be sent to a chat (for the forward picker).
+    fn can_write(&self, chat: &Chat) -> bool {
+        logic::bottom_bar(chat.kind, self.store.group(chat), chat.permissions) == BottomBar::Composer
+    }
+
+    pub(super) fn can_pin_here(&self, chat: &Chat) -> bool {
+        self.shows_whole_chat() && logic::can_pin(chat.kind, self.store.group(chat), chat.permissions)
+    }
+
+    pub(super) fn join_chat(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        if self.convo.joining.is_some() {
+            return;
+        }
+        self.convo.joining = Some(chat_id);
+        let by_request = self.store.chats.get(&chat_id).and_then(|c| self.store.group(c)).is_some_and(|g| g.join_by_request);
+        let response = self.store.td.request(json!({"@type": "joinChat", "chat_id": chat_id}));
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                this.convo.joining = None;
+                match result {
+                    Ok(_) if by_request => this.show_notice("Join request sent. An admin has to approve it.", cx),
+                    Ok(_) => {}
+                    Err(error) if error.message.contains("INVITE_REQUEST_SENT") => {
+                        this.show_notice("Join request sent. An admin has to approve it.", cx)
+                    }
+                    Err(error) => this.show_notice(join_error(&error.message), cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Remove a chat we are no longer part of from this account. The first
+    /// click arms the button, which disarms by itself after a few seconds;
+    /// the second one deletes.
+    pub(super) fn delete_chat(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        if self.convo.deleting_chat.is_some() {
+            return;
+        }
+        if self.convo.delete_chat_armed != Some(chat_id) {
+            self.convo.delete_chat_seq += 1;
+            let seq = self.convo.delete_chat_seq;
+            self.convo.delete_chat_armed = Some(chat_id);
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                this.update(cx, |this, cx| {
+                    if this.convo.delete_chat_seq == seq && this.convo.delete_chat_armed.take().is_some() {
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
+        self.convo.delete_chat_armed = None;
+        self.convo.deleting_chat = Some(chat_id);
+        let seq = self.convo.delete_chat_seq;
+        let response = self.store.td.request(json!({
+            "@type": "deleteChatHistory", "chat_id": chat_id, "remove_from_chat_list": true, "revoke": false,
+        }));
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                // The account changed meanwhile: nothing here is about it.
+                if this.convo.delete_chat_seq != seq {
+                    return;
+                }
+                this.convo.deleting_chat = None;
+                match result {
+                    // The chat goes away only once Telegram has removed it.
+                    Ok(_) => {
+                        if this.store.open.as_ref().is_some_and(|o| o.chat_id == chat_id) {
+                            this.close_chat(cx);
+                        }
+                    }
+                    Err(error) => this.show_notice(error.to_string(), cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Open the supergroup a basic group was upgraded to.
+    pub(super) fn open_upgraded(&mut self, supergroup_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        match self.store.supergroup_chat(supergroup_id) {
+            Some(chat_id) => self.select_chat(chat_id, window, cx),
+            None => {
+                // Not loaded yet: ask Telegram for the chat, then open it.
+                let response = self.store.td.request(json!({
+                    "@type": "createSupergroupChat", "supergroup_id": supergroup_id, "force": false,
+                }));
+                cx.spawn(async move |this, cx| {
+                    let result = response.await;
+                    this.update(cx, |this, cx| match result {
+                        Ok(chat) => this.open_chat_when_known(int(&chat["id"]), None, cx),
+                        Err(error) => this.show_notice(error.to_string(), cx),
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
+    }
+
+    // -- header -------------------------------------------------------------
+
+    /// "1,284 members, 37 online" / "48,210 subscribers".
+    pub(super) fn group_subtitle(&self, chat: &Chat) -> SharedString {
+        let channel = chat.is_channel();
+        let count = self.store.member_count(chat);
+        if count <= 0 {
+            return if channel { "channel".into() } else { "group".into() };
+        }
+        let members = crate::util::members_label(count, channel);
+        match self.store.online_counts.get(&chat.id).copied().filter(|n| *n > 0 && !channel) {
+            Some(online) => format!("{members}, {} online", crate::util::compact_count(online)).into(),
+            None => members.into(),
+        }
+    }
+
+    // -- administrators -----------------------------------------------------
+
+    fn load_admins(&mut self, cx: &mut Context<Self>) {
+        let chat_id = self.convo.chat_id;
+        let response = self.store.td.request(json!({"@type": "getChatAdministrators", "chat_id": chat_id}));
+        cx.spawn(async move |this, cx| {
+            let Ok(found) = response.await else { return };
+            this.update(cx, |this, cx| {
+                if this.convo.chat_id != chat_id {
+                    return;
+                }
+                this.convo.admins = found["administrators"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|admin| {
+                        let title = match admin["custom_title"].as_str().unwrap_or("") {
+                            "" if admin["is_owner"].as_bool().unwrap_or(false) => "owner".to_string(),
+                            "" => "admin".to_string(),
+                            custom => custom.to_string(),
+                        };
+                        (int(&admin["user_id"]), title.into())
+                    })
+                    .collect();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Tag shown beside a sender's name in a group: their admin title, or
+    /// what kind of sender this is when it is not a person.
+    pub(super) fn sender_tag(&self, chat: &Chat, message: &Message) -> Option<SharedString> {
+        if !message.tag.is_empty() {
+            return Some(message.tag.clone());
+        }
+        match message.sender {
+            Sender::User(id) => self.convo.admins.get(&id).cloned(),
+            // Posted as the group itself: an anonymous admin.
+            Sender::Chat(id) if id == chat.id => Some("admin".into()),
+            Sender::Chat(id) => self.store.chats.get(&id).filter(|c| c.is_channel()).map(|_| "channel".into()),
+        }
+    }
+
+    // -- pinned messages ----------------------------------------------------
+
+    fn load_pinned(&mut self, cx: &mut Context<Self>) {
+        let chat_id = self.convo.chat_id;
+        self.convo.pinned_seq += 1;
+        let seq = self.convo.pinned_seq;
+        let response = self.store.td.request(json!({
+            "@type": "searchChatMessages", "chat_id": chat_id, "query": "", "from_message_id": 0,
+            "offset": 0, "limit": 50, "filter": {"@type": "searchMessagesFilterPinned"},
+        }));
+        cx.spawn(async move |this, cx| {
+            let Ok(found) = response.await else { return };
+            this.update(cx, |this, cx| {
+                if this.convo.pinned_seq != seq || this.convo.chat_id != chat_id {
+                    return;
+                }
+                let shown = this.convo.pinned.get(this.convo.pinned_ix).map(|p| p.id);
+                let mut pins: Vec<Pin> = Vec::new();
+                for message in found["messages"].as_array().into_iter().flatten().filter(|m| m.is_object()) {
+                    let message = this.store.parse_message(message);
+                    pins.push(Pin { id: message.id, text: preview_text(&message.content) });
+                }
+                pins.sort_by(|a, b| b.id.cmp(&a.id));
+                pins.dedup_by_key(|p| p.id);
+                let ids: Vec<i64> = pins.iter().map(|p| p.id).collect();
+                this.convo.pinned_ix = logic::keep_pinned(shown, &ids);
+                this.convo.pinned = pins;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The pin the bar shows right now, with its position ("2 of 3"), unless
+    /// the bar is hidden or there is nothing pinned.
+    pub(super) fn shown_pin(&self) -> Option<(&Pin, usize, usize)> {
+        let convo = &self.convo;
+        let newest = convo.pinned.first()?;
+        if !self.shows_whole_chat() || convo.pinned_hidden.get(&convo.chat_id) == Some(&newest.id) {
+            return None;
+        }
+        let ix = convo.pinned_ix.min(convo.pinned.len() - 1);
+        Some((&convo.pinned[ix], ix, convo.pinned.len()))
+    }
+
+    /// Clicking the bar shows the pinned message, then offers the next older one.
+    pub(super) fn pinned_clicked(&mut self, cx: &mut Context<Self>) {
+        let Some((pin, ix, count)) = self.shown_pin() else { return };
+        let id = pin.id;
+        self.convo.pinned_ix = logic::next_pinned(ix, count);
+        self.jump_to_message(self.convo.chat_id, id, cx);
+    }
+
+    /// Hide the bar until something newer is pinned.
+    pub(super) fn hide_pinned(&mut self, cx: &mut Context<Self>) {
+        if let Some(newest) = self.convo.pinned.first() {
+            self.convo.pinned_hidden.insert(self.convo.chat_id, newest.id);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn unpin_shown(&mut self, cx: &mut Context<Self>) {
+        let Some((pin, ..)) = self.shown_pin() else { return };
+        let request = json!({"@type": "unpinChatMessage", "chat_id": self.convo.chat_id, "message_id": pin.id});
+        self.request_logged(request, cx);
+    }
+
+    /// Context menu: pin a message (quietly, for everyone) or unpin it.
+    pub(super) fn toggle_message_pin(&mut self, message_id: i64, cx: &mut Context<Self>) {
+        self.menu = None;
+        let Some(message) = self.store.find_message(message_id) else { return };
+        let chat_id = message.chat_id;
+        let request = if message.pinned {
+            json!({"@type": "unpinChatMessage", "chat_id": chat_id, "message_id": message_id})
+        } else {
+            // A fresh pin should be seen even if the bar was hidden before.
+            self.convo.pinned_hidden.remove(&chat_id);
+            json!({
+                "@type": "pinChatMessage", "chat_id": chat_id, "message_id": message_id,
+                "disable_notification": true, "only_for_self": false,
+            })
+        };
+        self.request_logged(request, cx);
+        cx.notify();
+    }
+
+    // -- jumping to a message -----------------------------------------------
+
+    /// Show a message, wherever it is: switch chats if needed, scroll to it
+    /// if it is loaded, otherwise load the history around it.
+    pub(super) fn jump_to_message(&mut self, chat_id: i64, message_id: i64, cx: &mut Context<Self>) {
+        let here = self.store.open.as_ref().is_some_and(|o| o.chat_id == chat_id && o.thread.is_none());
+        if here {
+            self.jump_in_open(message_id, cx);
+            return;
+        }
+        self.convo.pending_jump = Some((chat_id, message_id));
+        self.in_window(cx, move |this, window, cx| {
+            this.select_chat(chat_id, window, cx);
+            if let Some((chat, message)) = this.convo.pending_jump.take() {
+                if this.store.open.as_ref().is_some_and(|o| o.chat_id == chat) {
+                    this.jump_in_open(message, cx);
+                }
+            }
+        });
+    }
+
+    /// Jump within the conversation on screen (a chat or a comment thread).
+    pub(super) fn jump_in_open(&mut self, message_id: i64, cx: &mut Context<Self>) {
+        let Some(open) = &self.store.open else { return };
+        if let Some(ix) = open.index_of(message_id) {
+            self.reveal(ix, message_id, false, cx);
+            return;
+        }
+        let chat_id = open.chat_id;
+        let request = match &open.thread {
+            Some(thread) => json!({
+                "@type": "getMessageThreadHistory", "chat_id": chat_id, "message_id": thread.thread_id,
+                "from_message_id": message_id, "offset": -25, "limit": 50,
+            }),
+            None => json!({
+                "@type": "getChatHistory", "chat_id": chat_id, "from_message_id": message_id,
+                "offset": -25, "limit": 50, "only_local": false,
+            }),
+        };
+        self.convo.jump_seq += 1;
+        let seq = self.convo.jump_seq;
+        cx.spawn(async move |this, cx| {
+            // TDLib may answer the first request with only what it has
+            // cached; one more try gets the page from the server.
+            for attempt in 0..2 {
+                let Ok(response) = this.update(cx, |this, _| this.store.td.request(request.clone())) else { return };
+                let result = response.await;
+                let done = this.update(cx, |this, cx| {
+                    if this.convo.jump_seq != seq || this.store.open.as_ref().is_none_or(|o| o.chat_id != chat_id) {
+                        return true;
+                    }
+                    let page = result.unwrap_or(Value::Null);
+                    let messages = page["messages"].as_array();
+                    let found = messages.is_some_and(|m| m.iter().any(|m| int(&m["id"]) == message_id));
+                    let partial = messages.is_some_and(|m| !m.is_empty());
+                    // It may have arrived by other means while we were asking.
+                    if let Some(ix) = this.store.open.as_ref().and_then(|o| o.index_of(message_id)) {
+                        this.reveal(ix, message_id, false, cx);
+                        return true;
+                    }
+                    if !found {
+                        if attempt == 0 && partial {
+                            return false;
+                        }
+                        this.show_notice("That message is no longer available.", cx);
+                        return true;
+                    }
+                    this.store.replace_window(chat_id, &page);
+                    this.fetch_custom_emoji(cx);
+                    let Some(open) = this.store.open.as_mut() else { return true };
+                    // Older comments are paged from the oldest one loaded.
+                    if let Some(thread) = open.thread.as_mut() {
+                        let roots: Vec<i64> = thread.root.iter().map(|m| m.id).collect();
+                        thread.oldest = open.messages.iter().map(|m| m.id).find(|id| !roots.contains(id)).unwrap_or(0);
+                    }
+                    let count = open.messages.len();
+                    if let Some(ix) = open.index_of(message_id) {
+                        this.reveal(ix, message_id, true, cx);
+                        // A short page may not fill the view, and then no
+                        // scrolling would ever ask for the rest.
+                        if ix < 12 || count < 40 {
+                            this.load_history(cx);
+                        }
+                        if ix + 12 >= count {
+                            this.convo_load_newer(cx);
+                        }
+                    }
+                    true
+                });
+                if done.unwrap_or(true) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Scroll a loaded message into view and flash it. `fresh` says the
+    /// messages were only just loaded, so nothing about them is measured yet.
+    fn reveal(&mut self, ix: usize, message_id: i64, fresh: bool, cx: &mut Context<Self>) {
+        if let Some(open) = &self.store.open {
+            // A little context above it rather than hard against the top.
+            open.list.scroll_to(ListOffset { item_ix: ix.saturating_sub(1), offset_in_item: px(0.) });
+            // Scrolling from code raises no scroll event, so work out here
+            // whether the bottom is still in view. If the message was within
+            // the last screenful anyway, stay pinned to the bottom so new
+            // messages keep scrolling in.
+            let to_end = f32::from(open.list.max_offset_for_scrollbar().y) + f32::from(open.list.scroll_px_offset_for_scrollbar().y);
+            self.at_bottom = !fresh && open.at_tail && to_end < 16.;
+            if self.at_bottom {
+                open.list.scroll_to_end();
+            }
+        }
+        self.convo.highlight = Some(message_id);
+        self.convo.highlight_seq += 1;
+        let seq = self.convo.highlight_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1600)).await;
+            this.update(cx, |this, cx| {
+                if this.convo.highlight_seq == seq {
+                    this.convo.highlight = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The list scrolled near its end: if newer history exists that isn't
+    /// loaded (after a jump to an old message), page it in.
+    pub(super) fn convo_load_newer(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = self.store.open.as_mut() else { return };
+        if open.at_tail || open.loading_newer {
+            return;
+        }
+        let Some(last) = open.messages.last().map(|m| m.id) else { return };
+        open.loading_newer = true;
+        let (chat_id, epoch) = (open.chat_id, open.epoch);
+        let request = match &open.thread {
+            Some(thread) => json!({
+                "@type": "getMessageThreadHistory", "chat_id": chat_id, "message_id": thread.thread_id,
+                "from_message_id": last, "offset": -49, "limit": 50,
+            }),
+            None => json!({
+                "@type": "getChatHistory", "chat_id": chat_id, "from_message_id": last,
+                "offset": -49, "limit": 50, "only_local": false,
+            }),
+        };
+        let response = self.store.td.request(request);
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                // A stale answer: the conversation changed or was reloaded.
+                let current = this.store.open.as_ref().is_some_and(|o| {
+                    o.chat_id == chat_id && o.epoch == epoch && o.loading_newer && o.messages.last().is_some_and(|m| m.id == last)
+                });
+                if !current {
+                    return;
+                }
+                let page = result.unwrap_or(Value::Null);
+                let added = this.store.merge_page(chat_id, &page);
+                this.fetch_custom_emoji(cx);
+                let newest = this.store.chats.get(&chat_id).and_then(|c| c.last.as_ref()).map(|m| m.id);
+                if let Some(open) = this.store.open.as_mut() {
+                    open.loading_newer = false;
+                    let reached = open.messages.last().map(|m| m.id);
+                    // In a thread the chat's newest message says nothing.
+                    let caught_up = open.thread.is_none() && newest.is_some() && reached >= newest;
+                    if added == 0 || caught_up {
+                        open.at_tail = true;
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The jump-to-bottom button: scroll down, reloading the newest history
+    /// first if what is loaded doesn't reach it.
+    pub(super) fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
+        if self.store.open.as_ref().is_some_and(|o| !o.at_tail) {
+            self.store.reset_window();
+            self.at_bottom = true;
+            self.load_history(cx);
+            cx.notify();
+        } else {
+            self.scroll_to_bottom(cx);
+        }
+    }
+
+    // -- unread mentions ----------------------------------------------------
+
+    /// Go to the oldest unread mention in the open chat and mark it read.
+    pub(super) fn jump_to_mention(&mut self, cx: &mut Context<Self>) {
+        if self.convo.mention_jump_busy || !self.shows_whole_chat() {
+            return;
+        }
+        let chat_id = self.convo.chat_id;
+        self.convo.mention_jump_busy = true;
+        let response = self.store.td.request(json!({
+            "@type": "searchChatMessages", "chat_id": chat_id, "query": "", "from_message_id": 0,
+            "offset": 0, "limit": 100, "filter": {"@type": "searchMessagesFilterUnreadMention"},
+        }));
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                this.convo.mention_jump_busy = false;
+                if this.convo.chat_id != chat_id {
+                    return;
+                }
+                let oldest = result
+                    .ok()
+                    .and_then(|found| found["messages"].as_array().map(|m| m.iter().map(|m| int(&m["id"])).filter(|id| *id != 0).min()))
+                    .flatten();
+                match oldest {
+                    Some(message_id) => {
+                        this.jump_in_open(message_id, cx);
+                        this.store.td.send(json!({
+                            "@type": "viewMessages", "chat_id": chat_id, "message_ids": [message_id], "force_read": true,
+                        }));
+                    }
+                    // The counter was stale: nothing is unread after all.
+                    None => this.read_all_mentions(cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn read_all_mentions(&mut self, cx: &mut Context<Self>) {
+        let request = json!({"@type": "readAllChatMentions", "chat_id": self.convo.chat_id});
+        self.request_logged(request, cx);
+    }
+
+    // -- mentions while typing ----------------------------------------------
+
+    /// The composer text changed: open, update or close the member list.
+    fn mention_refresh(&mut self, cx: &mut Context<Self>) {
+        let (text, caret) = {
+            let input = self.composer.read(cx);
+            (input.text().clone(), input.caret())
+        };
+        // Keep picked names tied to where they are in the text.
+        logic::track_mentions(&mut self.convo.text_mentions, &self.convo.mention_text, &text);
+        if self.convo.mention_text != text.as_ref() {
+            self.convo.mention_text = text.to_string();
+        }
+        let chat_id = self.store.open.as_ref().map(|o| o.chat_id);
+        let group = chat_id.and_then(|id| self.store.chats.get(&id)).is_some_and(|c| c.is_group());
+        let Some((range, query)) = logic::mention_query(&text, caret).filter(|_| group) else {
+            if self.convo.mention.take().is_some() {
+                self.convo.mention_seq += 1;
+                cx.notify();
+            }
+            return;
+        };
+        let Some(chat_id) = chat_id else { return };
+        match &mut self.convo.mention {
+            Some(popup) if popup.query == query => {
+                popup.range = range;
+                return;
+            }
+            // Keep the old rows until the new ones arrive, to avoid a flicker.
+            Some(popup) => {
+                popup.range = range;
+                popup.query = query.to_string();
+            }
+            None => {
+                self.convo.mention =
+                    Some(MentionPopup { range, query: query.to_string(), items: Vec::new(), selected: 0 })
+            }
+        }
+        self.convo.mention_seq += 1;
+        let seq = self.convo.mention_seq;
+        let response = self.store.td.request(json!({
+            "@type": "searchChatMembers", "chat_id": chat_id, "query": query, "limit": 12,
+        }));
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                if this.convo.mention_seq != seq {
+                    return;
+                }
+                let me = this.store.me;
+                let items: Vec<MentionItem> = result
+                    .ok()
+                    .and_then(|found| found["members"].as_array().cloned())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|member| member["member_id"]["@type"] == "messageSenderUser")
+                    .map(|member| int(&member["member_id"]["user_id"]))
+                    .filter(|id| *id != me)
+                    .filter_map(|id| {
+                        let user = this.store.users.get(&id).filter(|u| !u.is_deleted)?;
+                        Some(MentionItem {
+                            user_id: id,
+                            name: user.name.clone(),
+                            first_name: if user.first_name.is_empty() { user.name.clone() } else { user.first_name.clone() },
+                            username: user.username.clone(),
+                            photo: user.photo,
+                            accent: user.accent,
+                        })
+                    })
+                    .take(6)
+                    .collect();
+                if let Some(popup) = this.convo.mention.as_mut() {
+                    popup.selected = 0;
+                    popup.items = items;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Arrow keys in the composer while the member list is showing.
+    pub(super) fn mention_move(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
+        let Some(popup) = self.convo.mention.as_mut().filter(|p| !p.items.is_empty()) else { return false };
+        let count = popup.items.len() as isize;
+        popup.selected = (popup.selected as isize + delta).rem_euclid(count) as usize;
+        cx.notify();
+        true
+    }
+
+    /// Enter or Tab: take the highlighted member. False if no list is showing.
+    pub(super) fn mention_pick_selected(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(selected) = self.convo.mention.as_ref().filter(|p| !p.items.is_empty()).map(|p| p.selected) else {
+            return false;
+        };
+        self.mention_pick(selected, cx);
+        true
+    }
+
+    pub(super) fn mention_pick(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(popup) = self.convo.mention.take() else { return };
+        self.convo.mention_seq += 1;
+        let Some(item) = popup.items.get(ix) else { return };
+        let by_name = item.username.is_empty();
+        let inserted = if by_name { format!("{} ", item.first_name) } else { format!("@{} ", item.username) };
+        let range = popup.range.clone();
+        let at = range.start;
+        self.composer.update(cx, |input, cx| input.replace_range(range, &inserted, cx));
+        // Follow the edit right away, so the new name's place is recorded
+        // against the text it is in.
+        let text = self.composer.read(cx).text().to_string();
+        let convo = &mut self.convo;
+        logic::track_mentions(&mut convo.text_mentions, &convo.mention_text, &text);
+        // No username: the name itself becomes the mention when sent.
+        if by_name && convo.text_mentions.len() < 32 && text.get(at..).is_some_and(|rest| rest.starts_with(inserted.as_str())) {
+            convo.text_mentions.push(logic::PendingMention { name: item.first_name.to_string(), user_id: item.user_id, at });
+        }
+        convo.mention_text = text;
+        cx.notify();
+    }
+
+    /// Enter in the composer: true if it was used up choosing a mention.
+    pub(super) fn convo_intercept_submit(&mut self, cx: &mut Context<Self>) -> bool {
+        self.mention_pick_selected(cx)
+    }
+
+    /// Final touches to parsed outgoing text: turn names picked from the
+    /// member list into real mentions.
+    pub(super) fn convo_outgoing_text(&mut self, formatted: Value) -> Value {
+        self.convo.mention = None;
+        self.convo.mention_seq += 1;
+        let mentions = std::mem::take(&mut self.convo.text_mentions);
+        logic::merge_mentions(formatted, &self.convo.mention_text, &mentions)
+    }
+
+    /// Route a message being sent into the comment thread on screen.
+    pub(super) fn convo_decorate_send(&self, request: &mut Value) {
+        let Some(thread) = self.store.open.as_ref().and_then(|o| o.thread.as_ref()) else { return };
+        request["topic_id"] = json!({"@type": "messageTopicThread", "message_thread_id": thread.thread_id});
+        if !request["reply_to"].is_object() {
+            request["reply_to"] = json!({"@type": "inputMessageReplyToMessage", "message_id": thread.thread_id});
+        }
+    }
+
+    // -- profiles and links -------------------------------------------------
+
+    /// Show the info panel for whoever sent a message.
+    pub(super) fn open_profile(&mut self, sender: Sender, cx: &mut Context<Self>) {
+        match sender {
+            Sender::Chat(chat_id) => self.open_info_when_known(chat_id, cx),
+            Sender::User(user_id) => {
+                // The profile is the info panel of the private chat with them.
+                let existing = self
+                    .store
+                    .chats
+                    .values()
+                    .find(|c| matches!(c.kind, ChatKind::Private { user_id: id } if id == user_id))
+                    .map(|c| c.id);
+                if let Some(chat_id) = existing {
+                    self.open_info_when_known(chat_id, cx);
+                    return;
+                }
+                let response = self.store.td.request(json!({"@type": "createPrivateChat", "user_id": user_id, "force": false}));
+                cx.spawn(async move |this, cx| {
+                    let result = response.await;
+                    this.update(cx, |this, cx| match result {
+                        Ok(chat) => this.open_info_when_known(int(&chat["id"]), cx),
+                        Err(error) => this.show_notice(error.to_string(), cx),
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Run `f` once the store has heard of a chat. The answer to a request can
+    /// arrive a moment before the update that describes the chat it names.
+    fn when_chat_known(
+        &self,
+        chat_id: i64,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let handle = self.convo.window;
+        cx.spawn(async move |this, cx| {
+            for _ in 0..40 {
+                let known = this.update(cx, |this, _| this.store.chats.contains_key(&chat_id)).unwrap_or(true);
+                if known {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(25)).await;
+            }
+            handle
+                .update(cx, |_, window, cx| {
+                    this.update(cx, |this, cx| {
+                        if this.store.chats.contains_key(&chat_id) {
+                            f(this, window, cx);
+                        } else {
+                            this.show_notice("Couldn't open that chat.", cx);
+                        }
+                    })
+                    .ok();
+                })
+                .ok();
+        })
+        .detach();
+    }
+
+    fn open_info_when_known(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        self.when_chat_known(chat_id, cx, move |this, window, cx| this.open_info(chat_id, window, cx));
+    }
+
+    /// Open a chat, at a message if one is given.
+    pub(super) fn open_chat_when_known(&mut self, chat_id: i64, message_id: Option<i64>, cx: &mut Context<Self>) {
+        self.when_chat_known(chat_id, cx, move |this, window, cx| match message_id {
+            Some(message_id) => this.jump_to_message(chat_id, message_id, cx),
+            None => this.select_chat(chat_id, window, cx),
+        });
+    }
+
+    /// A link in a message was clicked. Telegram links open here; the rest
+    /// go to the browser. `mention` is set for "@username" in message text,
+    /// which shows the profile rather than opening the conversation.
+    pub(super) fn open_link(&mut self, url: &str, mention: bool, cx: &mut Context<Self>) {
+        // An "@name" in a message is a username whatever its length.
+        let mentioned = url.strip_prefix("https://t.me/").filter(|name| mention && !name.is_empty() && !name.contains('/'));
+        let link = match mentioned {
+            Some(name) => TgLink::Chat { username: name.to_string(), post: None },
+            None => match logic::parse_link(url) {
+                Some(link) => link,
+                None => {
+                    cx.open_url(url);
+                    return;
+                }
+            },
+        };
+        match link {
+            TgLink::User(user_id) => self.open_profile(Sender::User(user_id), cx),
+            TgLink::Chat { username, post } => {
+                let response = self.store.td.request(json!({"@type": "searchPublicChat", "username": username}));
+                cx.spawn(async move |this, cx| {
+                    let result = response.await;
+                    this.update(cx, |this, cx| match result {
+                        Ok(chat) => {
+                            let chat_id = int(&chat["id"]);
+                            if mention && post.is_none() {
+                                this.open_info_when_known(chat_id, cx);
+                            } else {
+                                this.open_chat_when_known(chat_id, post.map(|post| post * logic::POST_ID_STEP), cx);
+                            }
+                        }
+                        Err(_) => this.show_notice(format!("Couldn't find @{username} on Telegram."), cx),
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            TgLink::PrivatePost(url) => {
+                let response = self.store.td.request(json!({"@type": "getMessageLinkInfo", "url": url}));
+                cx.spawn(async move |this, cx| {
+                    let result = response.await;
+                    this.update(cx, |this, cx| {
+                        let info = result.unwrap_or(Value::Null);
+                        let chat_id = int(&info["chat_id"]);
+                        if chat_id == 0 {
+                            this.show_notice("That message is in a chat you don't have access to.", cx);
+                            return;
+                        }
+                        let message_id = Some(int(&info["message"]["id"])).filter(|id| *id != 0);
+                        this.open_chat_when_known(chat_id, message_id, cx);
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            TgLink::Invite(link) => self.open_invite(link, cx),
+        }
+    }
+
+    fn open_invite(&mut self, link: String, cx: &mut Context<Self>) {
+        let response = self.store.td.request(json!({"@type": "checkChatInviteLink", "invite_link": link}));
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                let info = match result {
+                    Ok(info) => info,
+                    Err(error) => {
+                        this.show_notice(join_error(&error.message), cx);
+                        return;
+                    }
+                };
+                // Already inside: just open the chat.
+                let chat_id = int(&info["chat_id"]);
+                let member = this.store.chats.get(&chat_id).is_some_and(|chat| {
+                    !matches!(this.bottom_bar(chat), BottomBar::Join { .. } | BottomBar::Gone(_))
+                });
+                if member {
+                    this.open_chat_when_known(chat_id, None, cx);
+                    return;
+                }
+                let photo = this.store.note_photo(&info["photo"]);
+                this.convo.invite = Some(Invite {
+                    link,
+                    title: info["title"].as_str().unwrap_or("").to_string().into(),
+                    description: info["description"].as_str().unwrap_or("").to_string().into(),
+                    photo,
+                    accent: int(&info["accent_color_id"]) as i32,
+                    members: int(&info["member_count"]) as i32,
+                    channel: info["type"]["@type"] == "inviteLinkChatTypeChannel",
+                    request: info["creates_join_request"].as_bool().unwrap_or(false),
+                    busy: false,
+                    error: None,
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn accept_invite(&mut self, cx: &mut Context<Self>) {
+        let Some(invite) = self.convo.invite.as_mut().filter(|i| !i.busy) else { return };
+        invite.busy = true;
+        invite.error = None;
+        let response = self.store.td.request(json!({"@type": "joinChatByInviteLink", "invite_link": invite.link}));
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(chat) => {
+                        this.convo.invite = None;
+                        this.open_chat_when_known(int(&chat["id"]), None, cx);
+                    }
+                    Err(error) if error.message.contains("INVITE_REQUEST_SENT") => {
+                        this.convo.invite = None;
+                        this.show_notice("Join request sent. An admin has to approve it.", cx);
+                    }
+                    Err(error) => {
+                        if let Some(invite) = this.convo.invite.as_mut() {
+                            invite.busy = false;
+                            invite.error = Some(join_error(&error.message).into());
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn close_invite(&mut self, cx: &mut Context<Self>) {
+        self.convo.invite = None;
+        cx.notify();
+    }
+
+    /// Where a "Forwarded from" header leads.
+    pub(super) fn open_origin(&mut self, origin: Origin, cx: &mut Context<Self>) {
+        match origin {
+            Origin::User(user_id) => self.open_profile(Sender::User(user_id), cx),
+            Origin::Chat(chat_id, 0) => self.open_chat_when_known(chat_id, None, cx),
+            Origin::Chat(chat_id, message_id) => self.open_chat_when_known(chat_id, Some(message_id), cx),
+            Origin::Unknown => {}
+        }
+    }
+
+    // -- notices with an action ---------------------------------------------
+
+    fn show_notice_with_chat(&mut self, text: impl Into<SharedString>, chat_id: i64, cx: &mut Context<Self>) {
+        self.show_notice(text, cx);
+        self.convo.notice_action = Some((self.notice_seq, chat_id));
+    }
+
+    /// The chat the notice on screen offers to open, if it offers one.
+    pub(super) fn notice_chat(&self) -> Option<i64> {
+        self.convo.notice_action.filter(|(seq, _)| *seq == self.notice_seq).map(|(_, chat_id)| chat_id)
+    }
+
+    pub(super) fn open_notice_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat_id) = self.notice_chat() else { return };
+        self.notice = None;
+        self.select_chat(chat_id, window, cx);
+        self.scroll_to_bottom(cx);
+    }
+
+    // -- message properties and deleting ------------------------------------
+
+    /// Best guess at what a message allows, until Telegram answers.
+    fn guess_props(&self, message: &Message) -> Props {
+        let chat = self.store.chats.get(&message.chat_id);
+        let sent = message.sending == Sending::Sent;
+        let open = chat.is_some_and(|c| !c.protected) && message.can_be_saved;
+        let admin = chat.and_then(|c| self.store.group(c)).is_some_and(|g| match g.status {
+            Membership::Creator { .. } => true,
+            Membership::Admin { can_delete, .. } => can_delete,
+            _ => false,
+        });
+        let private = chat.is_some_and(|c| c.user_id().is_some());
+        let basic = chat.is_some_and(|c| matches!(c.kind, ChatKind::BasicGroup { .. }));
+        Props {
+            edit: sent && message.outgoing && message.is_text() && !chat.is_some_and(|c| c.is_channel()),
+            pin: sent && !message.is_service() && chat.is_some_and(|c| self.can_pin_here(c)),
+            forward: sent && open && !message.is_service(),
+            copy: open,
+            delete_self: private || basic,
+            delete_all: message.outgoing || private || admin,
+        }
+    }
+
+    /// What the context menu may offer for a message: Telegram's answer if
+    /// it has arrived, a sensible guess until then.
+    pub(super) fn message_props(&self, message: &Message) -> Props {
+        match self.convo.props {
+            Some((id, props)) if id == message.id => props,
+            _ => self.guess_props(message),
+        }
+    }
+
+    /// Ask Telegram what the message under the context menu allows.
+    pub(super) fn fetch_props(&mut self, message_id: i64, cx: &mut Context<Self>) {
+        self.convo.props = None;
+        let Some(message) = self.store.find_message(message_id).filter(|m| m.sending == Sending::Sent) else { return };
+        let response = self.store.td.request(json!({
+            "@type": "getMessageProperties", "chat_id": message.chat_id, "message_id": message_id,
+        }));
+        cx.spawn(async move |this, cx| {
+            let Ok(found) = response.await else { return };
+            this.update(cx, |this, cx| {
+                let Some(message) = this.store.find_message(message_id) else { return };
+                let flag = |name: &str| found[name].as_bool().unwrap_or(false);
+                let props = Props {
+                    edit: flag("can_be_edited") && message.is_text(),
+                    pin: flag("can_be_pinned") && this.shows_whole_chat(),
+                    forward: flag("can_be_forwarded"),
+                    copy: flag("can_be_copied"),
+                    delete_self: flag("can_be_deleted_only_for_self"),
+                    delete_all: flag("can_be_deleted_for_all_users"),
+                };
+                this.convo.props = Some((message_id, props));
+                if this.menu.is_some() {
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Context menu "Delete": ask how, when there is a choice to make.
+    pub(super) fn delete_asking(&mut self, message_id: i64, cx: &mut Context<Self>) {
+        self.menu = None;
+        cx.notify();
+        let Some(message) = self.store.find_message(message_id) else { return };
+        let chat_id = message.chat_id;
+        // Unsent messages are simply discarded.
+        if message.sending != Sending::Sent {
+            self.delete_message(message_id, cx);
+            return;
+        }
+        let props = self.message_props(message);
+        // A group admin may also wipe everything a member sent.
+        let moderator = self
+            .store
+            .chats
+            .get(&chat_id)
+            .filter(|c| matches!(c.kind, ChatKind::Supergroup { .. }))
+            .and_then(|c| self.store.group(c))
+            .is_some_and(|g| matches!(g.status, Membership::Creator { .. } | Membership::Admin { can_delete: true, .. }));
+        let sender = match message.sender {
+            Sender::User(id) if moderator && id != self.store.me => {
+                Some((id, self.store.users.get(&id).map(|u| u.first_name.clone()).unwrap_or_default()))
+            }
+            _ => None,
+        };
+        match (props.delete_all, props.delete_self) {
+            (false, false) => self.show_notice("This message can't be deleted.", cx),
+            (true, false) if sender.is_none() => self.delete_messages(chat_id, message_id, true, cx),
+            (false, true) => self.delete_messages(chat_id, message_id, false, cx),
+            (for_all, for_self) => {
+                self.convo.delete = Some(DeleteDialog { chat_id, message_id, for_all, for_self, sender });
+            }
+        }
+    }
+
+    fn delete_messages(&mut self, chat_id: i64, message_id: i64, revoke: bool, cx: &mut Context<Self>) {
+        self.request_logged(
+            json!({"@type": "deleteMessages", "chat_id": chat_id, "message_ids": [message_id], "revoke": revoke}),
+            cx,
+        );
+    }
+
+    /// A choice in the delete dialog.
+    pub(super) fn confirm_delete(&mut self, revoke: bool, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.convo.delete.take() {
+            self.delete_messages(dialog.chat_id, dialog.message_id, revoke, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn confirm_delete_all_from_sender(&mut self, cx: &mut Context<Self>) {
+        if let Some(DeleteDialog { chat_id, sender: Some((user_id, _)), .. }) = self.convo.delete.take() {
+            self.request_logged(
+                json!({
+                    "@type": "deleteChatMessagesBySender", "chat_id": chat_id,
+                    "sender_id": {"@type": "messageSenderUser", "user_id": user_id},
+                }),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_delete(&mut self, cx: &mut Context<Self>) {
+        self.convo.delete = None;
+        cx.notify();
+    }
+
+    // -- forwarding ---------------------------------------------------------
+
+    /// Context menu "Forward": pick where the message should go.
+    pub(super) fn start_forward(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let Some(message) = self.store.find_message(message_id) else { return };
+        let from_chat = message.chat_id;
+        let me = self.store.me;
+        let recent: Vec<i64> = self.store.chat_list(ListKey::Main).iter().copied().take(80).collect();
+        let mut base = vec![me];
+        base.extend(recent.into_iter().filter(|id| *id != me));
+        base.retain(|id| *id == me || self.store.chats.get(id).is_some_and(|c| self.can_write(c)));
+        self.convo.forward = Some(Forward {
+            from_chat,
+            ids: vec![message_id],
+            base,
+            results: None,
+            selected: 0,
+            seq: 0,
+            sending: false,
+            error: None,
+        });
+        // Saved Messages heads the list; make sure Telegram has told us of it.
+        if !self.store.chats.contains_key(&me) {
+            self.store.td.send(json!({"@type": "createPrivateChat", "user_id": me, "force": false}));
+        }
+        let search = self.convo.forward_search.clone();
+        search.update(cx, |input, cx| input.clear(cx));
+        window.focus(&search.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.convo.forward.take().is_some() && self.store.open.is_some() {
+            window.focus(&self.composer.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    fn forward_search_changed(&mut self, cx: &mut Context<Self>) {
+        let query = self.convo.forward_search.read(cx).text().trim().to_string();
+        let Some(forward) = self.convo.forward.as_mut() else { return };
+        forward.seq += 1;
+        forward.selected = 0;
+        forward.error = None;
+        let seq = forward.seq;
+        if query.is_empty() {
+            forward.results = None;
+            cx.notify();
+            return;
+        }
+        // Saved Messages is found by its name too.
+        let me = self.store.me;
+        let saved = "saved messages".contains(&query.to_lowercase());
+        forward.results = Some(if saved { vec![me] } else { Vec::new() });
+        for kind in ["searchChats", "searchChatsOnServer"] {
+            let response = self.store.td.request(json!({"@type": kind, "query": query, "limit": 30}));
+            cx.spawn(async move |this, cx| {
+                let Ok(found) = response.await else { return };
+                this.update(cx, |this, cx| {
+                    let ids: Vec<i64> = found["chat_ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_i64)
+                        .filter(|id| *id == me || this.store.chats.get(id).is_some_and(|c| this.can_write(c)))
+                        .collect();
+                    let Some(forward) = this.convo.forward.as_mut().filter(|f| f.seq == seq) else { return };
+                    let results = forward.results.get_or_insert_with(Vec::new);
+                    for id in ids {
+                        if !results.contains(&id) {
+                            results.push(id);
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn forward_move(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(forward) = self.convo.forward.as_mut() else { return };
+        let count = forward.shown().len() as isize;
+        if count > 0 {
+            forward.selected = (forward.selected as isize + delta).clamp(0, count - 1) as usize;
+            cx.notify();
+        }
+    }
+
+    fn forward_pick_selected(&mut self, cx: &mut Context<Self>) {
+        let target = self.convo.forward.as_ref().and_then(|f| f.shown().get(f.selected).copied());
+        if let Some(chat_id) = target {
+            self.forward_to(chat_id, cx);
+        }
+    }
+
+    pub(super) fn forward_to(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        let Some(forward) = self.convo.forward.as_mut().filter(|f| !f.sending) else { return };
+        forward.sending = true;
+        forward.error = None;
+        let response = self.store.td.request(json!({
+            "@type": "forwardMessages", "chat_id": chat_id, "from_chat_id": forward.from_chat,
+            "message_ids": forward.ids, "send_copy": false, "remove_caption": false,
+        }));
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(_) => {
+                        this.convo.forward = None;
+                        let here = this.store.open.as_ref().is_some_and(|o| o.chat_id == chat_id && o.thread.is_none());
+                        let name: SharedString = if chat_id == this.store.me {
+                            "Saved Messages".into()
+                        } else {
+                            this.store.chats.get(&chat_id).map(|c| c.title.clone()).unwrap_or_default()
+                        };
+                        if here {
+                            this.jump_to_latest(cx);
+                        } else {
+                            this.show_notice_with_chat(format!("Forwarded to {name}"), chat_id, cx);
+                        }
+                        this.in_window(cx, |this, window, cx| {
+                            if this.store.open.is_some() {
+                                window.focus(&this.composer.focus_handle(cx), cx);
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        if let Some(forward) = this.convo.forward.as_mut() {
+                            forward.sending = false;
+                            forward.error = Some(error.to_string().into());
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // -- comment threads ----------------------------------------------------
+
+    /// Open the comments of a channel post in place of the channel.
+    pub(super) fn open_comments(&mut self, channel_id: i64, post_id: i64, cx: &mut Context<Self>) {
+        if self.convo.comments_busy {
+            return;
+        }
+        self.convo.comments_busy = true;
+        let response = self.store.td.request(json!({
+            "@type": "getMessageThread", "chat_id": channel_id, "message_id": post_id,
+        }));
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                this.convo.comments_busy = false;
+                let info = match result {
+                    Ok(info) => info,
+                    Err(error) => {
+                        this.show_notice(error.to_string(), cx);
+                        return;
+                    }
+                };
+                // Still looking at that channel?
+                if this.store.open.as_ref().is_none_or(|o| o.chat_id != channel_id) {
+                    return;
+                }
+                let group_id = int(&info["chat_id"]);
+                let thread_id = int(&info["message_thread_id"]);
+                this.when_chat_known(group_id, cx, move |this, window, cx| {
+                    this.show_thread(group_id, Thread { thread_id, channel_id, post_id, oldest: 0, root: Vec::new() }, &info, window, cx);
+                });
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn show_thread(&mut self, group_id: i64, thread: Thread, info: &Value, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_draft(cx);
+        self.menu = None;
+        self.store.open_thread(group_id, thread);
+        // The post itself heads the thread.
+        self.store.set_thread_root(group_id, info);
+        self.reply_to = None;
+        self.editing = None;
+        self.at_bottom = true;
+        self.composer.update(cx, |input, cx| {
+            input.set_text("", cx);
+            input.set_placeholder("Comment", cx);
+        });
+        if let Some(open) = &self.store.open {
+            let this = cx.weak_entity();
+            open.list.set_scroll_handler(move |event, _window, cx| {
+                let near_top = event.visible_range.start < 12;
+                let near_bottom = event.visible_range.end + 12 >= event.count;
+                let at_bottom = event.is_following_tail || event.visible_range.end + 1 >= event.count;
+                this.update(cx, |this, cx| {
+                    if near_top {
+                        this.load_history(cx);
+                    }
+                    if near_bottom {
+                        this.convo_load_newer(cx);
+                    }
+                    if this.at_bottom != at_bottom {
+                        this.at_bottom = at_bottom;
+                        if at_bottom {
+                            this.store.mark_open_chat_read();
+                        }
+                        cx.notify();
+                    }
+                })
+                .ok();
+            });
+        }
+        self.convo_chat_opened(group_id, cx);
+        self.load_history(cx);
+        window.focus(&self.composer.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// "Back to channel": return to the post the comments belong to.
+    pub(super) fn close_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(thread) = self.store.open.as_ref().and_then(|o| o.thread.clone()) else { return };
+        // Leave nothing typed behind as the group's own draft.
+        self.composer.update(cx, |input, cx| input.clear(cx));
+        self.editing = None;
+        self.select_chat(thread.channel_id, window, cx);
+        if self.store.open.as_ref().is_some_and(|o| o.chat_id == thread.channel_id) {
+            self.jump_in_open(thread.post_id, cx);
+        }
+    }
+
+    /// History paging for a comment thread. Returns false for an ordinary
+    /// chat, whose history the caller loads itself.
+    pub(super) fn convo_load_history(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(open) = self.store.open.as_mut() else { return false };
+        let Some(thread) = open.thread.as_ref() else { return false };
+        if open.loading_older || open.reached_top {
+            return true;
+        }
+        open.loading_older = true;
+        let (chat_id, epoch) = (open.chat_id, open.epoch);
+        let (thread_id, from) = (thread.thread_id, thread.oldest);
+        let response = self.store.td.request(json!({
+            "@type": "getMessageThreadHistory", "chat_id": chat_id, "message_id": thread_id,
+            "from_message_id": from, "offset": 0, "limit": 50,
+        }));
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                let page = result.unwrap_or(Value::Null);
+                let current = this.store.open.as_ref().is_some_and(|o| {
+                    o.chat_id == chat_id && o.loading_older && o.thread.as_ref().is_some_and(|t| t.thread_id == thread_id && t.oldest == from)
+                });
+                if !current {
+                    return;
+                }
+                let oldest = page["messages"].as_array().and_then(|m| m.iter().map(|m| int(&m["id"])).filter(|id| *id != 0).min());
+                // The thread was reloaded or replaced meanwhile: stale.
+                if this.store.merge_history(chat_id, epoch, &page).is_none() {
+                    return;
+                }
+                this.fetch_custom_emoji(cx);
+                let Some(open) = this.store.open.as_mut() else { return };
+                match (oldest, open.thread.as_mut()) {
+                    // Nothing older than what we have: the top is reached.
+                    (Some(oldest), Some(thread)) if from == 0 || oldest < from => thread.oldest = oldest,
+                    _ => open.reached_top = true,
+                }
+                if !open.reached_top && open.messages.len() < 40 {
+                    this.convo_load_history(cx);
+                }
+                if this.at_bottom && super::window_is_active(cx) {
+                    this.store.mark_open_chat_read();
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        true
+    }
+}
+
+/// Handler for clicks on links inside message text.
+pub(super) fn link_opener(
+    this: gpui::WeakEntity<Hotline>,
+) -> impl Fn(&SharedString, bool, &mut Window, &mut App) + Clone + 'static {
+    move |url, mention, _window, cx| {
+        this.update(cx, |this, cx| this.open_link(url, mention, cx)).ok();
+    }
+}
+
+/// Explain why joining failed in plain words.
+fn join_error(message: &str) -> String {
+    match message {
+        m if m.contains("INVITE_HASH_EXPIRED") || m.contains("INVITE_HASH_INVALID") => {
+            "This invite link has expired or was revoked.".into()
+        }
+        m if m.contains("USER_ALREADY_PARTICIPANT") => "You're already a member.".into(),
+        m if m.contains("CHANNELS_TOO_MUCH") => "You've joined too many groups and channels. Leave one first.".into(),
+        m if m.contains("USERS_TOO_MUCH") => "This group is full.".into(),
+        m if m.contains("USER_BANNED_IN_CHANNEL") || m.contains("CHANNEL_PRIVATE") => {
+            "You can't join this chat.".into()
+        }
+        other => crate::td::humanize_error(other),
+    }
+}

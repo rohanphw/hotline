@@ -1,7 +1,7 @@
 //! Offline backend with fictional data, speaking the same JSON as TDLib.
 //! Run with `--demo` to explore the UI without an account.
 
-use std::sync::Mutex;
+use std::{cell::RefCell, sync::Mutex};
 
 use serde_json::{Value, json};
 
@@ -14,12 +14,59 @@ pub struct Demo {
     state: Mutex<State>,
 }
 
+thread_local! {
+    /// The message history, lent to the feature areas in `demo_ext` while
+    /// they answer a request (forwarding, pinning, threads).
+    pub(crate) static LENT_HISTORY: RefCell<Vec<(i64, Vec<Value>)>> = const { RefCell::new(Vec::new()) };
+}
+
 struct State {
     next_id: i64,
     /// (chat_id, messages ascending)
     history: Vec<(i64, Vec<Value>)>,
     /// Account settings: profile, notification scopes, privacy rules, sessions, cache size.
     account: Value,
+    /// The call in progress: (id, user, outgoing, video, answered).
+    call: Option<(i64, i64, bool, bool, bool)>,
+    /// We are in the demo video chat; (muted, camera on).
+    video_chat: Option<(bool, bool)>,
+    next_call: i64,
+}
+
+/// Steps of a scripted call that play out over time.
+#[derive(Clone, Copy, PartialEq)]
+pub enum CallStep {
+    Received,
+    ExchangingKeys,
+    Ready,
+    Missed,
+}
+
+/// The video chat running in "Rust Mac Devs".
+const VIDEO_CHAT: i64 = 77;
+const VIDEO_CHAT_USERS: [i64; 5] = [4, 3, 5, 6, 9];
+
+fn group_call(joined: bool, camera: bool) -> Value {
+    json!({
+        "@type": "groupCall", "id": VIDEO_CHAT, "title": "Friday sync", "is_active": true, "is_video_chat": true,
+        "is_joined": joined, "need_rejoin": false, "participant_count": VIDEO_CHAT_USERS.len() + joined as usize,
+        "can_enable_video": true, "is_my_video_enabled": camera, "is_rtmp_stream": false,
+    })
+}
+
+fn participant(user: i64, order: i64, speaking: bool, muted: bool) -> Value {
+    json!({"@type": "updateGroupCallParticipant", "group_call_id": VIDEO_CHAT, "participant": {
+        "participant_id": {"@type": "messageSenderUser", "user_id": user},
+        "audio_source_id": user * 100, "is_current_user": user == ME, "is_speaking": speaking,
+        "is_muted_for_all_users": muted, "can_unmute_self": true,
+        "order": if order == 0 { String::new() } else { order.to_string() },
+    }})
+}
+
+fn call_update(id: i64, user: i64, outgoing: bool, video: bool, state: Value) -> Value {
+    json!({"@type": "updateCall", "call": {
+        "id": id, "unique_id": id.to_string(), "user_id": user, "is_outgoing": outgoing, "is_video": video, "state": state,
+    }})
 }
 
 const MY_PHONE: &str = "15550104477";
@@ -97,6 +144,65 @@ fn me_update(account: &Value) -> Value {
     update
 }
 
+/// A media file that ships inside the app for the demo.
+struct Media {
+    id: i32,
+    name: &'static str,
+    bytes: &'static [u8],
+}
+
+const VOICE_1: Media = Media { id: 9001, name: "voice-1.oga", bytes: include_bytes!("../assets/demo/voice1.oga") };
+const VOICE_2: Media = Media { id: 9002, name: "voice-2.oga", bytes: include_bytes!("../assets/demo/voice2.oga") };
+const VIDEO_NOTE: Media = Media { id: 9003, name: "video-note.mp4", bytes: include_bytes!("../assets/demo/note.mp4") };
+const VIDEO_NOTE_THUMB: Media = Media { id: 9004, name: "video-note.jpg", bytes: include_bytes!("../assets/demo/note.jpg") };
+const VIDEO_NOTE_MINI: &str = "/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYyLjI4LjEwMAD/2wBDAAgYGBwYHCEhISEhISckJygoKCcnJycoKCgrKyszMzMrKysoKCsrMDAzMzc5NzQ0MzQ5OTw8PEhIRUVUVFdnZ3z/xABpAAADAQEAAAAAAAAAAAAAAAAABAMFAgEBAQEBAAAAAAAAAAAAAAAABgMFBBABAQEAAgMBAAAAAAAAAAAAAAECA0ERURMSEQEAAQIFBAMBAAAAAAAAAAABAgADkTESIXHBYQQRIkFSQv/AABEIABgAGAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AMoN+zGukLwzqlh5cMpkrb3OtH2z+ZRez8XCVY4OXi1Evxr01C7bdyccSudtXD+ZYU468uQsg5g80yQcz3TE3VPoTDLfFsu+gqOg+vZwp1r/2Q==";
+
+/// Where the demo's media is unpacked so it can be played like a download.
+fn media_path(media: &Media) -> Option<String> {
+    let dir = std::env::temp_dir().join("hotline-demo");
+    let path = dir.join(media.name);
+    let unpacked = std::fs::metadata(&path).is_ok_and(|m| m.len() == media.bytes.len() as u64);
+    if !unpacked {
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::write(&path, media.bytes).ok()?;
+    }
+    Some(path.to_string_lossy().into_owned())
+}
+
+/// TDLib's description of a demo file, already on disk or yet to be fetched.
+fn media_file(media: &Media, downloaded: bool) -> Value {
+    let size = media.bytes.len();
+    let path = if downloaded { media_path(media) } else { None };
+    json!({"@type": "file", "id": media.id, "size": size, "expected_size": size, "local": {
+        "path": path.clone().unwrap_or_default(), "can_be_downloaded": true,
+        "is_downloading_active": false, "is_downloading_completed": path.is_some(),
+        "downloaded_size": if path.is_some() { size } else { 0 },
+    }})
+}
+
+/// The loudness outline of a demo voice message, as Telegram sends it.
+fn media_waveform(media: &Media) -> String {
+    use base64::Engine;
+    use crate::media::playback::decode;
+    // Worked out once: the demo backend is started many times under test.
+    static OUTLINES: Mutex<Vec<(i32, String)>> = Mutex::new(Vec::new());
+    let mut outlines = OUTLINES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, outline)) = outlines.iter().find(|(id, _)| *id == media.id) {
+        return outline.clone();
+    }
+    let mut samples = Vec::new();
+    if let Some(path) = media_path(media) {
+        decode::decode(std::path::Path::new(&path), &mut |chunk| {
+            samples.extend_from_slice(chunk);
+            true
+        })
+        .ok();
+    }
+    let outline = base64::engine::general_purpose::STANDARD.encode(decode::pack_waveform(&decode::waveform_of(&samples, 100)));
+    outlines.push((media.id, outline.clone()));
+    outline
+}
+
 fn text(body: &str) -> Value {
     json!({"@type": "messageText", "text": {"@type": "formattedText", "text": body, "entities": []}})
 }
@@ -164,10 +270,20 @@ impl Demo {
         let maya = vec![
             message(1, 10, 2, t - d - 3 * h, text("Did you see the benchmarks from last night?")),
             message(2, 10, ME, t - d - 3 * h + m, text("Not yet, how bad?")),
-            message(3, 10, 2, t - d - 3 * h + 2 * m, styled(
-                "Not bad at all. Cold start went from 1.9s to 140ms after we dropped the Electron shell. Full write-up: example.com/perf",
-                &[("Not bad at all.", "textEntityTypeBold"), ("example.com/perf", "textEntityTypeUrl")],
-            )),
+            {
+                let mut v = message(3, 10, 2, t - d - 3 * h + 2 * m, styled(
+                    "Not bad at all. Cold start went from 1.9s to 140ms after we dropped the Electron shell. Full write-up: example.com/perf",
+                    &[("Not bad at all.", "textEntityTypeBold"), ("example.com/perf", "textEntityTypeUrl")],
+                ));
+                v["content"]["link_preview"] = json!({
+                    "@type": "linkPreview", "url": "https://example.com/perf", "display_url": "example.com/perf",
+                    "site_name": "Lattice Engineering Blog",
+                    "title": "Cold start in 140 ms: what we removed, and what it cost",
+                    "description": {"@type": "formattedText", "text": "A field report on replacing an embedded browser with a native renderer: measurements, trade-offs, and the three bugs that nearly stopped us.", "entities": []},
+                    "type": {"@type": "linkPreviewTypeArticle"},
+                });
+                v
+            },
             message(4, 10, ME, t - d - 3 * h + 3 * m, text("That's absurd 🔥")),
             message(5, 10, 2, t - 2 * h, text("Lunch tomorrow? There's a new ramen place by the canal.")),
             {
@@ -207,6 +323,7 @@ impl Demo {
                     "total_voter_count": 37, "is_closed": false,
                 }}));
                 v["interaction_info"] = reactions(&[("🔥", 6, false), ("👍", 3, true)]);
+                v["is_pinned"] = json!(true);
                 v
             },
             message(6, 20, ME, t - 2 * h, text("GPU text rendering gets my vote. Happy to demo what I've been building.")),
@@ -215,21 +332,62 @@ impl Demo {
                 v["reply_to"] = reply(6, 20, "GPU text rendering gets my vote.");
                 v
             },
-            message(8, 20, 6, t - 40 * m, json!({"@type": "messageVoiceNote",
-                "voice_note": {"duration": 47, "voice": {"id": 0}, "speech_recognition_result": {
+            message(8, 20, 6, t - 40 * m, json!({"@type": "messageVoiceNote", "is_listened": false,
+                "voice_note": {"duration": 7, "waveform": media_waveform(&VOICE_1), "mime_type": "audio/ogg",
+                    "voice": media_file(&VOICE_1, true), "speech_recognition_result": {
                     "@type": "speechRecognitionResultText",
                     "text": "Quick one: I can bring the projector on Thursday, just tell me which adapter the venue has."}}, "caption": {"text": "", "entities": []}})),
-            message(9, 20, 4, t - 22 * m, styled("Reminder: meetup is Thursday 19:00. Agenda is pinned.", &[("Reminder:", "textEntityTypeBold")])),
+            {
+                // A second one right after, still to be downloaded: playing
+                // the first carries on into it.
+                let mut v = message(8, 20, 6, t - 39 * m, json!({"@type": "messageVoiceNote", "is_listened": false,
+                    "voice_note": {"duration": 5, "waveform": media_waveform(&VOICE_2), "mime_type": "audio/ogg",
+                        "voice": media_file(&VOICE_2, false)}, "caption": {"text": "", "entities": []}}));
+                v["id"] = json!(8 * STEP + 1);
+                v
+            },
+            {
+                let mut v = message(8, 20, 5, t - 30 * m, json!({"@type": "messageVideoNote", "is_viewed": false, "is_secret": false,
+                    "video_note": {"duration": 5, "length": 240, "video": media_file(&VIDEO_NOTE, true),
+                        "minithumbnail": {"width": 24, "height": 24, "data": VIDEO_NOTE_MINI},
+                        "thumbnail": {"format": {"@type": "thumbnailFormatJpeg"}, "width": 240, "height": 240,
+                            "file": media_file(&VIDEO_NOTE_THUMB, true)}}}));
+                v["id"] = json!(8 * STEP + 2);
+                v
+            },
+            {
+                let mut v = message(9, 20, 4, t - 22 * m, styled("Reminder: meetup is Thursday 19:00. Agenda is pinned.", &[("Reminder:", "textEntityTypeBold")]));
+                v["is_pinned"] = json!(true);
+                v
+            },
+            {
+                let mut v = message(10, 20, 3, t - 15 * m, styled(
+                    "@you could you share the slides after the meetup?",
+                    &[("@you", "textEntityTypeMention")],
+                ));
+                v["contains_unread_mention"] = json!(true);
+                v
+            },
+            message(11, 20, 5, t - 12 * m, styled(
+                "Photos from the last meetup are up: t.me/canalstreet/3. The hallway chat moved, new invite: t.me/+HallwayTrack24",
+                &[("t.me/canalstreet/3", "textEntityTypeUrl"), ("t.me/+HallwayTrack24", "textEntityTypeUrl")],
+            )),
         ];
 
         // 30: channel
+        // Posts carry a view count, their comment count and, when signed, the author.
+        let post = |mut v: Value, views: i64, comments: i64, author: &str| {
+            v["interaction_info"] = json!({"view_count": views, "reply_info": {"@type": "messageReplyInfo", "reply_count": comments}});
+            v["author_signature"] = json!(author);
+            v
+        };
         let channel = vec![
-            message(1, 30, 0, t - 2 * d, text("Release 2.4 is out: faster sync, smaller binaries, and a new diagnostics panel.")),
-            message(2, 30, 0, t - d, text("We're hiring two systems engineers. Remote, any timezone.")),
-            message(3, 30, 0, t - 6 * h, styled(
+            post(message(1, 30, 0, t - 2 * d, text("Release 2.4 is out: faster sync, smaller binaries, and a new diagnostics panel.")), 18_400, 3, "Ingrid Solberg"),
+            post(message(2, 30, 0, t - d, text("We're hiring two systems engineers. Remote, any timezone.")), 12_950, 0, ""),
+            post(message(3, 30, 0, t - 6 * h, styled(
                 "Postmortem for Tuesday's outage is published. Short version: a config push skipped canary. We've closed that gap.",
                 &[("Postmortem", "textEntityTypeBold")],
-            )),
+            )), 9_310, 2, "Kenji Watanabe"),
         ];
 
         let leo = vec![
@@ -257,6 +415,9 @@ impl Demo {
                 next_id: 1000,
                 history: vec![(10, maya), (20, group), (30, channel), (40, leo), (ME, saved), (50, family)],
                 account: account(),
+                call: None,
+                video_chat: None,
+                next_call: 1,
             }),
         }
     }
@@ -272,13 +433,29 @@ impl Demo {
             user(3, "Tomás", "Rivera", 0, offline(600)),
             user(4, "Ingrid", "Solberg", 3, online.clone()),
             user(5, "Kenji", "Watanabe", 1, offline(7200)),
-            user(6, "Amara", "Diallo", 6, offline(86_400)),
+            {
+                // Someone without a username, to mention by name.
+                let mut amara = user(6, "Amara", "Diallo", 6, offline(86_400));
+                amara["user"]["usernames"] = json!({"active_usernames": []});
+                amara
+            },
             user(7, "Leo", "Brandt", 4, offline(1500)),
             user(8, "Mum", "", 6, offline(4000)),
             user(9, "Priya", "Nair", 1, json!({"@type": "userStatusRecently"})),
-            json!({"@type": "updateSupergroup", "supergroup": {"id": 20, "member_count": 1284}}),
-            json!({"@type": "updateSupergroup", "supergroup": {"id": 30, "member_count": 48_210}}),
-            json!({"@type": "updateBasicGroup", "basic_group": {"id": 50, "member_count": 4}}),
+            json!({"@type": "updateSupergroup", "supergroup": {
+                "id": 20, "member_count": 1284, "is_channel": false, "join_to_send_messages": true,
+                "usernames": {"active_usernames": ["rustmacdevs"]},
+                "status": {"@type": "chatMemberStatusAdministrator", "can_be_edited": false, "rights": {
+                    "can_delete_messages": true, "can_pin_messages": true, "can_restrict_members": true}},
+            }}),
+            json!({"@type": "updateSupergroup", "supergroup": {
+                "id": 30, "member_count": 48_210, "is_channel": true, "has_linked_chat": true,
+                "usernames": {"active_usernames": ["latticeeng"]},
+                "status": {"@type": "chatMemberStatusMember"},
+            }}),
+            json!({"@type": "updateBasicGroup", "basic_group": {
+                "id": 50, "member_count": 4, "is_active": true, "status": {"@type": "chatMemberStatusMember"},
+            }}),
             json!({"@type": "updateChatFolders", "chat_folders": [
                 {"id": 2, "name": {"text": {"text": "Work"}}},
                 {"id": 3, "name": {"text": {"text": "Personal"}}},
@@ -318,8 +495,11 @@ impl Demo {
             out.push(json!({"@type": "updateUnreadChatCount", "chat_list": list, "total_count": 6, "unread_count": unread, "unread_unmuted_count": 2}));
         }
         out.push(json!({"@type": "updateUnreadMessageCount", "chat_list": {"@type": "chatListMain"}, "unread_count": 16, "unread_unmuted_count": 4}));
+        out.push(json!({"@type": "updateChatUnreadMentionCount", "chat_id": 20, "unread_mention_count": 1}));
         out.push(json!({"@type": "updateConnectionState", "state": {"@type": "connectionStateReady"}}));
         out.push(json!({"@type": "updateAuthorizationState", "authorization_state": {"@type": "authorizationStateReady"}}));
+        out.push(json!({"@type": "updateChatVideoChat", "chat_id": 20,
+                        "video_chat": {"group_call_id": VIDEO_CHAT, "has_participants": true}}));
         out
     }
 
@@ -347,6 +527,65 @@ impl Demo {
     /// "Someone is typing" in the chat that `incoming` will post to.
     pub fn typing(&self) -> Vec<Value> {
         vec![json!({"@type": "updateChatAction", "chat_id": 40, "sender_id": {"@type": "messageSenderUser", "user_id": 7}, "action": {"@type": "chatActionTyping"}})]
+    }
+
+    /// People in the demo video chat take turns speaking.
+    pub fn video_chat_tick(&self, step: usize) -> Vec<Value> {
+        if self.state.lock().unwrap().video_chat.is_none() {
+            return vec![];
+        }
+        let speaker = VIDEO_CHAT_USERS[(step / 3) % 3];
+        VIDEO_CHAT_USERS
+            .iter()
+            .enumerate()
+            .map(|(ix, user)| participant(*user, 900 - ix as i64, *user == speaker && step % 3 != 2, ix >= 3))
+            .collect()
+    }
+
+    /// Someone calls us (Leo, voice).
+    pub fn incoming_call(&self) -> Option<(i64, Vec<Value>)> {
+        let mut state = self.state.lock().unwrap();
+        if state.call.is_some() {
+            return None;
+        }
+        let id = state.next_call;
+        state.next_call += 1;
+        state.call = Some((id, 7, false, false, false));
+        Some((id, vec![call_update(id, 7, false, false, json!({"@type": "callStatePending", "is_created": true, "is_received": true}))]))
+    }
+
+    /// Calls made while handling `request` that continue on a timer: (delay ms, call, step).
+    pub fn call_script(&self, request: &Value) -> Vec<(u64, i64, CallStep)> {
+        let state = self.state.lock().unwrap();
+        let Some((id, ..)) = state.call else { return vec![] };
+        match request["@type"].as_str() {
+            Some("createCall") => vec![(900, id, CallStep::Received), (3200, id, CallStep::ExchangingKeys), (3900, id, CallStep::Ready)],
+            Some("acceptCall") => vec![(700, id, CallStep::Ready)],
+            _ => vec![],
+        }
+    }
+
+    /// Advance a scripted call, unless it has ended in the meantime.
+    pub fn call_step(&self, call_id: i64, step: CallStep) -> Vec<Value> {
+        let mut state = self.state.lock().unwrap();
+        let Some((id, user, outgoing, video, answered)) = state.call else { return vec![] };
+        if id != call_id {
+            return vec![];
+        }
+        let update = |call_state: Value| vec![call_update(id, user, outgoing, video, call_state)];
+        match step {
+            CallStep::Received => update(json!({"@type": "callStatePending", "is_created": true, "is_received": true})),
+            CallStep::ExchangingKeys => update(json!({"@type": "callStateExchangingKeys"})),
+            CallStep::Ready => update(json!({
+                "@type": "callStateReady", "emojis": ["🦊", "🌵", "🎧", "🚀"], "servers": [],
+                "encryption_key": "", "config": "", "custom_parameters": "", "allow_p2p": true,
+            })),
+            CallStep::Missed if !answered => {
+                state.call = None;
+                update(json!({"@type": "callStateDiscarded", "reason": {"@type": "callDiscardReasonMissed"}}))
+            }
+            CallStep::Missed => vec![],
+        }
     }
 
     /// Answer a request: (response, follow-up updates).
@@ -378,9 +617,14 @@ impl Demo {
                         let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                         json!({"@type": "messageDocument", "document": {"file_name": name, "document": {"id": 0, "size": 0}}, "caption": content["caption"]})
                     }
+                    Some("inputMessageVoiceNote") | Some("inputMessageVideoNote") => crate::demo_ext::recorded(content, id),
                     _ => text("Message"),
                 };
                 let mut new = message(id, chat_id, ME, now(), body);
+                // A comment keeps its place in its thread.
+                if request["topic_id"].is_object() {
+                    new["topic_id"] = request["topic_id"].clone();
+                }
                 if request["reply_to"]["message_id"].is_i64() {
                     new["reply_to"] = json!({"@type": "messageReplyToMessage", "chat_id": chat_id, "message_id": request["reply_to"]["message_id"]});
                 }
@@ -388,11 +632,15 @@ impl Demo {
                     messages.push(new.clone());
                 }
                 let order = (now() * 1000 + chat_id).to_string();
-                let updates = vec![
+                let mut updates = vec![
                     json!({"@type": "updateNewMessage", "message": new}),
                     json!({"@type": "updateChatLastMessage", "chat_id": chat_id, "last_message": new,
                            "positions": [{"list": {"@type": "chatListMain"}, "order": order, "is_pinned": false}]}),
                 ];
+                // Commenting doesn't put the discussion group in the chat list.
+                if request["topic_id"].is_object() {
+                    updates[1]["positions"] = json!([]);
+                }
                 (new, updates)
             }
             "editMessageText" => {
@@ -418,7 +666,23 @@ impl Demo {
             }
             "viewMessages" => {
                 let last = request["message_ids"].as_array().and_then(|ids| ids.iter().filter_map(Value::as_i64).max()).unwrap_or(0);
-                (ok, vec![json!({"@type": "updateChatReadInbox", "chat_id": chat_id, "last_read_inbox_message_id": last, "unread_count": 0})])
+                let mut updates = vec![json!({"@type": "updateChatReadInbox", "chat_id": chat_id, "last_read_inbox_message_id": last, "unread_count": 0})];
+                // Seeing a message that mentions us marks the mention read.
+                if let Some((_, messages)) = state.history.iter_mut().find(|(id, _)| *id == chat_id) {
+                    let mut unread = 0;
+                    for message in messages.iter_mut().filter(|m| m["contains_unread_mention"] == true) {
+                        if request["message_ids"].as_array().is_some_and(|ids| ids.contains(&message["id"])) {
+                            message["contains_unread_mention"] = json!(false);
+                            updates.push(json!({"@type": "updateMessageMentionRead", "chat_id": chat_id, "message_id": message["id"], "unread_mention_count": 0}));
+                        } else {
+                            unread += 1;
+                        }
+                    }
+                    if let Some(read) = updates.last_mut().filter(|u| u["@type"] == "updateMessageMentionRead") {
+                        read["unread_mention_count"] = json!(unread);
+                    }
+                }
+                (ok, updates)
             }
             "addMessageReaction" => {
                 let message_id = request["message_id"].as_i64().unwrap_or(0);
@@ -427,6 +691,13 @@ impl Demo {
                 (ok, vec![json!({"@type": "updateMessageInteractionInfo", "chat_id": chat_id, "message_id": message_id, "interaction_info": info})])
             }
             // -- settings ---------------------------------------------------
+            // Other people's profiles are described by the info panel's demo data.
+            "getUserFullInfo" if request["user_id"].as_i64() != Some(ME) => {
+                drop(state);
+                crate::demo_ext::handle(request).unwrap_or_else(|| {
+                    (json!({"@type": "userFullInfo", "bio": {"@type": "formattedText", "text": "", "entities": []}}), vec![])
+                })
+            }
             "getUserFullInfo" => {
                 let bio = if request["user_id"].as_i64() == Some(ME) { state.account["bio"].clone() } else { json!("") };
                 (json!({"@type": "userFullInfo", "bio": {"@type": "formattedText", "text": bio, "entities": []}}), vec![])
@@ -507,8 +778,56 @@ impl Demo {
                 state.account["file_count"] = json!(0);
                 (json!({"@type": "storageStatistics", "size": 0, "count": 0, "by_chat": []}), vec![])
             }
+            "getGroupCall" => (group_call(state.video_chat.is_some(), false), vec![]),
+            "joinVideoChat" => {
+                let muted = request["join_parameters"]["is_muted"].as_bool().unwrap_or(true);
+                state.video_chat = Some((muted, false));
+                let mut updates = vec![json!({"@type": "updateGroupCall", "group_call": group_call(true, false)})];
+                updates.extend(VIDEO_CHAT_USERS.iter().enumerate().map(|(ix, user)| participant(*user, 900 - ix as i64, ix == 0, ix >= 3)));
+                updates.push(participant(ME, 800, false, muted));
+                (json!({"@type": "text", "text": "{}"}), updates)
+            }
+            "toggleGroupCallParticipantIsMuted" => {
+                let muted = request["is_muted"].as_bool().unwrap_or(true);
+                if let Some(call) = state.video_chat.as_mut() {
+                    call.0 = muted;
+                }
+                (ok, vec![participant(ME, 800, false, muted)])
+            }
+            "toggleGroupCallIsMyVideoEnabled" => {
+                let camera = request["is_my_video_enabled"].as_bool().unwrap_or(false);
+                (ok, vec![json!({"@type": "updateGroupCall", "group_call": group_call(true, camera)})])
+            }
+            "leaveGroupCall" => {
+                state.video_chat = None;
+                (ok, vec![json!({"@type": "updateGroupCall", "group_call": group_call(false, false)})])
+            }
+            "createCall" => {
+                let id = state.next_call;
+                state.next_call += 1;
+                let user = request["user_id"].as_i64().unwrap_or(0);
+                let video = request["is_video"].as_bool().unwrap_or(false);
+                state.call = Some((id, user, true, video, true));
+                let pending = json!({"@type": "callStatePending", "is_created": true, "is_received": false});
+                (json!({"@type": "callId", "id": id}), vec![call_update(id, user, true, video, pending)])
+            }
+            "acceptCall" => match state.call.as_mut() {
+                Some(call) => {
+                    call.4 = true;
+                    let (id, user, outgoing, video, _) = *call;
+                    (ok, vec![call_update(id, user, outgoing, video, json!({"@type": "callStateExchangingKeys"}))])
+                }
+                None => (ok, vec![]),
+            },
+            "discardCall" => match state.call.take() {
+                Some((id, user, outgoing, video, answered)) => {
+                    let reason = if answered { "callDiscardReasonHungUp" } else { "callDiscardReasonDeclined" };
+                    (ok, vec![call_update(id, user, outgoing, video, json!({"@type": "callStateDiscarded", "reason": {"@type": reason}}))])
+                }
+                None => (ok, vec![]),
+            },
             "loadChats" => (json!({"@type": "error", "code": 404, "message": "Not Found"}), vec![]),
-            "searchChats" | "searchChatsOnServer" | "searchPublicChats" => {
+            "searchChats" | "searchChatsOnServer" => {
                 let query = request["query"].as_str().unwrap_or("").to_lowercase();
                 let titles = [(10, "maya okafor"), (20, "rust mac devs"), (30, "lattice engineering"), (40, "leo brandt"), (50, "family"), (ME, "saved messages")];
                 let ids: Vec<i64> = if request["@type"] == "searchChats" {
@@ -518,7 +837,37 @@ impl Demo {
                 };
                 (json!({"@type": "chats", "total_count": ids.len(), "chat_ids": ids}), vec![])
             }
-            _ => (ok, vec![]),
+            "downloadFile" => {
+                // Demo media arrives at once, by way of one progress report.
+                let Some(media) = [VOICE_1, VOICE_2, VIDEO_NOTE, VIDEO_NOTE_THUMB].into_iter().find(|m| Some(m.id as i64) == request["file_id"].as_i64()) else {
+                    return (ok, vec![]);
+                };
+                let done = media_file(&media, true);
+                let mut halfway = media_file(&media, false);
+                halfway["local"]["is_downloading_active"] = json!(true);
+                halfway["local"]["downloaded_size"] = json!(media.bytes.len() / 2);
+                (done.clone(), vec![json!({"@type": "updateFile", "file": halfway}), json!({"@type": "updateFile", "file": done})])
+            }
+            "openMessageContent" => {
+                // Playing a voice or video message marks it as heard.
+                let message_id = request["message_id"].as_i64().unwrap_or(0);
+                let found = state.history.iter_mut().filter(|(id, _)| *id == chat_id).flat_map(|(_, m)| m.iter_mut()).find(|m| m["id"] == message_id);
+                if let Some(message) = found {
+                    for flag in ["is_listened", "is_viewed"] {
+                        if message["content"][flag].is_boolean() {
+                            message["content"][flag] = json!(true);
+                        }
+                    }
+                }
+                (ok, vec![json!({"@type": "updateMessageContentOpened", "chat_id": chat_id, "message_id": message_id})])
+            }
+            _ => {
+                // The feature areas may read and extend the history meanwhile.
+                LENT_HISTORY.set(std::mem::take(&mut state.history));
+                let answer = crate::demo_ext::handle(request);
+                state.history = LENT_HISTORY.take();
+                answer.unwrap_or((ok, vec![]))
+            }
         }
     }
 }

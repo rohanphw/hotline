@@ -1,8 +1,16 @@
 //! Root view: owns all state, pumps TDLib updates, and routes user intent.
 
 mod auth;
+mod call;
 mod chat;
+mod group_call;
+mod convo;
+mod create;
+mod info;
+mod manage;
 mod motion;
+mod player;
+mod recorder;
 mod settings;
 mod sidebar;
 mod updater;
@@ -32,7 +40,7 @@ use crate::{
 
 actions!(
     hotline,
-    [Quit, FocusSearch, NextChat, PreviousChat, Dismiss, HideApp, Minimize, LogOut, OpenSettings, CheckForUpdates]
+    [Quit, FocusSearch, NextChat, PreviousChat, Dismiss, HideApp, Minimize, LogOut, OpenSettings, CheckForUpdates, NewChat, ChatInfo]
 );
 
 pub fn bind_keys(cx: &mut App) {
@@ -42,6 +50,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("cmd-k", FocusSearch, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-n", NewChat, None),
+        KeyBinding::new("cmd-i", ChatInfo, None),
         KeyBinding::new("alt-down", NextChat, None),
         KeyBinding::new("alt-up", PreviousChat, None),
         KeyBinding::new("ctrl-tab", NextChat, None),
@@ -101,6 +111,98 @@ impl Config {
 // ---------------------------------------------------------------------------
 // View state
 // ---------------------------------------------------------------------------
+
+/// Running totals of one trackpad scroll gesture.
+#[derive(Default)]
+struct Swipe {
+    dx: f32,
+    dy: f32,
+    /// The gesture has already navigated; ignore the rest of it.
+    fired: bool,
+    /// The gesture turned out to be an ordinary vertical scroll.
+    vertical: bool,
+    last: Option<Instant>,
+}
+
+impl Swipe {
+    /// Add one scroll event. Returns `Some(true)` once for a swipe to the
+    /// right (go back) and `Some(false)` once for a swipe to the left.
+    fn feed(&mut self, dx: f32, dy: f32, started: bool, now: Instant) -> Option<bool> {
+        // A new gesture: fingers touched down again, or a long enough pause.
+        let stale = self.last.is_none_or(|last| now.duration_since(last) > Duration::from_millis(350));
+        if started || stale {
+            *self = Swipe::default();
+        }
+        self.last = Some(now);
+        if self.fired || self.vertical {
+            return None;
+        }
+        self.dx += dx;
+        self.dy += dy;
+        let (across, along) = (self.dx.abs(), self.dy.abs());
+        // Once a gesture is clearly a vertical scroll, it stays one.
+        if along > 28. && along > across {
+            self.vertical = true;
+            return None;
+        }
+        if across < 64. || across < along * 2.5 {
+            return None;
+        }
+        self.fired = true;
+        Some(self.dx > 0.)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(events: &[(f32, f32)]) -> Vec<bool> {
+        let mut swipe = Swipe::default();
+        let start = Instant::now();
+        events
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, (dx, dy))| swipe.feed(*dx, *dy, ix == 0, start + Duration::from_millis(ix as u64 * 8)))
+            .collect()
+    }
+
+    #[test]
+    fn horizontal_swipe_fires_once() {
+        // Finger travel plus the momentum that follows it.
+        assert_eq!(run(&[(12., 0.5); 30]), vec![true]);
+        assert_eq!(run(&[(-12., -1.); 30]), vec![false]);
+    }
+
+    #[test]
+    fn vertical_scrolling_never_swipes() {
+        assert!(run(&[(1., 14.); 60]).is_empty());
+        // Starts vertical, drifts sideways later: still a scroll.
+        let mut events = vec![(0., 12.); 6];
+        events.extend([(15., 0.); 20]);
+        assert!(run(&events).is_empty());
+    }
+
+    #[test]
+    fn small_or_diagonal_movement_is_ignored() {
+        assert!(run(&[(6., 0.); 8]).is_empty());
+        assert!(run(&[(10., 9.); 3]).is_empty());
+    }
+
+    #[test]
+    fn a_new_gesture_can_swipe_again() {
+        let mut swipe = Swipe::default();
+        let start = Instant::now();
+        let mut fired = 0;
+        for gesture in 0..2u64 {
+            for ix in 0..12u64 {
+                let at = start + Duration::from_millis(gesture * 1000 + ix * 8);
+                fired += swipe.feed(15., 0., ix == 0, at).is_some() as u32;
+            }
+        }
+        assert_eq!(fired, 2);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum MenuTarget {
@@ -163,10 +265,26 @@ pub struct Hotline {
     notified: HashSet<i64>,
     dock_badge: i32,
 
+    /// Two-finger horizontal swipe in progress on the trackpad.
+    swipe: Swipe,
+
+    // Chat info, group management, creating chats, conversation extras
+    info: info::State,
+    manage: manage::State,
+    create: create::State,
+    convo: convo::State,
+    recorder: recorder::State,
+
     // Preferences, settings and updates
     prefs: Prefs,
     settings: settings::State,
     updater: updater::State,
+
+    // Calls
+    call: call::State,
+    group_call: group_call::State,
+    // Voice and video message playback
+    player: player::State,
 
     // Overlays
     notice: Option<SharedString>,
@@ -254,10 +372,21 @@ impl Hotline {
             cx.notify();
         }));
 
+        // Nothing keeps playing while the app shuts down.
+        subscriptions.push(cx.on_app_quit(|this, cx| {
+            this.stop_playback(cx);
+            async {}
+        }));
+
         let prefs = Prefs::load();
         motion::set_reduced(prefs.reduce_motion);
         motion::set_window_active(window.is_window_active());
         let settings = settings::State::new(window, cx);
+        let info = info::State::new(window, cx);
+        let manage = manage::State::new(window, cx);
+        let create = create::State::new(window, cx);
+        let convo = convo::State::new(window, cx);
+        let recorder = recorder::State::new(demo, window, cx);
 
         // Look for a new version shortly after launch, then every few hours.
         if !demo || crate::update::has_test_feed() {
@@ -309,9 +438,18 @@ impl Hotline {
             window_active: window.is_window_active(),
             notified: HashSet::new(),
             dock_badge: 0,
+            swipe: Swipe::default(),
+            info,
+            manage,
+            create,
+            convo,
+            recorder,
             prefs,
             settings,
             updater: updater::State::default(),
+            call: call::State::default(),
+            group_call: group_call::State::default(),
+            player: player::State::new(),
             notice: None,
             notice_seq: 0,
             menu: None,
@@ -349,12 +487,36 @@ impl Hotline {
             self.store.apply(update, &mut changes);
             repaint |= changes.repaint;
         }
+        // Feature areas keep their own state; each sees every update.
+        for update in &batch {
+            self.info_update(update, cx);
+            self.manage_update(update, cx);
+            self.create_update(update, cx);
+            self.convo_update(update, cx);
+            self.recorder_update(update, cx);
+        }
 
         if self.store.auth != auth_before {
             self.auth_changed(&auth_before, cx);
         }
         if changes.typing {
             self.schedule_typing_expiry(cx);
+        }
+        for call_id in changes.busy_calls.drain(..) {
+            self.store.td.send(json!({
+                "@type": "discardCall", "call_id": call_id, "is_disconnected": false, "invite_link": "",
+                "duration": 0, "is_video": false, "connection_id": "0",
+            }));
+        }
+        if changes.call {
+            self.call_changed(cx);
+        }
+        changes.group_calls.dedup();
+        for call_id in changes.group_calls.drain(..) {
+            self.group_call_changed(call_id, cx);
+        }
+        for (call_id, data) in changes.signaling.drain(..) {
+            self.call_signaling(call_id, data);
         }
         self.fetch_custom_emoji(cx);
         for (chat_id, title, body) in changes.notify.drain(..) {
@@ -422,6 +584,12 @@ impl Hotline {
         if self.store.auth != Auth::Ready {
             self.settings.open = false;
             self.settings.reset();
+            self.info.reset();
+            self.manage.reset();
+            self.create.reset();
+            self.convo.reset();
+            self.stop_playback(cx);
+            self.recorder_cancel(cx);
         }
         // A refreshed QR link or re-sent code is the same step: keep the
         // user's place. Only a real step change resets the form.
@@ -583,6 +751,69 @@ impl Hotline {
         .detach();
     }
 
+    // -- trackpad swipes ----------------------------------------------------
+
+    /// Feed a scroll event to the swipe recognizer. A deliberate two-finger
+    /// horizontal swipe navigates: right goes back (out of Settings, a photo
+    /// or a chat) and, over the sidebar, left and right step through folders.
+    fn track_swipe(&mut self, event: &gpui::ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let gpui::ScrollDelta::Pixels(delta) = event.delta else { return };
+        let started = event.touch_phase == gpui::TouchPhase::Started;
+        if let Some(back) = self.swipe.feed(f32::from(delta.x), f32::from(delta.y), started, Instant::now()) {
+            let over_sidebar = f32::from(event.position.x) < theme::GAP * 3. + theme::RAIL_WIDTH + theme::SIDEBAR_WIDTH;
+            self.swiped(back, over_sidebar, window, cx);
+        }
+    }
+
+    fn swiped(&mut self, back: bool, over_sidebar: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.auth != Auth::Ready {
+            return;
+        }
+        // A call screen covers the window: swiping back tucks it into its bar,
+        // and nothing behind it should move.
+        let call_in_front = (self.store.call.is_some() && !self.call.minimized)
+            || self.group_call_in_front();
+        if call_in_front {
+            if back {
+                let _ = self.minimize_call(cx) || self.minimize_group_call(cx);
+            }
+            return;
+        }
+        if self.viewer.is_some() || self.menu.is_some() {
+            if back {
+                self.viewer = None;
+                self.menu = None;
+                cx.notify();
+            }
+        } else if self.create.open || self.convo_overlay_open() {
+            // A dialog is in front: the swipe is not for what is behind it.
+        } else if self.settings.open {
+            if back {
+                self.close_settings(cx);
+            }
+        } else if over_sidebar {
+            // Folders in the order the rail shows them.
+            let mut keys = vec![ListKey::Main];
+            keys.extend(self.store.folders.iter().map(|f| ListKey::Folder(f.id)));
+            keys.push(ListKey::Archive);
+            let current = keys.iter().position(|k| *k == self.list_key).unwrap_or(0);
+            let next = if back { current.checked_sub(1) } else { Some(current + 1).filter(|ix| *ix < keys.len()) };
+            if let Some(ix) = next {
+                self.clear_search(cx);
+                self.select_list(keys[ix], cx);
+                cx.notify();
+            }
+        } else if back && self.manage.open.is_some() {
+            // A side panel is showing: back means one step back in it.
+            self.close_manage(cx);
+        } else if back && self.info.open.is_some() {
+            self.info_back(cx);
+        } else if back && self.store.open.is_some() {
+            self.close_chat(cx);
+            window.focus(&self.focus, cx);
+        }
+    }
+
     fn refresh_dock_badge(&mut self) {
         let badge = if self.prefs.dock_badge { self.store.badge_count } else { 0 };
         if self.dock_badge != badge {
@@ -593,9 +824,13 @@ impl Hotline {
 
     /// Notices are drawn by the conversation and by Settings; this covers
     /// the screens that have neither (no chat selected, signing in).
-    fn render_root_notice(&self) -> Option<gpui::AnyElement> {
+    fn render_root_notice(&self, window: &Window) -> Option<gpui::AnyElement> {
         let ready = self.store.auth == Auth::Ready;
-        if ready && (self.store.open.is_some() || self.settings.open) {
+        // In a narrow window the side panel covers the conversation, and
+        // with it the conversation's own notice.
+        let roomy = window.viewport_size().width >= gpui::px(theme::THREE_COLUMN_MIN);
+        let covered = !roomy && (self.info.open.is_some() || self.manage.open.is_some());
+        if ready && self.settings.open || ready && self.store.open.is_some() && !covered {
             return None;
         }
         let text = self.notice.clone()?;
@@ -637,6 +872,10 @@ impl Hotline {
 
     /// The user clicked a notification: bring the window up on that chat.
     pub fn open_from_notification(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if tag.starts_with("call-") {
+            self.open_call_from_notification(window, cx);
+            return;
+        }
         let Some(chat_id) = tag.strip_prefix("chat-").and_then(|id| id.parse::<i64>().ok()) else {
             return;
         };
@@ -768,7 +1007,7 @@ impl Hotline {
         // Opening a chat always shows it, even from Settings.
         self.settings.open = false;
         self.menu = None;
-        if self.store.open.as_ref().is_some_and(|o| o.chat_id == chat_id) {
+        if self.store.open.as_ref().is_some_and(|o| o.chat_id == chat_id && o.thread.is_none()) {
             window.focus(&self.composer.focus_handle(cx), cx);
             cx.notify();
             return;
@@ -777,7 +1016,17 @@ impl Hotline {
         if !self.store.chats.contains_key(&chat_id) {
             return;
         }
+        // Side panels about another chat would hide this one (narrow window)
+        // or keep describing the old one (wide window).
+        if self.manage.open.is_some_and(|id| id != chat_id) {
+            self.close_manage_fully(cx);
+        }
+        if self.info.open.is_some_and(|id| id != chat_id) {
+            self.close_info(cx);
+        }
         self.store.open_chat(chat_id);
+        self.convo_chat_opened(chat_id, cx);
+        self.recorder_chat_opened(chat_id, cx);
         self.retract_notification(chat_id, cx);
         self.reply_to = None;
         self.editing = None;
@@ -799,10 +1048,14 @@ impl Hotline {
             let this = cx.weak_entity();
             open.list.set_scroll_handler(move |event, _window, cx| {
                 let near_top = event.visible_range.start < 12;
+                let near_bottom = event.visible_range.end + 12 >= event.count;
                 let at_bottom = event.is_following_tail || event.visible_range.end + 1 >= event.count;
                 this.update(cx, |this, cx| {
                     if near_top {
                         this.load_history(cx);
+                    }
+                    if near_bottom {
+                        this.convo_load_newer(cx);
                     }
                     if this.at_bottom != at_bottom {
                         this.at_bottom = at_bottom;
@@ -822,6 +1075,7 @@ impl Hotline {
     }
 
     fn close_chat(&mut self, cx: &mut Context<Self>) {
+        self.recorder_cancel(cx);
         self.save_draft(cx);
         self.store.close_chat();
         self.reply_to = None;
@@ -832,7 +1086,7 @@ impl Hotline {
 
     fn save_draft(&mut self, cx: &mut Context<Self>) {
         let Some(open) = &self.store.open else { return };
-        if self.editing.is_some() {
+        if self.editing.is_some() || open.thread.is_some() {
             return;
         }
         let chat_id = open.chat_id;
@@ -860,12 +1114,15 @@ impl Hotline {
     }
 
     fn load_history(&mut self, cx: &mut Context<Self>) {
+        if self.convo_load_history(cx) {
+            return;
+        }
         let Some(open) = self.store.open.as_mut() else { return };
         if open.loading_older || open.reached_top {
             return;
         }
         open.loading_older = true;
-        let chat_id = open.chat_id;
+        let (chat_id, epoch) = (open.chat_id, open.epoch);
         let from = open.messages.first().map(|m| m.id).unwrap_or(0);
         let response = self.store.td.request(json!({
             "@type": "getChatHistory", "chat_id": chat_id, "from_message_id": from,
@@ -876,12 +1133,15 @@ impl Hotline {
             this.update(cx, |this, cx| {
                 let page = result.unwrap_or(Value::Null);
                 let returned = page["messages"].as_array().map(|m| m.len()).unwrap_or(0);
-                this.store.merge_history(chat_id, &page);
+                // A stale answer (the window was replaced or another chat
+                // opened) is dropped whole; the flag is the newer request's.
+                if this.store.merge_history(chat_id, epoch, &page).is_none() {
+                    return;
+                }
                 this.fetch_custom_emoji(cx);
                 let Some(open) = this.store.open.as_mut().filter(|o| o.chat_id == chat_id) else {
                     return;
                 };
-                open.loading_older = false;
                 if returned == 0 {
                     open.reached_top = true;
                 }
@@ -929,6 +1189,9 @@ impl Hotline {
     }
 
     fn send(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.convo_intercept_submit(cx) {
+            return;
+        }
         let Some(chat_id) = self.store.open.as_ref().map(|o| o.chat_id) else { return };
         let raw = self.composer.read(cx).text().trim().to_string();
         if raw.is_empty() {
@@ -936,7 +1199,7 @@ impl Hotline {
         }
         let content = json!({
             "@type": "inputMessageText",
-            "text": format_outgoing(&raw),
+            "text": self.convo_outgoing_text(format_outgoing(&raw)),
             "clear_draft": true,
         });
 
@@ -955,6 +1218,7 @@ impl Hotline {
             if let Some(reply) = self.reply_to.take() {
                 request["reply_to"] = json!({"@type": "inputMessageReplyToMessage", "message_id": reply});
             }
+            self.convo_decorate_send(&mut request);
             self.request_logged(request, cx);
             self.scroll_to_bottom(cx);
         }
@@ -1183,6 +1447,7 @@ impl Hotline {
     fn log_out(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
         self.settings.open = false;
+        self.recorder_cancel(cx);
         self.store.close_chat();
         self.request_logged(json!({"@type": "logOut"}), cx);
         cx.notify();
@@ -1218,8 +1483,19 @@ impl Hotline {
 
     /// Escape: close the innermost thing that is open.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.viewer.take().is_some() || self.menu.take().is_some() {
+        if self.recorder_dismiss(cx) {
+            // A recording in progress is what Escape cancels first.
+        } else if self.viewer.take().is_some() || self.menu.take().is_some() {
             cx.notify();
+        } else if self.minimize_call(cx) || self.minimize_group_call(cx) {
+        } else if self.create.open {
+            self.close_create(cx);
+        } else if self.convo_dismiss(cx) {
+        } else if self.manage.open.is_some() {
+            self.close_manage(cx);
+        } else if self.info.open.is_some() {
+            // One screen back; closes the panel from its first screen.
+            self.info_back(cx);
         } else if self.settings.open {
             self.close_settings(cx);
         } else if self.reply_to.is_some() || self.editing.is_some() {
@@ -1302,7 +1578,10 @@ impl Render for Hotline {
             .line_height(gpui::px(20.))
             .font_family(".SystemUIFont")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
+            .on_action(cx.listener(|this, _: &Quit, _, cx| {
+                this.recorder_shutdown();
+                cx.quit();
+            }))
             .on_action(cx.listener(|_, _: &HideApp, _, cx| cx.hide()))
             .on_action(cx.listener(|_, _: &Minimize, window, _| window.minimize_window()))
             .on_action(cx.listener(|this, _: &LogOut, _, cx| this.log_out(cx)))
@@ -1312,6 +1591,20 @@ impl Render for Hotline {
                 }
             }))
             .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| this.check_for_updates(true, cx)))
+            .on_action(cx.listener(|this, _: &NewChat, window, cx| {
+                if this.store.auth == Auth::Ready {
+                    this.open_create(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ChatInfo, window, cx| {
+                if this.info.open.is_some() || this.manage.open.is_some() {
+                    // Close fully, whatever sub-page is showing.
+                    this.close_manage_fully(cx);
+                    this.close_info(cx);
+                } else if let Some(chat_id) = this.store.open.as_ref().map(|o| o.chat_id) {
+                    this.open_info(chat_id, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| this.dismiss(window, cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| this.focus_search(window, cx)))
             .on_action(cx.listener(|this, _: &NextChat, window, cx| this.step_chat(1, window, cx)))
@@ -1326,19 +1619,61 @@ impl Render for Hotline {
                     // Floating rounded panels on the black canvas. The shell owns
                     // the panel look, so chats and settings share the same cards.
                     let gap = gpui::px(theme::GAP);
-                    root.flex()
+                    // Chat info and group management share one side panel.
+                    let side = if self.settings.open {
+                        None
+                    } else if self.manage.open.is_some() {
+                        Some(self.render_manage_panel(window, cx))
+                    } else if self.info.open.is_some() {
+                        Some(self.render_info_panel(window, cx))
+                    } else {
+                        None
+                    };
+                    // In a wide window the side panel is a third column;
+                    // otherwise it takes the conversation's place.
+                    let roomy = window.viewport_size().width >= gpui::px(theme::THREE_COLUMN_MIN);
+                    let side_panel = |content: gpui::AnyElement| widgets::panel().h_full().flex().flex_col().overflow_hidden().child(content);
+                    let root = root
+                        .flex()
                         .p(gap)
                         .gap(gap)
                         // The margin above the panels still moves the window.
                         .child(auth::drag_strip().absolute().top_0().left_0().h(gap))
-                        .child(self.render_sidebar(window, cx))
-                        .child(widgets::panel().flex_1().min_w_0().h_full().flex().overflow_hidden().child(main))
+                        .child(self.render_sidebar(window, cx));
+                    match side {
+                        Some(side) if !roomy => root.child(side_panel(side).flex_1().min_w_0()),
+                        side => root
+                            .child(widgets::panel().flex_1().min_w_0().h_full().flex().overflow_hidden().child(main))
+                            .children(side.map(|side| side_panel(side).w(gpui::px(theme::INFO_WIDTH)).flex_none())),
+                    }
                 } else {
                     root.child(self.render_auth(window, cx))
                 }
             })
-            .children(self.render_root_notice())
+            // Watches every scroll in the window (before lists consume it)
+            // for horizontal swipes.
+            .child({
+                let this = cx.entity();
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        let this = this.clone();
+                        window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
+                            if phase == gpui::DispatchPhase::Capture {
+                                this.update(cx, |this, cx| this.track_swipe(event, window, cx));
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0()
+            })
+            .children(self.render_convo_overlay(window, cx))
+            .children(self.render_create(window, cx))
+            .children(self.render_root_notice(window))
             .children(self.render_menu(window, cx))
             .children(self.render_viewer(cx))
+            .children(self.render_call(cx))
+            .children(self.render_group_call(window, cx))
     }
 }

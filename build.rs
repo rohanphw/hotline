@@ -41,6 +41,56 @@ fn embed_app_key() {
     }
 }
 
+/// Link the call engine (WebRTC, tgcalls and the shim in `engine/`) when it
+/// has been built with `scripts/calls-engine.sh`. Without it the app builds
+/// with calling switched off.
+fn link_calls_engine(brew: &str) {
+    println!("cargo::rustc-check-cfg=cfg(calls_engine)");
+    println!("cargo:rerun-if-env-changed=HOTLINE_CALLS_PREFIX");
+    println!("cargo:rerun-if-changed=engine");
+    let prefix = std::env::var("HOTLINE_CALLS_PREFIX").unwrap_or_else(|_| {
+        format!("{}/Library/Caches/hotline-calls", std::env::var("HOME").unwrap_or_default())
+    });
+    let engine = format!("{prefix}/engine");
+    if !Path::new(&format!("{engine}/build.ninja")).exists() {
+        println!("cargo:warning=Call engine not built; calls are disabled. Run scripts/calls-engine.sh to enable them.");
+        return;
+    }
+    // Pick up edits to the shim; a no-op when nothing changed.
+    let built = std::process::Command::new("cmake").args(["--build", &engine]).status();
+    if !built.is_ok_and(|status| status.success()) {
+        panic!("Building the call engine in {engine} failed. Run scripts/calls-engine.sh to see why.");
+    }
+    println!("cargo:rerun-if-changed={engine}/libhotline_engine.a");
+    println!("cargo:rustc-cfg=calls_engine");
+    // Archives by full path, so a .dylib of the same name is never preferred.
+    println!("cargo:rustc-link-arg={engine}/libhotline_engine.a");
+    for lib in ["librnnoise.a", "libopenh264.a", "libdav1d.a", "libavcodec.a", "libavutil.a"] {
+        println!("cargo:rustc-link-arg={prefix}/local/lib/{lib}");
+    }
+    for (formula, lib) in [("opus", "libopus.a"), ("libvpx", "libvpx.a"), ("jpeg-turbo", "libjpeg.a")] {
+        println!("cargo:rustc-link-arg={brew}/opt/{formula}/lib/{lib}");
+    }
+    for framework in [
+        "AppKit", "ApplicationServices", "AudioToolbox", "AVFoundation", "CoreAudio", "CoreFoundation",
+        "CoreGraphics", "CoreMedia", "CoreMediaIO", "CoreServices", "CoreVideo", "Foundation", "IOKit",
+        "IOSurface", "Metal", "MetalKit", "Network", "OpenGL", "QuartzCore", "Security",
+        "SystemConfiguration", "VideoToolbox",
+    ] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
+    println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
+    // `@available` checks in Objective-C code call into clang's runtime library,
+    // which the Rust linker driver does not add by itself.
+    let runtime = std::process::Command::new("clang").arg("--print-file-name=libclang_rt.osx.a").output();
+    match runtime.ok().map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string()) {
+        Some(path) if Path::new(&path).is_absolute() => println!("cargo:rustc-link-arg={path}"),
+        _ => panic!("Could not locate clang's runtime library (libclang_rt.osx.a); is Xcode installed?"),
+    }
+    // Objective-C categories inside the archive must be kept by the linker.
+    println!("cargo:rustc-link-arg=-ObjC");
+}
+
 fn main() {
     embed_app_key();
     println!("cargo:rerun-if-env-changed=TDLIB_PREFIX");
@@ -72,6 +122,7 @@ fn main() {
     for lib in ["libssl.a", "libcrypto.a"] {
         println!("cargo:rustc-link-arg={openssl}/lib/{lib}");
     }
+    link_calls_engine(brew);
     println!("cargo:rustc-link-lib=dylib=z");
     println!("cargo:rustc-link-lib=dylib=c++");
 }

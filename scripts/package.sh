@@ -27,7 +27,9 @@ fi
 scripts/bundle.sh release
 
 echo "Signing with: $identity"
-codesign --force --options runtime --timestamp --sign "$identity" "$app"
+# The hardened runtime blocks the microphone and camera unless the app is
+# entitled to them; calls and recording need both.
+codesign --force --options runtime --timestamp --entitlements scripts/entitlements.plist --sign "$identity" "$app"
 codesign --verify --strict --verbose=2 "$app"
 
 # Retina-aware background: one TIFF holding the 1x and 2x renditions.

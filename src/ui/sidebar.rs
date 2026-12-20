@@ -190,7 +190,12 @@ impl Hotline {
             },
         };
         let title = div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(title);
-        let header = drag_strip().h(px(48.)).flex().items_center().justify_center().child(
+        // "New chat" sits at the right edge of the header.
+        let compose = div().absolute().right(px(10.)).top(px(8.)).child(
+            // Occluded, so pressing it doesn't start dragging the window.
+            icon_button("new-chat", ic::EDIT, 32.).occlude().on_click(cx.listener(|this, _, window, cx| this.open_create(window, cx))),
+        );
+        let header = drag_strip().h(px(48.)).relative().flex().items_center().justify_center().child(compose).child(
             // While the connection is being established the title breathes.
             // Not while simply offline: that can last for hours, and a
             // repeating animation repaints the whole time.

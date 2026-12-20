@@ -298,6 +298,28 @@ impl TextInput {
         self.set_text("", cx);
     }
 
+    /// Byte offset of the caret (the moving end of the selection).
+    pub fn caret(&self) -> usize {
+        self.cursor_offset()
+    }
+
+    /// Replace a byte range of the text and leave the caret after the
+    /// insertion (for completions such as @mentions).
+    pub fn replace_range(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        let len = self.content.len();
+        let (start, end) = (range.start.min(len), range.end.min(len));
+        if start > end || !self.content.is_char_boundary(start) || !self.content.is_char_boundary(end) {
+            return;
+        }
+        self.content = format!("{}{}{}", &self.content[..start], text, &self.content[end..]).into();
+        let caret = start + text.len();
+        self.selected_range = caret..caret;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.emit(InputEvent::Changed);
+        cx.notify();
+    }
+
     // -- display mapping (masked inputs show bullets) -----------------------
 
     fn display_text(&self) -> SharedString {

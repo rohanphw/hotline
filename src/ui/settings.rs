@@ -225,6 +225,10 @@ impl Hotline {
         if self.settings.open {
             return;
         }
+        // Settings takes the place of the side panels; left open underneath
+        // they would swallow Escape without anything visibly closing.
+        self.close_manage_fully(cx);
+        self.close_info(cx);
         self.settings.open = true;
         self.settings.confirm = None;
         self.settings.toggled = None;

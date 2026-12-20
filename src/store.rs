@@ -135,6 +135,87 @@ pub enum ChatKind {
     Channel { id: i64 },
 }
 
+/// Our standing in a group or channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Membership {
+    Creator { is_member: bool },
+    Admin { can_post: bool, can_pin: bool, can_delete: bool, can_restrict: bool },
+    Member,
+    Restricted { is_member: bool, until: i32, can_send: bool, can_pin: bool },
+    Left,
+    Banned { until: i32 },
+}
+
+impl Membership {
+    fn parse(v: &Value, channel: bool) -> Membership {
+        match st(&v["@type"]) {
+            "chatMemberStatusCreator" => Membership::Creator { is_member: boolean(&v["is_member"]) },
+            "chatMemberStatusAdministrator" => {
+                let rights = &v["rights"];
+                Membership::Admin {
+                    can_post: !channel || boolean(&rights["can_post_messages"]),
+                    can_pin: boolean(&rights[if channel { "can_edit_messages" } else { "can_pin_messages" }]),
+                    can_delete: boolean(&rights["can_delete_messages"]),
+                    can_restrict: boolean(&rights["can_restrict_members"]),
+                }
+            }
+            "chatMemberStatusRestricted" => Membership::Restricted {
+                is_member: boolean(&v["is_member"]),
+                until: int(&v["restricted_until_date"]) as i32,
+                can_send: boolean(&v["permissions"]["can_send_basic_messages"]),
+                can_pin: boolean(&v["permissions"]["can_pin_messages"]),
+            },
+            "chatMemberStatusLeft" => Membership::Left,
+            "chatMemberStatusBanned" => Membership::Banned { until: int(&v["banned_until_date"]) as i32 },
+            // Members, and anything a newer TDLib adds.
+            _ => Membership::Member,
+        }
+    }
+}
+
+/// What is known about a basic group, supergroup or channel beyond its chat.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    pub status: Membership,
+    /// False for a basic group that was upgraded to a supergroup.
+    pub active: bool,
+    /// Supergroup a deactivated basic group was upgraded to, or 0.
+    pub upgraded_to: i64,
+    /// Has a public username, so anyone may open and join it.
+    pub public: bool,
+    pub join_by_request: bool,
+    /// Only members may write, even in a channel's discussion group.
+    pub join_to_send: bool,
+}
+
+impl Default for Group {
+    fn default() -> Self {
+        Group { status: Membership::Member, active: true, upgraded_to: 0, public: false, join_by_request: false, join_to_send: true }
+    }
+}
+
+/// The default member permissions of a chat that the conversation cares about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Permissions {
+    pub send: bool,
+    pub pin: bool,
+}
+
+impl Default for Permissions {
+    fn default() -> Self {
+        Permissions { send: true, pin: true }
+    }
+}
+
+impl Permissions {
+    fn parse(v: &Value) -> Permissions {
+        if !present(v) {
+            return Permissions::default();
+        }
+        Permissions { send: boolean(&v["can_send_basic_messages"]), pin: boolean(&v["can_pin_messages"]) }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Position {
     list: ListKey,
@@ -170,6 +251,13 @@ pub struct Chat {
     /// Sender prefix for the preview ("You", "Alice"), if it should be shown.
     pub preview_sender: SharedString,
     pub draft: SharedString,
+    /// The group's video chat (group call id), or 0 when there is none.
+    pub video_chat: i32,
+    /// Someone is in the video chat right now.
+    pub video_chat_live: bool,
+    pub permissions: Permissions,
+    /// Forwarding and copying out of this chat is switched off.
+    pub protected: bool,
 }
 
 impl Chat {
@@ -235,7 +323,7 @@ pub enum Entity {
     Quote,
     /// Clickable; the string is the URL to open.
     Link(SharedString),
-    /// Highlighted but not a URL (mentions, hashtags, bot commands).
+    /// Highlighted but not a URL (hashtags, bot commands).
     Accent,
 }
 
@@ -347,8 +435,11 @@ impl RichText {
                 "textEntityTypeMention" => {
                     Entity::Link(format!("https://t.me/{}", slice.trim_start_matches('@')).into())
                 }
-                "textEntityTypeMentionName"
-                | "textEntityTypeHashtag"
+                // A mention of someone without a username.
+                "textEntityTypeMentionName" => {
+                    Entity::Link(format!("tg://user?id={}", int(&e["type"]["user_id"])).into())
+                }
+                "textEntityTypeHashtag"
                 | "textEntityTypeCashtag"
                 | "textEntityTypeBotCommand" => Entity::Accent,
                 _ => continue,
@@ -369,6 +460,26 @@ pub struct Picture {
     pub mini: Option<Arc<gpui::Image>>,
 }
 
+/// "https://www.example.com/a/b" → "example.com".
+fn host_of(url: &str) -> &str {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    host.strip_prefix("www.").unwrap_or(host)
+}
+
+/// The card Telegram builds for a link in a message: site, title,
+/// description and, when the page has one, its preview image.
+#[derive(Clone, Debug)]
+pub struct LinkPreview {
+    pub url: SharedString,
+    pub site: SharedString,
+    pub title: SharedString,
+    pub description: SharedString,
+    pub picture: Option<Picture>,
+    /// Show the image full width under the text rather than as a thumbnail.
+    pub large: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct PollOption {
     pub text: SharedString,
@@ -381,11 +492,22 @@ pub enum Content {
     Text(RichText),
     Photo { picture: Option<Picture>, caption: RichText },
     Video { thumb: Option<Picture>, file: i32, duration: i32, gif: bool, caption: RichText },
-    VideoNote { thumb: Option<Picture>, file: i32, duration: i32 },
+    /// Round video message. `viewed` is false until it has been played.
+    VideoNote { thumb: Option<Picture>, file: i32, duration: i32, viewed: bool },
     Sticker { picture: Option<Picture>, emoji: SharedString },
     Document { name: SharedString, size: i64, file: i32, caption: RichText },
     Audio { title: SharedString, performer: SharedString, duration: i32, file: i32, caption: RichText },
-    Voice { duration: i32, file: i32, caption: RichText, transcript: SharedString, transcribing: bool },
+    /// `waveform` is the loudness outline (values 0..=31); `listened` is
+    /// false until the message has been played.
+    Voice {
+        duration: i32,
+        file: i32,
+        caption: RichText,
+        transcript: SharedString,
+        transcribing: bool,
+        waveform: Arc<[u8]>,
+        listened: bool,
+    },
     Location,
     Contact { name: SharedString, phone: SharedString },
     Poll { question: SharedString, options: Vec<PollOption>, voters: i32, closed: bool },
@@ -413,6 +535,15 @@ pub struct Reaction {
     pub chosen: bool,
 }
 
+/// Where a forwarded message came from, when it can be opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Unknown,
+    User(i64),
+    /// A channel post (message id) or a chat (message id 0).
+    Chat(i64, i64),
+}
+
 #[derive(Clone, Debug)]
 pub struct Message {
     pub id: i64,
@@ -421,20 +552,32 @@ pub struct Message {
     pub outgoing: bool,
     pub date: i64,
     pub edited: bool,
-    #[allow(dead_code)]
     pub channel_post: bool,
     pub content: Content,
+    pub preview: Option<Arc<LinkPreview>>,
     pub reply: Option<Reply>,
     pub forwarded_from: SharedString,
+    pub forward_origin: Origin,
     pub reactions: Vec<Reaction>,
     pub views: i32,
     pub sending: Sending,
     /// Mentions us (or replies to us) and hasn't been read yet.
     pub mention: bool,
-    #[allow(dead_code)]
+    /// Author's name on a signed channel post.
     pub signature: SharedString,
     #[allow(dead_code)]
     pub album: i64,
+    pub pinned: bool,
+    /// The sender's tag in this group ("admin", a custom title), if any.
+    pub tag: SharedString,
+    /// Replies in the message's thread: the comments of a channel post.
+    pub replies: Option<i32>,
+    /// Thread this message belongs to in a discussion group, or 0.
+    pub thread_id: i64,
+    /// For "pinned a message" service lines: the message that was pinned.
+    pub pin_target: i64,
+    /// Saving and forwarding this message is allowed.
+    pub can_be_saved: bool,
 }
 
 impl Message {
@@ -471,6 +614,21 @@ impl Message {
     }
 }
 
+/// A comment thread shown in place of its discussion group's history.
+#[derive(Clone, Debug)]
+pub struct Thread {
+    /// Thread id: the root message in the discussion group.
+    pub thread_id: i64,
+    /// The channel and post the comments belong to.
+    pub channel_id: i64,
+    pub post_id: i64,
+    /// Oldest reply loaded so far, to page further back from; 0 before the first page.
+    pub oldest: i64,
+    /// The post itself (several messages for an album). It heads the thread
+    /// and is not part of the thread's history, so it is kept here.
+    pub root: Vec<Message>,
+}
+
 /// The chat currently on screen.
 pub struct OpenChat {
     pub chat_id: i64,
@@ -479,11 +637,122 @@ pub struct OpenChat {
     pub list: ListState,
     pub loading_older: bool,
     pub reached_top: bool,
+    /// The loaded messages reach the newest one. False after jumping to an
+    /// old message: newer history is then paged in on scroll.
+    pub at_tail: bool,
+    pub loading_newer: bool,
+    /// Set when this shows one comment thread rather than the whole chat.
+    pub thread: Option<Thread>,
+    /// Identifies the loaded window: changes whenever the messages are
+    /// replaced or reset, and differs for every chat or thread opened. A
+    /// history request remembers it and its answer is dropped if it moved on.
+    pub epoch: u64,
 }
 
 impl OpenChat {
+    fn new(chat_id: i64, thread: Option<Thread>, epoch: u64) -> Self {
+        OpenChat {
+            epoch,
+            chat_id,
+            messages: Vec::new(),
+            list: ListState::new(0, ListAlignment::Bottom, px(1200.)),
+            loading_older: false,
+            reached_top: false,
+            at_tail: true,
+            loading_newer: false,
+            thread,
+        }
+    }
+
+    /// Whether a message that just arrived belongs in what is shown.
+    fn accepts(&self, message: &Message) -> bool {
+        self.chat_id == message.chat_id
+            && self.at_tail
+            && self.thread.as_ref().is_none_or(|t| t.thread_id == message.thread_id)
+    }
+
     pub fn index_of(&self, message_id: i64) -> Option<usize> {
         self.messages.binary_search_by_key(&message_id, |m| m.id).ok()
+    }
+}
+
+/// A group's video chat, as far as TDLib has told us about it.
+#[derive(Clone, Debug, Default)]
+pub struct GroupCall {
+    pub title: SharedString,
+    pub active: bool,
+    /// The connection was lost on Telegram's side; join again with a new payload.
+    pub need_rejoin: bool,
+    pub participant_count: i32,
+    pub can_enable_video: bool,
+    /// A broadcast fed from streaming software rather than participants.
+    pub rtmp: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParticipantVideo {
+    pub endpoint: String,
+    /// (semantics, source ids) groups describing the video streams.
+    pub groups: Vec<(String, Vec<u32>)>,
+    pub paused: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Participant {
+    pub id: Sender,
+    pub audio_source: u32,
+    pub video: Option<ParticipantVideo>,
+    pub is_me: bool,
+    pub speaking: bool,
+    pub muted: bool,
+    /// Whether we may unmute ourselves (false when an admin muted us).
+    pub can_unmute_self: bool,
+    /// TDLib's sort key; larger comes first.
+    order: String,
+}
+
+/// Where a one-to-one call is in its life, as reported by TDLib.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CallState {
+    /// Waiting for the other side to answer. `received` means their device is ringing.
+    Pending { received: bool },
+    ExchangingKeys,
+    /// Keys agreed; media can flow.
+    Ready,
+    HangingUp,
+    Ended(CallEnd),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CallEnd {
+    HungUp,
+    Declined,
+    Missed,
+    Disconnected,
+    Failed(SharedString),
+}
+
+#[derive(Clone, Debug)]
+pub struct Call {
+    pub id: i32,
+    pub user_id: i64,
+    pub outgoing: bool,
+    /// Whether the call was started as a video call.
+    pub video: bool,
+    pub state: CallState,
+    /// The raw `callStateReady` object: servers, key and settings for the media engine.
+    pub ready: Option<Value>,
+    /// Four emoji both sides can compare to verify the encryption key.
+    pub emojis: Vec<SharedString>,
+}
+
+impl Call {
+    pub fn is_ringing(&self) -> bool {
+        !self.outgoing && matches!(self.state, CallState::Pending { .. })
+    }
+
+    pub fn is_over(&self) -> bool {
+        matches!(self.state, CallState::HangingUp | CallState::Ended(_))
     }
 }
 
@@ -495,6 +764,14 @@ pub struct Changes {
     pub typing: bool,
     /// Incoming messages worth a system notification.
     pub notify: Vec<(i64, SharedString, SharedString)>,
+    /// The current call appeared or changed state.
+    pub call: bool,
+    /// Calls that arrived while another one is in progress; the UI declines them.
+    pub busy_calls: Vec<i32>,
+    /// Signalling data from the other side, for the media engine.
+    pub signaling: Vec<(i32, Vec<u8>)>,
+    /// Group calls whose state or participants changed.
+    pub group_calls: Vec<i32>,
 }
 
 pub struct Store {
@@ -505,6 +782,10 @@ pub struct Store {
     pub users: HashMap<i64, User>,
     pub chats: HashMap<i64, Chat>,
     pub member_counts: HashMap<i64, i32>,
+    /// Membership and settings, keyed like `member_counts`.
+    pub groups: HashMap<i64, Group>,
+    /// Chat id -> members online right now (only reported for open chats).
+    pub online_counts: HashMap<i64, i32>,
     /// Supergroup/channel ids Telegram has verified.
     pub verified_groups: HashSet<i64>,
     /// Custom emoji id -> image file, for Premium reactions.
@@ -515,16 +796,25 @@ pub struct Store {
     pub can_post: HashMap<i64, bool>,
     pub folders: Vec<Folder>,
     files: HashMap<i32, SharedString>,
+    /// How far along each running download is, 0 to 1.
+    download_progress: HashMap<i32, f32>,
     requested_files: RefCell<HashSet<i32>>,
     lists: HashMap<ListKey, Vec<i64>>,
     dirty_lists: HashSet<ListKey>,
     scope_muted: [bool; 3],
     pub open: Option<OpenChat>,
+    /// Last value handed out as an `OpenChat::epoch`.
+    window_epoch: u64,
     typing: HashMap<i64, Vec<(Sender, &'static str, Instant)>>,
     /// Unread messages in unmuted chats of the main list (the Dock badge).
     pub badge_count: i32,
     /// Unread chat count per list, as reported by TDLib.
     pub unread_by_list: HashMap<ListKey, i32>,
+    /// The one-to-one call in progress (or just ended), if any.
+    pub call: Option<Call>,
+    pub group_calls: HashMap<i32, GroupCall>,
+    /// Participants per group call, in display order.
+    pub group_participants: HashMap<i32, Vec<Participant>>,
 }
 
 const TYPING_TTL: Duration = Duration::from_secs(6);
@@ -539,6 +829,8 @@ impl Store {
             users: HashMap::new(),
             chats: HashMap::new(),
             member_counts: HashMap::new(),
+            groups: HashMap::new(),
+            online_counts: HashMap::new(),
             can_post: HashMap::new(),
             verified_groups: HashSet::new(),
             custom_emoji: HashMap::new(),
@@ -546,14 +838,19 @@ impl Store {
             requested_custom_emoji: HashSet::new(),
             folders: Vec::new(),
             files: HashMap::new(),
+            download_progress: HashMap::new(),
             requested_files: RefCell::new(HashSet::new()),
             lists: HashMap::new(),
             dirty_lists: HashSet::new(),
             scope_muted: [false; 3],
             open: None,
+            window_epoch: 0,
             typing: HashMap::new(),
             badge_count: 0,
             unread_by_list: HashMap::new(),
+            call: None,
+            group_calls: HashMap::new(),
+            group_participants: HashMap::new(),
         }
     }
 
@@ -656,6 +953,11 @@ impl Store {
         !self.files.contains_key(&file_id) && self.requested_files.borrow().contains(&file_id)
     }
 
+    /// Progress of a download in flight, 0 to 1.
+    pub fn download_progress(&self, file_id: i32) -> Option<f32> {
+        self.is_downloading(file_id).then(|| self.download_progress.get(&file_id).copied().unwrap_or(0.))
+    }
+
     pub fn is_muted(&self, chat: &Chat) -> bool {
         if chat.use_default_mute {
             self.scope_muted[chat.scope() as usize]
@@ -725,13 +1027,114 @@ impl Store {
             self.td.send(json!({"@type": "closeChat", "chat_id": previous.chat_id}));
         }
         self.td.send(json!({"@type": "openChat", "chat_id": chat_id}));
-        self.open = Some(OpenChat {
-            chat_id,
-            messages: Vec::new(),
-            list: ListState::new(0, ListAlignment::Bottom, px(1200.)),
-            loading_older: false,
-            reached_top: false,
-        });
+        self.open = Some(OpenChat::new(chat_id, None, self.next_epoch()));
+    }
+
+    fn next_epoch(&mut self) -> u64 {
+        self.window_epoch += 1;
+        self.window_epoch
+    }
+
+    /// Whether the open conversation is still the window a history request
+    /// was made for.
+    pub fn window_is(&self, chat_id: i64, epoch: u64) -> bool {
+        self.open.as_ref().is_some_and(|o| o.chat_id == chat_id && o.epoch == epoch)
+    }
+
+    /// Show one comment thread of a discussion group in place of a chat.
+    pub fn open_thread(&mut self, chat_id: i64, thread: Thread) {
+        if let Some(previous) = self.open.take() {
+            self.td.send(json!({"@type": "closeChat", "chat_id": previous.chat_id}));
+        }
+        self.td.send(json!({"@type": "openChat", "chat_id": chat_id}));
+        self.open = Some(OpenChat::new(chat_id, Some(thread), self.next_epoch()));
+    }
+
+    /// Replace the loaded messages of the open chat with a page of history
+    /// from somewhere else in it (a jump to an old message).
+    pub fn replace_window(&mut self, chat_id: i64, page: &Value) {
+        let mut parsed: Vec<Message> = page["messages"]
+            .as_array()
+            .map(|a| a.iter().filter(|m| present(m)).map(|m| self.parse_message(m)).collect())
+            .unwrap_or_default();
+        parsed.sort_by_key(|m| m.id);
+        parsed.dedup_by_key(|m| m.id);
+        let newest = self.chats.get(&chat_id).and_then(|c| c.last.as_ref()).map(|m| m.id);
+        let epoch = self.next_epoch();
+        let Some(open) = self.open.as_mut().filter(|o| o.chat_id == chat_id) else { return };
+        open.epoch = epoch;
+        open.at_tail = match (parsed.last(), newest) {
+            (Some(last), Some(newest)) => last.id >= newest,
+            _ => true,
+        };
+        open.reached_top = false;
+        open.loading_older = false;
+        open.loading_newer = false;
+        open.list.reset(parsed.len());
+        open.messages = parsed;
+        restore_thread_root(open);
+    }
+
+    /// Drop the loaded messages so the newest history can be loaded afresh.
+    pub fn reset_window(&mut self) {
+        let epoch = self.next_epoch();
+        if let Some(open) = self.open.as_mut() {
+            open.epoch = epoch;
+            open.messages.clear();
+            open.list.reset(0);
+            open.at_tail = true;
+            open.reached_top = false;
+            open.loading_older = false;
+            open.loading_newer = false;
+            if let Some(thread) = open.thread.as_mut() {
+                thread.oldest = 0;
+            }
+            restore_thread_root(open);
+        }
+    }
+
+    /// Put the post that starts a comment thread at its head and remember it.
+    pub fn set_thread_root(&mut self, chat_id: i64, info: &Value) {
+        let root: Vec<Message> = info["messages"]
+            .as_array()
+            .map(|a| a.iter().filter(|m| present(m)).map(|m| self.parse_message(m)).collect())
+            .unwrap_or_default();
+        let Some(open) = self.open.as_mut().filter(|o| o.chat_id == chat_id) else { return };
+        if let Some(thread) = open.thread.as_mut() {
+            thread.root = root;
+        }
+        restore_thread_root(open);
+    }
+
+    /// The group or channel behind a chat, if Telegram has described it.
+    pub fn group(&self, chat: &Chat) -> Option<&Group> {
+        match chat.kind {
+            ChatKind::BasicGroup { id } => self.groups.get(&id),
+            ChatKind::Supergroup { id } | ChatKind::Channel { id } => self.groups.get(&-id),
+            _ => None,
+        }
+    }
+
+    pub fn member_count(&self, chat: &Chat) -> i32 {
+        match chat.kind {
+            ChatKind::BasicGroup { id } => self.member_counts.get(&id).copied().unwrap_or(0),
+            ChatKind::Supergroup { id } | ChatKind::Channel { id } => self.member_counts.get(&-id).copied().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// The chat of a supergroup or channel, by its supergroup id.
+    pub fn supergroup_chat(&self, supergroup_id: i64) -> Option<i64> {
+        // Telegram derives the chat id from the supergroup id; fall back to a
+        // search for backends that number chats differently.
+        let derived = -1_000_000_000_000 - supergroup_id;
+        if self.chats.contains_key(&derived) {
+            return Some(derived);
+        }
+        self.chats
+            .values()
+            .find(|c| matches!(c.kind, ChatKind::Supergroup { id } | ChatKind::Channel { id } if id == supergroup_id))
+            .map(|c| c.id)
     }
 
     pub fn close_chat(&mut self) {
@@ -740,8 +1143,25 @@ impl Store {
         }
     }
 
-    /// Merge a page of history (any order) into the open chat.
-    pub fn merge_history(&mut self, chat_id: i64, page: &Value) -> usize {
+    /// Merge a page of older history (any order) into the open chat. `epoch`
+    /// is the window the page was asked for. `None` means the answer is
+    /// stale: the messages on screen were replaced or reset (a jump elsewhere
+    /// in the chat) or another conversation was opened while the page was on
+    /// its way. Nothing is merged then, and `loading_older` is left alone
+    /// because it may belong to a newer request.
+    pub fn merge_history(&mut self, chat_id: i64, epoch: u64, page: &Value) -> Option<usize> {
+        if !self.window_is(chat_id, epoch) {
+            return None;
+        }
+        let added = self.merge_page(chat_id, page);
+        if let Some(open) = self.open.as_mut() {
+            open.loading_older = false;
+        }
+        Some(added)
+    }
+
+    /// Merge messages into the open chat regardless of how they were asked for.
+    pub fn merge_page(&mut self, chat_id: i64, page: &Value) -> usize {
         let parsed: Vec<Message> = page["messages"]
             .as_array()
             .map(|a| a.iter().filter(|m| present(m)).map(|m| self.parse_message(m)).collect())
@@ -770,11 +1190,8 @@ impl Store {
             .filter(|m| !m.outgoing && m.sending == Sending::Sent)
             .map(|m| m.id)
             .collect();
-        if !unread.is_empty() {
-            self.td.send(json!({
-                "@type": "viewMessages", "chat_id": open.chat_id,
-                "message_ids": unread, "force_read": true,
-            }));
+        if let Some(request) = view_request(open.chat_id, open.thread.as_ref(), unread) {
+            self.td.send(request);
         }
     }
 
@@ -856,6 +1273,16 @@ impl Store {
             "updateBasicGroup" => {
                 let group = &update["basic_group"];
                 self.member_counts.insert(int(&group["id"]), int(&group["member_count"]) as i32);
+                self.groups.insert(
+                    int(&group["id"]),
+                    Group {
+                        status: Membership::parse(&group["status"], false),
+                        // Absent only in backends that never deactivate groups.
+                        active: group["is_active"].as_bool().unwrap_or(true),
+                        upgraded_to: int(&group["upgraded_to_supergroup_id"]),
+                        ..Group::default()
+                    },
+                );
             }
             "updateSupergroup" => {
                 let group = &update["supergroup"];
@@ -867,6 +1294,18 @@ impl Store {
                     "chatMemberStatusCreator" | "chatMemberStatusAdministrator"
                 );
                 self.can_post.insert(int(&group["id"]), admin);
+                let channel = boolean(&group["is_channel"]);
+                self.groups.insert(
+                    -int(&group["id"]),
+                    Group {
+                        status: Membership::parse(&group["status"], channel),
+                        active: true,
+                        upgraded_to: 0,
+                        public: group["usernames"]["active_usernames"].as_array().is_some_and(|names| !names.is_empty()),
+                        join_by_request: boolean(&group["join_by_request"]),
+                        join_to_send: boolean(&group["join_to_send_messages"]),
+                    },
+                );
                 if boolean(&group["verification_status"]["is_verified"]) {
                     self.verified_groups.insert(int(&group["id"]));
                 }
@@ -893,6 +1332,31 @@ impl Store {
             "updateChatPosition" => {
                 let chat_id = int(&update["chat_id"]);
                 self.set_position(chat_id, &update["position"]);
+            }
+            "updateChatPermissions" => {
+                if let Some(chat) = self.chats.get_mut(&int(&update["chat_id"])) {
+                    chat.permissions = Permissions::parse(&update["permissions"]);
+                }
+            }
+            "updateChatHasProtectedContent" => {
+                if let Some(chat) = self.chats.get_mut(&int(&update["chat_id"])) {
+                    chat.protected = boolean(&update["has_protected_content"]);
+                }
+            }
+            "updateChatOnlineMemberCount" => {
+                let chat_id = int(&update["chat_id"]);
+                let count = int(&update["online_member_count"]) as i32;
+                // Only the open chat's count is shown; don't repaint for others.
+                changes.repaint = self.open.as_ref().is_some_and(|o| o.chat_id == chat_id)
+                    && self.online_counts.get(&chat_id) != Some(&count);
+                if self.online_counts.len() > 256 {
+                    self.online_counts.clear();
+                }
+                self.online_counts.insert(chat_id, count);
+            }
+            "updateMessageIsPinned" => {
+                let pinned = boolean(&update["is_pinned"]);
+                self.with_open_message(update, |message| message.pinned = pinned);
             }
             "updateChatReadInbox" => {
                 if let Some(chat) = self.chats.get_mut(&int(&update["chat_id"])) {
@@ -975,7 +1439,7 @@ impl Store {
                 let message = self.parse_message(&update["message"]);
                 self.maybe_notify(&message, changes);
                 self.clear_typing(message.chat_id, message.sender);
-                if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == message.chat_id) {
+                if let Some(open) = self.open.as_mut().filter(|o| o.accepts(&message)) {
                     insert_message(open, message);
                 }
             }
@@ -983,24 +1447,41 @@ impl Store {
                 let message = self.parse_message(&update["message"]);
                 let old_id = int(&update["old_message_id"]);
                 if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == message.chat_id) {
+                    let had_old = open.index_of(old_id).is_some();
                     remove_message(open, old_id);
-                    insert_message(open, message);
+                    if had_old || open.accepts(&message) {
+                        insert_message(open, message);
+                    }
                 }
             }
             "updateMessageContent" => {
+                // Also how a link's preview arrives: shortly after sending.
                 let content = self.parse_content(&update["new_content"]);
-                self.with_open_message(update, |message| message.content = content);
+                let preview = self.parse_preview(&update["new_content"]);
+                self.with_open_message(update, |message| {
+                    message.content = content;
+                    message.preview = preview;
+                });
+            }
+            "updateMessageContentOpened" => {
+                // A voice or video message was played, here or elsewhere.
+                self.with_open_message(update, |message| match &mut message.content {
+                    Content::Voice { listened, .. } => *listened = true,
+                    Content::VideoNote { viewed, .. } => *viewed = true,
+                    _ => {}
+                });
             }
             "updateMessageEdited" => {
                 let edited = int(&update["edit_date"]) > 0;
                 self.with_open_message(update, |message| message.edited = edited);
             }
             "updateMessageInteractionInfo" => {
-                let (views, reactions) = parse_interaction(&update["interaction_info"]);
+                let (views, reactions, replies) = parse_interaction(&update["interaction_info"]);
                 self.want_custom_emoji(&reactions);
                 self.with_open_message(update, |message| {
                     message.views = views;
                     message.reactions = reactions;
+                    message.replies = replies;
                 });
             }
             "updateDeleteMessages" => {
@@ -1043,8 +1524,155 @@ impl Store {
                     }
                 }
             }
+            "updateCall" => self.apply_call(&update["call"], changes),
+            "updateChatVideoChat" => {
+                if let Some(chat) = self.chats.get_mut(&int(&update["chat_id"])) {
+                    chat.video_chat = int(&update["video_chat"]["group_call_id"]) as i32;
+                    chat.video_chat_live = boolean(&update["video_chat"]["has_participants"]);
+                }
+            }
+            "updateGroupCall" => {
+                let call = self.apply_group_call(&update["group_call"]);
+                changes.group_calls.push(call);
+            }
+            "updateGroupCallParticipant" => {
+                let call_id = int(&update["group_call_id"]) as i32;
+                self.apply_participant(call_id, &update["participant"]);
+                changes.group_calls.push(call_id);
+            }
+            "updateNewCallSignalingData" => {
+                use base64::Engine as _;
+                let data = base64::engine::general_purpose::STANDARD.decode(st(&update["data"]));
+                if let Ok(data) = data {
+                    changes.signaling.push((int(&update["call_id"]) as i32, data));
+                }
+                changes.repaint = false;
+            }
             _ => changes.repaint = false,
         }
+    }
+
+    /// Record a group call object (from an update or a `getGroupCall` response).
+    pub fn apply_group_call(&mut self, v: &Value) -> i32 {
+        let id = int(&v["id"]) as i32;
+        let call = GroupCall {
+            title: st(&v["title"]).to_string().into(),
+            active: boolean(&v["is_active"]),
+            need_rejoin: boolean(&v["need_rejoin"]),
+            participant_count: int(&v["participant_count"]) as i32,
+            can_enable_video: boolean(&v["can_enable_video"]),
+            rtmp: boolean(&v["is_rtmp_stream"]),
+        };
+        if !call.active {
+            self.group_participants.remove(&id);
+        }
+        self.group_calls.insert(id, call);
+        id
+    }
+
+    fn apply_participant(&mut self, call_id: i32, v: &Value) {
+        let id = Sender::parse(&v["participant_id"]);
+        let order = st(&v["order"]).to_string();
+        let list = self.group_participants.entry(call_id).or_default();
+        list.retain(|participant| participant.id != id);
+        // An empty order means the participant left (or is not to be shown).
+        if order.is_empty() {
+            return;
+        }
+        let info = &v["video_info"];
+        let video = present(info).then(|| ParticipantVideo {
+            endpoint: st(&info["endpoint_id"]).to_string(),
+            groups: info["source_groups"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|group| {
+                    let ids = group["source_ids"].as_array().into_iter().flatten().map(|id| int(id) as u32).collect();
+                    (st(&group["semantics"]).to_string(), ids)
+                })
+                .collect(),
+            paused: boolean(&info["is_paused"]),
+        });
+        let participant = Participant {
+            id,
+            audio_source: int(&v["audio_source_id"]) as u32,
+            video: video.filter(|video| !video.endpoint.is_empty()),
+            is_me: boolean(&v["is_current_user"]),
+            speaking: boolean(&v["is_speaking"]),
+            muted: boolean(&v["is_muted_for_all_users"]) || boolean(&v["is_muted_for_current_user"]),
+            can_unmute_self: boolean(&v["can_unmute_self"]),
+            order,
+        };
+        // Orders are decimal strings of varying length: longer is larger.
+        let key = |p: &Participant| (p.order.len(), p.order.clone());
+        let at = list.partition_point(|other| key(other) > key(&participant));
+        list.insert(at, participant);
+    }
+
+    /// Display name and photo for a call participant (a user, or a chat speaking as itself).
+    pub fn participant_face(&self, id: Sender) -> (SharedString, Option<i32>, i32) {
+        let (photo, accent) = self.sender_photo(id);
+        (self.sender_name(id), photo, accent)
+    }
+
+    fn apply_call(&mut self, v: &Value, changes: &mut Changes) {
+        let id = int(&v["id"]) as i32;
+        let state = &v["state"];
+        let parsed = match st(&state["@type"]) {
+            "callStatePending" => CallState::Pending { received: boolean(&state["is_received"]) },
+            "callStateExchangingKeys" => CallState::ExchangingKeys,
+            "callStateReady" => CallState::Ready,
+            "callStateHangingUp" => CallState::HangingUp,
+            "callStateDiscarded" => CallState::Ended(match st(&state["reason"]["@type"]) {
+                "callDiscardReasonDeclined" => CallEnd::Declined,
+                "callDiscardReasonMissed" => CallEnd::Missed,
+                "callDiscardReasonDisconnected" => CallEnd::Disconnected,
+                _ => CallEnd::HungUp,
+            }),
+            "callStateError" => CallState::Ended(CallEnd::Failed(
+                crate::td::humanize_error(st(&state["error"]["message"])).into(),
+            )),
+            _ => return,
+        };
+        let ended = matches!(parsed, CallState::Ended(_));
+        match &mut self.call {
+            Some(call) if call.id == id => {
+                if call.state == parsed {
+                    changes.repaint = false;
+                    return;
+                }
+                if parsed == CallState::Ready {
+                    call.emojis = state["emojis"].as_array().into_iter().flatten().map(|e| st(e).to_string().into()).collect();
+                    call.ready = Some(state.clone());
+                }
+                call.state = parsed;
+            }
+            // A second call while one is live: the line is busy.
+            Some(call) if !call.is_over() => {
+                if !ended {
+                    changes.busy_calls.push(id);
+                }
+                changes.repaint = false;
+                return;
+            }
+            // Ends of calls we never showed (declined as busy, or answered elsewhere).
+            _ if ended => {
+                changes.repaint = false;
+                return;
+            }
+            _ => {
+                self.call = Some(Call {
+                    id,
+                    user_id: int(&v["user_id"]),
+                    outgoing: boolean(&v["is_outgoing"]),
+                    video: boolean(&v["is_video"]),
+                    state: parsed,
+                    ready: None,
+                    emojis: Vec::new(),
+                });
+            }
+        }
+        changes.call = true;
     }
 
     fn with_open_message(&mut self, update: &Value, change: impl FnOnce(&mut Message)) {
@@ -1162,6 +1790,10 @@ impl Store {
             preview: SharedString::default(),
             preview_sender: SharedString::default(),
             draft: parse_draft(&v["draft_message"]),
+            video_chat: int(&v["video_chat"]["group_call_id"]) as i32,
+            video_chat_live: boolean(&v["video_chat"]["has_participants"]),
+            permissions: Permissions::parse(&v["permissions"]),
+            protected: boolean(&v["has_protected_content"]),
         };
         self.chats.insert(id, chat);
         if present(&v["last_message"]) {
@@ -1216,11 +1848,16 @@ impl Store {
         }
         let local = &file["local"];
         if boolean(&local["is_downloading_completed"]) {
+            self.download_progress.remove(&id);
             let path = st(&local["path"]);
             if !path.is_empty() && !self.files.contains_key(&id) {
                 self.files.insert(id, path.to_string().into());
                 return true;
             }
+        } else if boolean(&local["is_downloading_active"]) {
+            let size = int(&file["size"]).max(int(&file["expected_size"])).max(1);
+            let progress = (int(&local["downloaded_size"]) as f32 / size as f32).clamp(0., 1.);
+            return self.download_progress.insert(id, progress) != Some(progress);
         } else if self.files.remove(&id).is_some() {
             // The local copy is gone (cache cleared); ask again when it is next shown.
             self.requested_files.borrow_mut().remove(&id);
@@ -1234,6 +1871,11 @@ impl Store {
         int(&file["id"]) as i32
     }
 
+    /// File of the small version of a `chatPhotoInfo`, for avatars.
+    pub fn note_photo(&mut self, photo: &Value) -> Option<i32> {
+        self.small_photo(photo)
+    }
+
     fn small_photo(&mut self, photo: &Value) -> Option<i32> {
         present(photo).then(|| self.file_id(&photo["small"])).filter(|id| *id != 0)
     }
@@ -1241,7 +1883,7 @@ impl Store {
     // -- message parsing ---------------------------------------------------
 
     pub fn parse_message(&mut self, v: &Value) -> Message {
-        let (views, reactions) = parse_interaction(&v["interaction_info"]);
+        let (views, reactions, replies) = parse_interaction(&v["interaction_info"]);
         self.want_custom_emoji(&reactions);
         let reply = (st(&v["reply_to"]["@type"]) == "messageReplyToMessage").then(|| {
             let r = &v["reply_to"];
@@ -1259,7 +1901,15 @@ impl Store {
                 origin: self.origin_name(&r["origin"]),
             }
         });
-        let forwarded_from = self.origin_name(&v["forward_info"]["origin"]);
+        let origin = &v["forward_info"]["origin"];
+        let forwarded_from = self.origin_name(origin);
+        let forward_origin = match st(&origin["@type"]) {
+            "messageOriginUser" => Origin::User(int(&origin["sender_user_id"])),
+            "messageOriginChat" => Origin::Chat(int(&origin["sender_chat_id"]), 0),
+            "messageOriginChannel" => Origin::Chat(int(&origin["chat_id"]), int(&origin["message_id"])),
+            _ => Origin::Unknown,
+        };
+        let content = &v["content"];
         Message {
             id: int(&v["id"]),
             chat_id: int(&v["chat_id"]),
@@ -1269,8 +1919,10 @@ impl Store {
             edited: int(&v["edit_date"]) > 0,
             channel_post: boolean(&v["is_channel_post"]),
             content: self.parse_content(&v["content"]),
+            preview: self.parse_preview(&v["content"]),
             reply,
             forwarded_from,
+            forward_origin,
             reactions,
             views,
             sending: match st(&v["sending_state"]["@type"]) {
@@ -1281,6 +1933,17 @@ impl Store {
             mention: boolean(&v["contains_unread_mention"]),
             signature: st(&v["author_signature"]).to_string().into(),
             album: int(&v["media_album_id"]),
+            pinned: boolean(&v["is_pinned"]),
+            tag: st(&v["sender_tag"]).to_string().into(),
+            replies,
+            thread_id: if st(&v["topic_id"]["@type"]) == "messageTopicThread" {
+                int(&v["topic_id"]["message_thread_id"])
+            } else {
+                0
+            },
+            pin_target: if st(&content["@type"]) == "messagePinMessage" { int(&content["message_id"]) } else { 0 },
+            // Absent only in backends that never protect content.
+            can_be_saved: v["can_be_saved"].as_bool().unwrap_or(true),
         }
     }
 
@@ -1329,6 +1992,52 @@ impl Store {
         self.picture(&best["photo"], int(&best["width"]), int(&best["height"]), &photo["minithumbnail"])
     }
 
+    fn parse_preview(&mut self, content: &Value) -> Option<Arc<LinkPreview>> {
+        let preview = &content["link_preview"];
+        if st(&content["@type"]) != "messageText" || !present(preview) {
+            return None;
+        }
+        let kind = &preview["type"];
+        // Whatever image the preview type carries, if any.
+        let picture = match st(&kind["@type"]) {
+            "linkPreviewTypeVideo" => self.photo(&kind["cover"]).or_else(|| self.thumbnail(&kind["video"])),
+            "linkPreviewTypeEmbeddedVideoPlayer"
+            | "linkPreviewTypeEmbeddedAnimationPlayer"
+            | "linkPreviewTypeEmbeddedAudioPlayer" => self.photo(&kind["thumbnail"]),
+            "linkPreviewTypeAnimation" => self.thumbnail(&kind["animation"]),
+            "linkPreviewTypeDocument" => self.thumbnail(&kind["document"]),
+            _ => self.photo(&kind["photo"]),
+        };
+        let url = st(&preview["url"]);
+        let site = match st(&preview["site_name"]) {
+            "" => host_of(match st(&preview["display_url"]) {
+                "" => url,
+                shown => shown,
+            }),
+            name => name,
+        };
+        let title = st(&preview["title"]);
+        let description = st(&preview["description"]["text"]);
+        if title.is_empty() && description.is_empty() && picture.is_none() {
+            return None;
+        }
+        // Wide images read best full width; small or square ones (site
+        // icons, avatars) as a thumbnail beside the text.
+        let wide = picture.as_ref().is_some_and(|p| p.width >= 300. && p.width >= p.height * 1.2);
+        let large = boolean(&preview["show_large_media"])
+            || matches!(st(&kind["@type"]), "linkPreviewTypePhoto" | "linkPreviewTypeVideo")
+            || (wide && !boolean(&preview["has_large_media"]))
+            || (wide && title.is_empty());
+        Some(Arc::new(LinkPreview {
+            url: url.to_string().into(),
+            site: site.to_string().into(),
+            title: title.to_string().into(),
+            description: description.to_string().into(),
+            picture,
+            large,
+        }))
+    }
+
     pub fn parse_content(&mut self, c: &Value) -> Content {
         let kind = st(&c["@type"]);
         let caption = RichText::parse(&c["caption"]);
@@ -1370,6 +2079,7 @@ impl Store {
                     thumb,
                     file: self.file_id(&note["video"]),
                     duration: int(&note["duration"]) as i32,
+                    viewed: boolean(&c["is_viewed"]),
                 }
             }
             "messageSticker" => {
@@ -1417,6 +2127,8 @@ impl Store {
                     caption,
                     transcript: transcript.to_string().into(),
                     transcribing,
+                    waveform: parse_waveform(&c["voice_note"]["waveform"]),
+                    listened: boolean(&c["is_listened"]),
                 }
             }
             "messageLocation" | "messageVenue" => Content::Location,
@@ -1542,6 +2254,30 @@ fn insert_message(open: &mut OpenChat, message: Message) -> bool {
     }
 }
 
+/// The request that marks messages on screen as read, if there are any. In
+/// a comment thread only that thread is read, not the whole discussion group.
+fn view_request(chat_id: i64, thread: Option<&Thread>, message_ids: Vec<i64>) -> Option<Value> {
+    if message_ids.is_empty() {
+        return None;
+    }
+    let mut request = json!({
+        "@type": "viewMessages", "chat_id": chat_id,
+        "message_ids": message_ids, "force_read": true,
+    });
+    if thread.is_some() {
+        request["source"] = json!({"@type": "messageSourceMessageThreadHistory"});
+    }
+    Some(request)
+}
+
+/// A comment thread always starts with its post, whatever else is loaded.
+fn restore_thread_root(open: &mut OpenChat) {
+    let root = open.thread.as_ref().map(|t| t.root.clone()).unwrap_or_default();
+    for message in root {
+        insert_message(open, message);
+    }
+}
+
 fn remove_message(open: &mut OpenChat, message_id: i64) {
     if let Some(ix) = open.index_of(message_id) {
         open.messages.remove(ix);
@@ -1575,7 +2311,7 @@ fn parse_draft(v: &Value) -> SharedString {
     st(&content["text"]["text"]).to_string().into()
 }
 
-fn parse_interaction(v: &Value) -> (i32, Vec<Reaction>) {
+fn parse_interaction(v: &Value) -> (i32, Vec<Reaction>, Option<i32>) {
     let reactions = v["reactions"]["reactions"]
         .as_array()
         .into_iter()
@@ -1591,7 +2327,15 @@ fn parse_interaction(v: &Value) -> (i32, Vec<Reaction>) {
             (count > 0).then(|| Reaction { custom, emoji: emoji.into(), count, chosen: boolean(&r["is_chosen"]) })
         })
         .collect();
-    (int(&v["view_count"]) as i32, reactions)
+    let replies = present(&v["reply_info"]).then(|| int(&v["reply_info"]["reply_count"]) as i32);
+    (int(&v["view_count"]) as i32, reactions, replies)
+}
+
+/// Loudness outline of a voice message: base64 of 5-bit values.
+fn parse_waveform(v: &Value) -> Arc<[u8]> {
+    use base64::Engine;
+    let packed = base64::engine::general_purpose::STANDARD.decode(st(v)).unwrap_or_default();
+    crate::media::playback::decode::unpack_waveform(&packed).into()
 }
 
 fn parse_mini(v: &Value) -> Option<Arc<gpui::Image>> {
@@ -1682,6 +2426,257 @@ mod tests {
 
         let nested = rich("bi", json!([entity(0, 2, "textEntityTypeBold"), entity(0, 2, "textEntityTypeItalic")]));
         assert_eq!(nested.to_markdown(), "**__bi__**");
+    }
+
+    fn store() -> Store {
+        Store::new(crate::td::Td::start_demo().0)
+    }
+
+    fn apply(store: &mut Store, update: Value) {
+        store.apply(&update, &mut Changes::default());
+    }
+
+    #[test]
+    fn membership_is_read_from_group_updates() {
+        let mut store = store();
+        apply(&mut store, json!({"@type": "updateSupergroup", "supergroup": {
+            "id": 7, "member_count": 12, "is_channel": false, "join_by_request": true,
+            "usernames": {"active_usernames": ["rustaceans"]},
+            "status": {"@type": "chatMemberStatusRestricted", "is_member": true, "restricted_until_date": 99,
+                       "permissions": {"can_send_basic_messages": false, "can_pin_messages": true}},
+        }}));
+        let group = &store.groups[&-7];
+        assert_eq!(group.status, Membership::Restricted { is_member: true, until: 99, can_send: false, can_pin: true });
+        assert!(group.public && group.join_by_request && group.active);
+        assert_eq!(store.member_counts[&-7], 12);
+
+        // In a channel, posting and pinning hang on different admin rights.
+        apply(&mut store, json!({"@type": "updateSupergroup", "supergroup": {
+            "id": 8, "is_channel": true,
+            "status": {"@type": "chatMemberStatusAdministrator", "rights": {"can_post_messages": false, "can_edit_messages": true}},
+        }}));
+        assert_eq!(
+            store.groups[&-8].status,
+            Membership::Admin { can_post: false, can_pin: true, can_delete: false, can_restrict: false }
+        );
+        assert!(!store.groups[&-8].public);
+
+        apply(&mut store, json!({"@type": "updateBasicGroup", "basic_group": {
+            "id": 7, "member_count": 3, "is_active": false, "upgraded_to_supergroup_id": 8,
+            "status": {"@type": "chatMemberStatusLeft"},
+        }}));
+        let basic = &store.groups[&7];
+        assert_eq!((basic.status, basic.active, basic.upgraded_to), (Membership::Left, false, 8));
+        apply(&mut store, json!({"@type": "updateSupergroup", "supergroup": {"id": 9, "status": {"@type": "chatMemberStatusBanned", "banned_until_date": 5}}}));
+        assert_eq!(store.groups[&-9].status, Membership::Banned { until: 5 });
+    }
+
+    #[test]
+    fn chat_permissions_and_protection_follow_updates() {
+        let mut store = store();
+        apply(&mut store, json!({"@type": "updateNewChat", "chat": {
+            "id": -100, "title": "Group", "type": {"@type": "chatTypeSupergroup", "supergroup_id": 7, "is_channel": false},
+            "permissions": {"can_send_basic_messages": false, "can_pin_messages": false}, "has_protected_content": true,
+        }}));
+        assert_eq!(store.chats[&-100].permissions, Permissions { send: false, pin: false });
+        assert!(store.chats[&-100].protected);
+        assert_eq!(store.supergroup_chat(7), Some(-100));
+        apply(&mut store, json!({"@type": "updateChatPermissions", "chat_id": -100,
+            "permissions": {"can_send_basic_messages": true, "can_pin_messages": false}}));
+        apply(&mut store, json!({"@type": "updateChatHasProtectedContent", "chat_id": -100, "has_protected_content": false}));
+        assert_eq!(store.chats[&-100].permissions, Permissions { send: true, pin: false });
+        assert!(!store.chats[&-100].protected);
+        apply(&mut store, json!({"@type": "updateChatOnlineMemberCount", "chat_id": -100, "online_member_count": 4}));
+        assert_eq!(store.online_counts[&-100], 4);
+        // A chat described without permissions allows everything.
+        apply(&mut store, json!({"@type": "updateNewChat", "chat": {"id": 5, "title": "x", "type": {"@type": "chatTypePrivate", "user_id": 5}}}));
+        assert_eq!(store.chats[&5].permissions, Permissions::default());
+    }
+
+    #[test]
+    fn group_details_of_a_message_are_parsed() {
+        let mut store = store();
+        let message = store.parse_message(&json!({
+            "id": 50, "chat_id": -100, "sender_id": {"@type": "messageSenderUser", "user_id": 3},
+            "is_pinned": true, "sender_tag": "moderator", "can_be_saved": false, "author_signature": "Kim",
+            "topic_id": {"@type": "messageTopicThread", "message_thread_id": 40},
+            "interaction_info": {"view_count": 9, "reply_info": {"reply_count": 4}},
+            "forward_info": {"origin": {"@type": "messageOriginChannel", "chat_id": -200, "message_id": 77}},
+            "content": {"@type": "messageText", "text": {"text": "hi Sam", "entities": [
+                {"offset": 3, "length": 3, "type": {"@type": "textEntityTypeMentionName", "user_id": 12}}]}},
+        }));
+        assert!(message.pinned && !message.can_be_saved);
+        assert_eq!(message.tag.as_ref(), "moderator");
+        assert_eq!(message.signature.as_ref(), "Kim");
+        assert_eq!((message.replies, message.thread_id, message.views), (Some(4), 40, 9));
+        assert_eq!(message.forward_origin, Origin::Chat(-200, 77));
+        // A mention by name leads to that user.
+        let Content::Text(text) = &message.content else { panic!("not text") };
+        assert_eq!(text.entities, vec![(3..6, Entity::Link("tg://user?id=12".into()))]);
+        assert_eq!(text.to_markdown(), "hi [Sam](tg://user?id=12)");
+
+        let pin = store.parse_message(&json!({
+            "id": 60, "chat_id": -100, "sender_id": {"@type": "messageSenderUser", "user_id": 3},
+            "content": {"@type": "messagePinMessage", "message_id": 50},
+        }));
+        assert_eq!(pin.pin_target, 50);
+        assert!(pin.is_service() && pin.can_be_saved && pin.replies.is_none());
+        assert_eq!((pin.forward_origin, pin.thread_id), (Origin::Unknown, 0));
+    }
+
+    fn incoming(id: i64, chat: i64, thread: i64) -> Value {
+        let mut message = json!({
+            "id": id, "chat_id": chat, "sender_id": {"@type": "messageSenderUser", "user_id": 3},
+            "content": {"@type": "messageText", "text": {"text": "x", "entities": []}},
+        });
+        if thread != 0 {
+            message["topic_id"] = json!({"@type": "messageTopicThread", "message_thread_id": thread});
+        }
+        json!({"@type": "updateNewMessage", "message": message})
+    }
+
+    fn open_ids(store: &Store) -> Vec<i64> {
+        store.open.as_ref().unwrap().messages.iter().map(|m| m.id).collect()
+    }
+
+    #[test]
+    fn a_thread_only_takes_its_own_messages() {
+        let mut store = store();
+        store.open_thread(-100, Thread { thread_id: 40, channel_id: -200, post_id: 7, oldest: 0, root: Vec::new() });
+        store.set_thread_root(-100, &json!({"messages": [incoming(40, -100, 40)["message"]]}));
+        apply(&mut store, incoming(41, -100, 40));
+        apply(&mut store, incoming(42, -100, 0));
+        apply(&mut store, incoming(43, -100, 39));
+        apply(&mut store, incoming(44, -300, 40));
+        assert_eq!(open_ids(&store), vec![40, 41]);
+        // The post stays at the head when the replies are reloaded or replaced.
+        store.reset_window();
+        assert_eq!(open_ids(&store), vec![40]);
+        store.replace_window(-100, &json!({"messages": [incoming(60, -100, 40)["message"], incoming(61, -100, 40)["message"]]}));
+        assert_eq!(open_ids(&store), vec![40, 60, 61]);
+    }
+
+    #[test]
+    fn jumping_replaces_the_window_and_pauses_live_messages() {
+        let mut store = store();
+        apply(&mut store, json!({"@type": "updateNewChat", "chat": {
+            "id": 5, "title": "x", "type": {"@type": "chatTypePrivate", "user_id": 5},
+            "last_message": incoming(900, 5, 0)["message"],
+        }}));
+        store.open_chat(5);
+        apply(&mut store, incoming(901, 5, 0));
+        assert_eq!(open_ids(&store), vec![901]);
+
+        // A page from far back: it doesn't reach the newest message.
+        let page = json!({"messages": [incoming(12, 5, 0)["message"], incoming(10, 5, 0)["message"], incoming(11, 5, 0)["message"]]});
+        store.open.as_mut().unwrap().loading_older = true;
+        let before_jump = store.open.as_ref().unwrap().epoch;
+        store.replace_window(5, &page);
+        assert_eq!(open_ids(&store), vec![10, 11, 12]);
+        let open = store.open.as_ref().unwrap();
+        assert!(!open.at_tail && !open.loading_older && !open.reached_top);
+        assert_eq!(open.list.item_count(), 3);
+
+        // New messages wait until the gap is closed; a page of older history
+        // requested before the jump no longer fits and is dropped.
+        apply(&mut store, incoming(902, 5, 0));
+        assert_eq!(store.merge_history(5, before_jump, &json!({"messages": [incoming(850, 5, 0)["message"]]})), None);
+        assert_eq!(open_ids(&store), vec![10, 11, 12]);
+        // Paging forward joins up again.
+        assert_eq!(store.merge_page(5, &json!({"messages": [incoming(13, 5, 0)["message"]]})), 1);
+        assert_eq!(open_ids(&store), vec![10, 11, 12, 13]);
+
+        // A window that includes the newest message is live again.
+        store.replace_window(5, &json!({"messages": [incoming(900, 5, 0)["message"], incoming(899, 5, 0)["message"]]}));
+        assert!(store.open.as_ref().unwrap().at_tail);
+        apply(&mut store, incoming(903, 5, 0));
+        assert_eq!(open_ids(&store), vec![899, 900, 903]);
+
+        store.reset_window();
+        assert!(open_ids(&store).is_empty() && store.open.as_ref().unwrap().at_tail);
+    }
+
+    #[test]
+    fn a_stale_history_page_neither_merges_nor_ends_a_newer_request() {
+        let mut store = store();
+        let old = json!({"messages": [incoming(850, 5, 0)["message"]]});
+        let fresh = json!({"messages": [incoming(9, 5, 0)["message"]]});
+        store.open_chat(5);
+        let first = store.open.as_ref().unwrap().epoch;
+        assert!(store.window_is(5, first) && !store.window_is(6, first));
+
+        // A request is in flight when the window is replaced, and a second
+        // one starts for the new window before the first is answered.
+        store.open.as_mut().unwrap().loading_older = true;
+        store.replace_window(5, &json!({"messages": [incoming(10, 5, 0)["message"]]}));
+        let second = store.open.as_ref().unwrap().epoch;
+        assert_ne!(first, second);
+        store.open.as_mut().unwrap().loading_older = true;
+        assert_eq!(store.merge_history(5, first, &old), None);
+        assert_eq!(open_ids(&store), vec![10]);
+        assert!(store.open.as_ref().unwrap().loading_older);
+        // The current request's answer merges and ends the request.
+        assert_eq!(store.merge_history(5, second, &fresh), Some(1));
+        assert_eq!(open_ids(&store), vec![9, 10]);
+        assert!(!store.open.as_ref().unwrap().loading_older);
+
+        // Reloading the newest history and reopening also start a new window.
+        store.reset_window();
+        let third = store.open.as_ref().unwrap().epoch;
+        assert!(third != second && store.merge_history(5, second, &old).is_none());
+        store.open_chat(5);
+        assert!(!store.window_is(5, third));
+        store.open_thread(5, Thread { thread_id: 40, channel_id: -200, post_id: 7, oldest: 0, root: Vec::new() });
+        let thread = store.open.as_ref().unwrap().epoch;
+        store.open_chat(5);
+        assert!(store.merge_history(5, thread, &old).is_none() && open_ids(&store).is_empty());
+    }
+
+    #[test]
+    fn reading_a_thread_does_not_read_the_whole_group() {
+        assert_eq!(view_request(-100, None, Vec::new()), None);
+        let chat = view_request(-100, None, vec![3, 2]).unwrap();
+        assert_eq!(chat["message_ids"], json!([3, 2]));
+        assert!(chat.get("source").is_none());
+        let thread = Thread { thread_id: 40, channel_id: -200, post_id: 7, oldest: 0, root: Vec::new() };
+        let read = view_request(-100, Some(&thread), vec![41]).unwrap();
+        assert_eq!(read["source"]["@type"], "messageSourceMessageThreadHistory");
+        assert_eq!((read["chat_id"].as_i64(), &read["message_ids"]), (Some(-100), &json!([41])));
+    }
+
+    #[test]
+    fn pin_state_follows_updates() {
+        let mut store = store();
+        store.open_chat(5);
+        apply(&mut store, incoming(10, 5, 0));
+        apply(&mut store, json!({"@type": "updateMessageIsPinned", "chat_id": 5, "message_id": 10, "is_pinned": true}));
+        assert!(store.find_message(10).unwrap().pinned);
+        apply(&mut store, json!({"@type": "updateMessageInteractionInfo", "chat_id": 5, "message_id": 10,
+            "interaction_info": {"view_count": 3, "reply_info": {"reply_count": 2}}}));
+        assert_eq!(store.find_message(10).unwrap().replies, Some(2));
+    }
+
+    #[test]
+    fn participants_follow_order_and_leave() {
+        let mut store = Store::new(Td::start_demo().0);
+        let participant = |user: i64, order: &str, speaking: bool| {
+            json!({"participant_id": {"@type": "messageSenderUser", "user_id": user}, "audio_source_id": user * 10,
+                   "order": order, "is_speaking": speaking, "is_muted_for_all_users": !speaking,
+                   "video_info": {"endpoint_id": if user == 3 { "cam3" } else { "" },
+                                  "source_groups": [{"semantics": "SIM", "source_ids": [1, 2, -3]}]}})
+        };
+        store.apply_participant(7, &participant(2, "900", false));
+        store.apply_participant(7, &participant(3, "1000", true));
+        store.apply_participant(7, &participant(4, "950", false));
+        let ids = |store: &Store| store.group_participants[&7].iter().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids(&store), [Sender::User(3), Sender::User(4), Sender::User(2)]);
+        let first = &store.group_participants[&7][0];
+        assert!(first.speaking && !first.muted);
+        assert_eq!(first.video.as_ref().unwrap().groups, [("SIM".to_string(), vec![1, 2, (-3i64) as u32])]);
+        assert!(store.group_participants[&7][1].video.is_none());
+        // An empty order removes the participant.
+        store.apply_participant(7, &participant(4, "", false));
+        assert_eq!(ids(&store), [Sender::User(3), Sender::User(2)]);
     }
 
     #[test]

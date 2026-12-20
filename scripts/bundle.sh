@@ -32,10 +32,12 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>LSApplicationCategoryType</key><string>public.app-category.social-networking</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Hotline uses the microphone for calls and to record voice and video messages.</string>
+  <key>NSCameraUsageDescription</key><string>Hotline uses the camera for video calls and to record video messages.</string>
 </dict>
 </plist>
 PLIST
 
 # Ad-hoc signature for local runs; scripts/package.sh re-signs for distribution.
-codesign --force --sign - "$app" >/dev/null 2>&1 || true
+codesign --force --sign - --entitlements scripts/entitlements.plist "$app" >/dev/null 2>&1 || true
 echo "Built $app"

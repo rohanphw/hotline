@@ -68,6 +68,11 @@ pub const PILL: Rgba = hex(0x18181b);
 pub const RAIL_WIDTH: f32 = 72.;
 pub const SIDEBAR_WIDTH: f32 = 336.;
 pub const ROW_HEIGHT: f32 = 78.;
+/// Width of the chat info / management panel when it is a third column.
+pub const INFO_WIDTH: f32 = 360.;
+/// Below this window width the info panel replaces the conversation
+/// instead of sitting beside it.
+pub const THREE_COLUMN_MIN: f32 = 1240.;
 /// Space between the floating panels, and between them and the window edge.
 pub const GAP: f32 = 8.;
 

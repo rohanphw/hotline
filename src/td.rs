@@ -47,6 +47,9 @@ pub fn humanize_error(message: &str) -> String {
         "PHONE_NUMBER_FLOOD" | "PHONE_PASSWORD_FLOOD" => {
             "Too many attempts. Wait a while before trying again.".into()
         }
+        "USER_PRIVACY_RESTRICTED" => "This person doesn't accept calls from you.".into(),
+        "USER_IS_BLOCKED" => "You can't call someone you have blocked.".into(),
+        "PARTICIPANT_VERSION_OUTDATED" => "Their Telegram app is too old for calls.".into(),
         other => {
             if let Some(secs) = other.strip_prefix("Too Many Requests: retry after ") {
                 format!("Too many attempts. Try again in {secs} seconds.")
@@ -89,7 +92,7 @@ pub fn shutdown() -> ! {
 
 enum Backend {
     Tdlib { client_id: c_int },
-    Demo(crate::demo::Demo),
+    Demo(Arc<crate::demo::Demo>),
 }
 
 pub struct Td {
@@ -128,7 +131,7 @@ impl Td {
     /// Start an offline client that serves canned data, for UI work and screenshots.
     pub fn start_demo() -> (Arc<Td>, async_channel::Receiver<Value>) {
         let (updates_tx, updates_rx) = async_channel::unbounded();
-        let demo = crate::demo::Demo::new();
+        let demo = Arc::new(crate::demo::Demo::new());
         for update in demo.initial_updates() {
             let _ = updates_tx.try_send(update);
         }
@@ -150,6 +153,34 @@ impl Td {
                     let _ = updates_tx.send_blocking(update);
                 }
             }
+            // Then a call comes in, and goes unanswered after a while.
+            std::thread::sleep(std::time::Duration::from_secs(7));
+            let Some(td) = weak.upgrade() else { return };
+            let Backend::Demo(demo) = &td.backend else { return };
+            let Some((call_id, updates)) = demo.incoming_call() else { return };
+            let demo = demo.clone();
+            drop(td);
+            for update in updates {
+                let _ = updates_tx.send_blocking(update);
+            }
+            std::thread::sleep(std::time::Duration::from_secs(25));
+            for update in demo.call_step(call_id, crate::demo::CallStep::Missed) {
+                let _ = updates_tx.send_blocking(update);
+            }
+        });
+
+        // People in the demo video chat take turns speaking while we are in it.
+        let weak = Arc::downgrade(&td);
+        let updates_tx = td.updates_tx.clone();
+        std::thread::spawn(move || {
+            for step in 0.. {
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+                let Some(td) = weak.upgrade() else { return };
+                let Backend::Demo(demo) = &td.backend else { return };
+                for update in demo.video_chat_tick(step) {
+                    let _ = updates_tx.try_send(update);
+                }
+            }
         });
         (td, updates_rx)
     }
@@ -159,12 +190,32 @@ impl Td {
         match &self.backend {
             Backend::Tdlib { client_id } => send_raw(*client_id, &request),
             Backend::Demo(demo) => {
-                let (_, updates) = demo.handle(&request);
-                for update in updates {
-                    let _ = self.updates_tx.try_send(update);
-                }
+                self.demo_handle(demo, &request);
             }
         }
+    }
+
+    /// Serve a request from canned data, queueing its updates (some on a timer).
+    fn demo_handle(&self, demo: &Arc<crate::demo::Demo>, request: &Value) -> Value {
+        let (response, updates) = demo.handle(request);
+        for update in updates {
+            let _ = self.updates_tx.try_send(update);
+        }
+        let script = demo.call_script(request);
+        if !script.is_empty() {
+            let (demo, updates_tx) = (demo.clone(), self.updates_tx.clone());
+            std::thread::spawn(move || {
+                let mut elapsed = 0;
+                for (at, call_id, step) in script {
+                    std::thread::sleep(std::time::Duration::from_millis(at.saturating_sub(elapsed)));
+                    elapsed = at;
+                    for update in demo.call_step(call_id, step) {
+                        let _ = updates_tx.send_blocking(update);
+                    }
+                }
+            });
+        }
+        response
     }
 
     /// Send a request and await its response.
@@ -181,11 +232,7 @@ impl Td {
                 send_raw(*client_id, &request);
             }
             Backend::Demo(demo) => {
-                let (response, updates) = demo.handle(&request);
-                for update in updates {
-                    let _ = self.updates_tx.try_send(update);
-                }
-                let _ = tx.send(response);
+                let _ = tx.send(self.demo_handle(demo, &request));
             }
         }
         async move {

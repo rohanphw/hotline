@@ -4,8 +4,11 @@
 //! Telegram's protocol library (TDLib, statically linked).
 
 mod assets;
+mod calls;
 mod demo;
+mod demo_ext;
 mod input;
+mod media;
 mod prefs;
 mod store;
 mod td;
@@ -67,6 +70,9 @@ fn main() {
                 MenuItem::action("Select All", input::SelectAll),
             ]),
             Menu::new("Go").items([
+                MenuItem::action("New Chat…", ui::NewChat),
+                MenuItem::action("Chat Info", ui::ChatInfo),
+                MenuItem::separator(),
                 MenuItem::action("Search", ui::FocusSearch),
                 MenuItem::action("Next Chat", ui::NextChat),
                 MenuItem::action("Previous Chat", ui::PreviousChat),

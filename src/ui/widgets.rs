@@ -13,6 +13,7 @@ use crate::{
     theme, util,
 };
 
+#[allow(dead_code)]
 pub mod ic {
     pub const SEARCH: &str = "icons/search.svg";
     pub const SEND: &str = "icons/send.svg";
@@ -59,6 +60,30 @@ pub mod ic {
     pub const GEAR: &str = "icons/gear.svg";
     pub const LOGOUT: &str = "icons/logout.svg";
     pub const REFRESH: &str = "icons/refresh.svg";
+    pub const VIDEO: &str = "icons/video.svg";
+    pub const VIDEO_OFF: &str = "icons/video-off.svg";
+    pub const MIC_OFF: &str = "icons/mic-off.svg";
+    pub const HANGUP: &str = "icons/hangup.svg";
+    pub const CHEVRON_LEFT: &str = "icons/chevron-left.svg";
+    pub const SHIELD: &str = "icons/shield.svg";
+    pub const CAMERA: &str = "icons/camera.svg";
+    pub const PLUS: &str = "icons/plus.svg";
+    pub const MINUS: &str = "icons/minus.svg";
+    pub const MORE: &str = "icons/more.svg";
+    pub const LINK: &str = "icons/link.svg";
+    pub const INFO: &str = "icons/info.svg";
+    pub const AT: &str = "icons/at.svg";
+    pub const USER_ADD: &str = "icons/user-add.svg";
+    pub const USER_REMOVE: &str = "icons/user-remove.svg";
+    pub const BAN: &str = "icons/ban.svg";
+    pub const CROWN: &str = "icons/crown.svg";
+    pub const SHARE: &str = "icons/share.svg";
+    pub const GLOBE: &str = "icons/globe.svg";
+    pub const TIMER: &str = "icons/timer.svg";
+    pub const KEY: &str = "icons/key.svg";
+    pub const IMAGE: &str = "icons/image.svg";
+    pub const COMMENT: &str = "icons/comment.svg";
+    pub const PAUSE: &str = "icons/pause.svg";
 }
 
 pub fn icon(path: &'static str, size: f32, color: impl Into<Hsla>) -> Svg {
