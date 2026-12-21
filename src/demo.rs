@@ -767,6 +767,26 @@ impl Demo {
                     json!({"@type": "updateMessageEdited", "chat_id": chat_id, "message_id": message_id, "edit_date": now()}),
                 ])
             }
+            "editMessageCaption" => {
+                let message_id = request["message_id"].as_i64().unwrap_or(0);
+                let found = state.history.iter_mut().find(|(id, _)| *id == chat_id).and_then(|(_, messages)| {
+                    messages.iter_mut().find(|m| m["id"] == message_id && m["content"]["caption"].is_object())
+                });
+                let Some(m) = found else {
+                    return (json!({"@type": "error", "code": 400, "message": "Message can't be edited"}), vec![]);
+                };
+                // Only the caption and its place change; the media stays.
+                m["content"]["caption"] = request["caption"].clone();
+                if matches!(m["content"]["@type"].as_str(), Some("messagePhoto" | "messageVideo" | "messageAnimation")) {
+                    m["content"]["show_caption_above_media"] = json!(request["show_caption_above_media"] == true);
+                }
+                m["edit_date"] = json!(now());
+                let content = m["content"].clone();
+                (m.clone(), vec![
+                    json!({"@type": "updateMessageContent", "chat_id": chat_id, "message_id": message_id, "new_content": content}),
+                    json!({"@type": "updateMessageEdited", "chat_id": chat_id, "message_id": message_id, "edit_date": now()}),
+                ])
+            }
             "deleteMessages" => {
                 let ids = request["message_ids"].clone();
                 if let Some((_, messages)) = state.history.iter_mut().find(|(id, _)| *id == chat_id) {

@@ -725,6 +725,8 @@ pub struct Message {
     pub effect_id: i64,
     /// A single emoji Telegram has an animation for: drawn big and moving.
     pub big_emoji: Option<Animated>,
+    /// The caption sits above the media rather than below it.
+    pub caption_above: bool,
 }
 
 impl Message {
@@ -784,12 +786,53 @@ impl Message {
         matches!(self.content, Content::Text(_))
     }
 
+    /// Whether the message has words the composer can edit: its text, or the
+    /// caption of its media.
+    pub fn can_edit_text(&self) -> bool {
+        matches!(
+            self.content,
+            Content::Text(_)
+                | Content::Photo { .. }
+                | Content::Video { .. }
+                | Content::Document { .. }
+                | Content::Audio { .. }
+                | Content::Voice { .. }
+        )
+    }
+
     /// Message text as editable markdown (formatting turned back into syntax).
     pub fn markdown_source(&self) -> RichText {
         match &self.content {
             Content::Text(text) => text.to_markdown(),
+            Content::Photo { caption, .. }
+            | Content::Video { caption, .. }
+            | Content::Document { caption, .. }
+            | Content::Audio { caption, .. }
+            | Content::Voice { caption, .. } => caption.to_markdown(),
             _ => RichText::plain(self.copy_text().to_string()),
         }
+    }
+
+    /// The request that puts `text` (a `formattedText`) in place of this
+    /// message's text, or of its caption where it stays. None when there is
+    /// nothing to edit, or a text message would be left empty.
+    pub fn edit_request(&self, text: Value) -> Option<Value> {
+        if !self.can_edit_text() {
+            return None;
+        }
+        if !self.is_text() {
+            return Some(json!({
+                "@type": "editMessageCaption", "chat_id": self.chat_id, "message_id": self.id,
+                "caption": text, "show_caption_above_media": self.caption_above,
+            }));
+        }
+        if st(&text["text"]).trim().is_empty() {
+            return None;
+        }
+        Some(json!({
+            "@type": "editMessageText", "chat_id": self.chat_id, "message_id": self.id,
+            "input_message_content": {"@type": "inputMessageText", "text": text, "clear_draft": false},
+        }))
     }
 }
 
@@ -1967,9 +2010,11 @@ impl Store {
                 // Also how a link's preview arrives: shortly after sending.
                 let content = self.parse_content(&update["new_content"]);
                 let preview = self.parse_preview(&update["new_content"]);
+                let caption_above = boolean(&update["new_content"]["show_caption_above_media"]);
                 self.with_open_message(update, |message| {
                     message.content = content;
                     message.preview = preview;
+                    message.caption_above = caption_above;
                 });
                 // Ticks don't outlive the chance to submit them (the poll
                 // closed, or was answered from another device).
@@ -2652,6 +2697,7 @@ impl Store {
             can_be_saved: v["can_be_saved"].as_bool().unwrap_or(true),
             effect_id,
             big_emoji,
+            caption_above: boolean(&content["show_caption_above_media"]),
         };
         let secret = self.chats.get(&message.chat_id).is_some_and(|c| matches!(c.kind, ChatKind::Secret { .. }));
         let actor = match int(&content["from_user_id"]) {
@@ -4067,6 +4113,55 @@ mod tests {
         photo["is_secret"] = json!(true);
         apply(&mut store, json!({"@type": "updateMessageContent", "chat_id": 5, "message_id": 10, "new_content": photo}));
         assert!(store.chats[&5].preview_media.is_none());
+    }
+
+    #[test]
+    fn edits_replace_the_text_or_the_caption_where_it_stays() {
+        let mut store = store();
+        let new = json!({"@type": "formattedText", "text": "new"});
+        let empty = json!({"@type": "formattedText", "text": " "});
+        let mut parse = |content: Value| store.parse_message(&json!({"id": 7, "chat_id": 5, "is_outgoing": true, "content": content}));
+
+        let plain = parse(json!({"@type": "messageText", "text": {"text": "old"}}));
+        let request = plain.edit_request(new.clone()).unwrap();
+        assert_eq!((&request["@type"], &request["chat_id"], &request["message_id"]), (&json!("editMessageText"), &json!(5), &json!(7)));
+        assert_eq!(request["input_message_content"]["text"], new);
+        assert!(plain.edit_request(empty.clone()).is_none());
+
+        // A caption keeps its formatting and custom emoji while edited, and
+        // its place above the media when sent back.
+        let photo = json!({"@type": "messagePhoto", "show_caption_above_media": true, "photo": {"sizes": []}, "caption": {
+            "text": "bo ✨", "entities": [
+                entity(0, 2, "textEntityTypeBold"),
+                {"offset": 3, "length": 1, "type": {"@type": "textEntityTypeCustomEmoji", "custom_emoji_id": "44"}},
+            ]}});
+        let above = parse(photo.clone());
+        assert!(above.can_edit_text() && above.caption_above);
+        let source = above.markdown_source();
+        assert_eq!(source.text.as_ref(), "**bo** ✨");
+        assert_eq!(source.custom_emoji, vec![(7..10, 44)]);
+        let request = above.edit_request(new.clone()).unwrap();
+        assert_eq!(request["@type"], "editMessageCaption");
+        assert_eq!((&request["chat_id"], &request["message_id"]), (&json!(5), &json!(7)));
+        assert_eq!(request["caption"], new);
+        assert_eq!(request["show_caption_above_media"], true);
+        // A caption may be removed altogether.
+        assert_eq!(above.edit_request(empty.clone()).unwrap()["caption"], empty);
+
+        let below = parse(json!({"@type": "messageDocument", "document": {}, "caption": {"text": "old"}}));
+        assert_eq!(below.edit_request(new.clone()).unwrap()["show_caption_above_media"], false);
+
+        let sticker = parse(json!({"@type": "messageSticker", "sticker": {}}));
+        assert!(!sticker.can_edit_text() && sticker.edit_request(new).is_none());
+
+        // The place follows later edits made elsewhere.
+        let mut moved = photo;
+        store.apply_new_chat(&json!({"id": 5, "type": {"@type": "chatTypePrivate", "user_id": 5},
+            "last_message": {"chat_id": 5, "id": 10, "is_outgoing": true, "content": moved}}));
+        assert!(store.chats[&5].last.as_ref().unwrap().caption_above);
+        moved["show_caption_above_media"] = json!(false);
+        apply(&mut store, json!({"@type": "updateMessageContent", "chat_id": 5, "message_id": 10, "new_content": moved}));
+        assert!(!store.chats[&5].last.as_ref().unwrap().caption_above);
     }
 
     #[test]

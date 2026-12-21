@@ -187,6 +187,63 @@ impl Swipe {
     }
 }
 
+/// What the composer held before an edit borrowed it.
+#[derive(Default)]
+struct Unsent {
+    draft: crate::store::RichText,
+    reply_to: Option<i64>,
+    reply_quote: Option<Value>,
+    mentions: convo::PickedMentions,
+}
+
+/// Bookkeeping for the edit in the composer (`Hotline::editing`).
+#[derive(Default)]
+struct EditState {
+    /// Given back to the composer when the edit ends, however it ends.
+    unsent: Option<Unsent>,
+    /// The submit Telegram has not answered yet.
+    pending: Option<u64>,
+    seq: u64,
+}
+
+impl EditState {
+    /// An edit takes the composer, setting aside what it held. Going from
+    /// one edit straight to another passes None and keeps what was set aside
+    /// first: the composer held no draft in between.
+    fn begin(&mut self, unsent: Option<Unsent>) {
+        if unsent.is_some() {
+            self.unsent = unsent;
+        }
+        self.pending = None;
+    }
+
+    /// A ticket for sending the edit, or None while one is on its way.
+    fn submit(&mut self) -> Option<u64> {
+        if self.pending.is_some() {
+            return None;
+        }
+        self.seq += 1;
+        self.pending = Some(self.seq);
+        self.pending
+    }
+
+    /// An answer arrived. True if it is for the edit still in the composer,
+    /// which may then be submitted again.
+    fn settle(&mut self, ticket: u64) -> bool {
+        let current = self.pending == Some(ticket);
+        if current {
+            self.pending = None;
+        }
+        current
+    }
+
+    /// The edit is over; what the composer gets back.
+    fn end(&mut self) -> Unsent {
+        self.pending = None;
+        self.unsent.take().unwrap_or_default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -204,6 +261,45 @@ mod tests {
         assert_eq!(mute_settings(muted, false).unwrap(), expected);
         assert!(mute_settings(Value::Null, true).is_none());
         assert!(mute_settings(json!({"@type": "error"}), false).is_none());
+    }
+
+    #[test]
+    fn an_edit_gives_back_the_unsent_draft_and_is_sent_once() {
+        let unsent = |text: &str, reply: i64| Unsent {
+            draft: crate::store::RichText { custom_emoji: vec![(0..3, 9)], ..crate::store::RichText::plain(text.to_string()) },
+            reply_to: Some(reply),
+            reply_quote: Some(json!({"text": {"text": text}})),
+            ..Unsent::default()
+        };
+        let mut edit = EditState::default();
+        edit.begin(Some(unsent("✨ draft", 4)));
+        // On to another message without leaving edit mode: the draft is still the first one.
+        edit.begin(None);
+        let ticket = edit.submit().unwrap();
+        assert_eq!(edit.submit(), None, "a second Enter waits for the answer");
+        // Refused: the same edit may be sent again, and only then.
+        assert!(edit.settle(ticket));
+        assert!(!edit.settle(ticket));
+        let retry = edit.submit().unwrap();
+        assert_ne!(retry, ticket);
+        assert!(!edit.settle(ticket), "an answer to the first try");
+        assert!(edit.settle(retry));
+        let back = edit.end();
+        assert_eq!((back.draft.text.as_ref(), back.reply_to), ("✨ draft", Some(4)));
+        assert_eq!(back.draft.custom_emoji, vec![(0..3, 9)]);
+        assert_eq!(back.reply_quote.unwrap()["text"]["text"], "✨ draft");
+
+        // Left by switching chats, with the answer still on its way: the next
+        // edit starts clean and that answer is not its own.
+        edit.begin(Some(unsent("first", 1)));
+        let stale = edit.submit().unwrap();
+        edit.begin(Some(unsent("second", 2)));
+        let fresh = edit.submit().unwrap();
+        assert!(!edit.settle(stale));
+        assert!(edit.settle(fresh));
+        assert_eq!(edit.end().reply_to, Some(2));
+        // Nothing set aside: an empty composer, not a stale draft.
+        assert!(edit.end().draft.is_empty());
     }
 
     #[test]
@@ -385,6 +481,7 @@ pub struct Hotline {
     selection: Option<selection::Selection>,
     menu_request: u64,
     editing: Option<i64>,
+    edit: EditState,
     at_bottom: bool,
     last_typing_sent: Option<Instant>,
     typing_timer: bool,
@@ -604,6 +701,7 @@ impl Hotline {
             selection: None,
             menu_request: 0,
             editing: None,
+            edit: EditState::default(),
             at_bottom: true,
             last_typing_sent: None,
             typing_timer: false,
@@ -1462,6 +1560,10 @@ impl Hotline {
 
     fn send_composed(&mut self, effect: Option<i64>, cx: &mut Context<Self>) {
         let Some(chat_id) = self.store.open.as_ref().map(|o| o.chat_id) else { return };
+        if let Some(message_id) = self.editing {
+            self.submit_edit(message_id, cx);
+            return;
+        }
         let input = self.composer.read(cx);
         if input.text().trim().is_empty() {
             return;
@@ -1473,32 +1575,90 @@ impl Hotline {
             "clear_draft": true,
         });
 
-        if let Some(message_id) = self.editing.take() {
-            self.request_logged(
-                json!({
-                    "@type": "editMessageText", "chat_id": chat_id, "message_id": message_id,
-                    "input_message_content": content,
-                }),
-                cx,
-            );
-        } else {
-            let mut request = json!({
-                "@type": "sendMessage", "chat_id": chat_id, "input_message_content": content,
-            });
-            if let Some(reply) = self.reply_to.take() {
-                request["reply_to"] = reply_target(reply, self.reply_quote.take().as_ref());
-            }
-            if let Some(id) = effect {
-                request["options"] = picker::effect_options(id);
-            }
-            self.convo_decorate_send(&mut request);
-            self.secret_decorate_send(&mut request);
-            self.request_logged(request, cx);
-            self.scroll_to_bottom(cx);
+        let mut request = json!({
+            "@type": "sendMessage", "chat_id": chat_id, "input_message_content": content,
+        });
+        if let Some(reply) = self.reply_to.take() {
+            request["reply_to"] = reply_target(reply, self.reply_quote.take().as_ref());
         }
+        if let Some(id) = effect {
+            request["options"] = picker::effect_options(id);
+        }
+        self.convo_decorate_send(&mut request);
+        self.secret_decorate_send(&mut request);
+        self.request_logged(request, cx);
+        self.scroll_to_bottom(cx);
         self.last_typing_sent = None;
         self.composer.update(cx, |input, cx| input.clear(cx));
         cx.notify();
+    }
+
+    /// Send the edit in the composer. It stays there, still an edit, until
+    /// Telegram accepts it: a refused one can be fixed and sent again.
+    fn submit_edit(&mut self, message_id: i64, cx: &mut Context<Self>) {
+        let Some((chat_id, epoch)) = self.store.open.as_ref().map(|o| (o.chat_id, o.epoch)) else { return };
+        let (raw, emoji) = {
+            let input = self.composer.read(cx);
+            (input.text().clone(), input.custom_emoji().to_vec())
+        };
+        let unchanged = match self.store.find_message(message_id) {
+            Some(message) => {
+                let source = message.markdown_source();
+                source.text == raw && source.custom_emoji == emoji
+            }
+            None => {
+                self.show_notice("That message is no longer available.", cx);
+                return;
+            }
+        };
+        // Telegram refuses an edit that changes nothing.
+        if unchanged {
+            self.end_edit(cx);
+            cx.notify();
+            return;
+        }
+        let text = self.convo_edited_text(format_with_emoji(&raw, &emoji));
+        let Some(request) = self.store.find_message(message_id).and_then(|m| m.edit_request(text)) else { return };
+        // One answer at a time: a second Enter must not send the edit twice.
+        let Some(ticket) = self.edit.submit() else { return };
+        let td = self.store.td.clone();
+        let response = td.request(request);
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                // After a switch of chat or topic, or another edit, the
+                // composer holds something this answer has no say over.
+                let current = this.edit.settle(ticket)
+                    && this.editing == Some(message_id)
+                    && std::sync::Arc::ptr_eq(&td, &this.store.td)
+                    && this.store.window_is(chat_id, epoch);
+                match result {
+                    // Typed on while it was sent: that is a further edit.
+                    Ok(_) if current && *this.composer.read(cx).text() == raw
+                        && this.composer.read(cx).custom_emoji() == emoji => {
+                        this.end_edit(cx);
+                        cx.notify();
+                    }
+                    Ok(_) => {}
+                    Err(error) => this.show_notice(error.to_string(), cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Leave edit mode, giving the composer back the draft and reply it held
+    /// before the edit.
+    fn end_edit(&mut self, cx: &mut Context<Self>) {
+        if self.editing.take().is_none() {
+            return;
+        }
+        let unsent = self.edit.end();
+        self.reply_to = unsent.reply_to;
+        self.reply_quote = unsent.reply_quote;
+        self.composer.update(cx, |input, cx| input.set_draft(unsent.draft, cx));
+        self.convo_restore_mentions(unsent.mentions);
     }
 
     fn pick_files(&mut self, cx: &mut Context<Self>) {
@@ -1552,7 +1712,8 @@ impl Hotline {
 
     fn start_reply(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
-        self.editing = None;
+        // Replying ends an edit: the reply is for the draft that returns.
+        self.end_edit(cx);
         self.selection = None;
         self.reply_quote = None;
         self.reply_to = Some(message_id);
@@ -1562,10 +1723,34 @@ impl Hotline {
 
     fn start_edit(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        // Only what the menu offers, however the request got here.
+        if self.store.find_message(message_id).is_some_and(|m| self.message_props(m).edit) {
+            self.begin_edit(message_id, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Put a message's text (or caption) in the composer to be edited. The
+    /// caller has checked that the message may be.
+    fn begin_edit(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(message) = self.store.find_message(message_id) else { return };
         let text = message.markdown_source();
-        self.reply_to = None;
-        self.reply_quote = None;
+        let unsent = self.editing.is_none().then(|| {
+            // Telegram keeps the draft too, in case the edit is never left.
+            self.save_draft(cx);
+            let input = self.composer.read(cx);
+            let draft = crate::store::RichText {
+                custom_emoji: input.custom_emoji().to_vec(),
+                ..crate::store::RichText::plain(input.text().clone())
+            };
+            Unsent {
+                draft,
+                reply_to: self.reply_to.take(),
+                reply_quote: self.reply_quote.take(),
+                mentions: self.convo_take_mentions(),
+            }
+        });
+        self.edit.begin(unsent);
         self.selection = None;
         self.editing = Some(message_id);
         self.composer.update(cx, |input, cx| input.set_draft(text, cx));
@@ -1573,26 +1758,53 @@ impl Hotline {
         cx.notify();
     }
 
-    fn edit_last_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let kind = self.store.open.as_ref().and_then(|open| self.store.chats.get(&open.chat_id)).map(|c| c.kind);
-        if kind.is_some_and(|kind| !self.secret_allows(kind, secret::Feature::Edit)) {
+    /// Up in an empty composer: edit the newest message that allows it. The
+    /// guess that picks the message is checked with Telegram first, as the
+    /// menu's Edit is.
+    fn edit_last_message(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
             return;
         }
-        let last = self.store.open.as_ref().and_then(|open| {
-            open.messages.iter().rev().find(|m| m.outgoing && m.is_text()).map(|m| m.id)
-        });
-        if let Some(message_id) = last {
-            self.start_edit(message_id, window, cx);
-        }
+        let Some(open) = &self.store.open else { return };
+        let (chat_id, epoch) = (open.chat_id, open.epoch);
+        let Some(message) = open.messages.iter().rev().find(|m| self.message_props(m).edit) else { return };
+        let message_id = message.id;
+        let td = self.store.td.clone();
+        let response = td.request(json!({
+            "@type": "getMessageProperties", "chat_id": message.chat_id, "message_id": message_id,
+        }));
+        cx.spawn(async move |this, cx| {
+            let Ok(found) = response.await else { return };
+            this.update(cx, |this, cx| {
+                this.in_window(cx, move |this, window, cx| {
+                    // Still the same empty composer the arrow was pressed in.
+                    if !std::sync::Arc::ptr_eq(&td, &this.store.td)
+                        || !this.store.window_is(chat_id, epoch)
+                        || this.editing.is_some()
+                        || !this.composer.read(cx).is_empty()
+                    {
+                        return;
+                    }
+                    let Some(message) = this.store.find_message(message_id) else { return };
+                    if this.secret_props(message.chat_id, this.props_from(&found, message)).edit {
+                        this.begin_edit(message_id, window, cx);
+                    }
+                });
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn cancel_compose_mode(&mut self, cx: &mut Context<Self>) {
-        if self.editing.take().is_some() {
-            self.composer.update(cx, |input, cx| input.clear(cx));
-        }
-        self.reply_to = None;
-        self.reply_quote = None;
         self.selection = None;
+        if self.editing.is_some() {
+            // The draft comes back, and with it the reply it was written as.
+            self.end_edit(cx);
+        } else {
+            self.reply_to = None;
+            self.reply_quote = None;
+        }
         cx.notify();
     }
 
@@ -1656,10 +1868,14 @@ impl Hotline {
         self.menu = None;
         let Some(chat) = self.store.chats.get(&chat_id) else { return };
         let mute = !self.store.is_muted(chat);
-        let response = self.store.td.request(json!({"@type": "getChat", "chat_id": chat_id}));
+        let td = self.store.td.clone();
+        let response = td.request(json!({"@type": "getChat", "chat_id": chat_id}));
         cx.spawn(async move |this, cx| {
             let result = response.await;
             this.update(cx, |this, cx| {
+                if !std::sync::Arc::ptr_eq(&td, &this.store.td) {
+                    return;
+                }
                 let mut chat = match result {
                     Ok(chat) => chat,
                     Err(error) => return this.show_notice(error.to_string(), cx),

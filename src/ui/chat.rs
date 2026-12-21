@@ -565,13 +565,14 @@ impl Hotline {
         let in_thread = store.open.as_ref().is_some_and(|o| o.chat_id == chat_id && o.thread.as_ref().is_some_and(|t| t.topic == 0));
 
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
-        let empty = self.composer.read(cx).is_empty();
+        let editing_caption = self.editing.and_then(|id| store.find_message(id)).is_some_and(|m| !m.is_text());
+        let empty = self.composer.read(cx).is_empty() && !editing_caption;
 
         let context = self.editing.or(self.reply_to).and_then(|id| store.find_message(id)).map(|message| {
             let editing = self.editing.is_some();
             let quote = self.reply_quote.as_ref().and_then(|q| q["text"]["text"].as_str());
             let label: SharedString = if editing {
-                "Edit message".into()
+                (if message.is_text() { "Edit message" } else { "Edit caption" }).into()
             } else if quote.is_some() {
                 format!("Quote from {}", display_sender(store, message)).into()
             } else {
@@ -842,10 +843,11 @@ impl Hotline {
         cx.spawn(async move |this, cx| {
             let result = response.await;
             this.update(cx, |this, cx| {
+                if !std::sync::Arc::ptr_eq(&td, &this.store.td) {
+                    return;
+                }
                 this.store.poll_finished(chat_id, message_id, result.is_ok());
-                if let Err(error) = result
-                    && std::sync::Arc::ptr_eq(&td, &this.store.td)
-                {
+                if let Err(error) = result {
                     this.show_notice(error.to_string(), cx);
                 }
                 cx.notify();

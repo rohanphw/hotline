@@ -482,7 +482,7 @@ pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
                     "@type": "messageProperties",
                     "can_get_read_date": can_get_read_date,
                     "can_get_viewers": can_get_viewers,
-                    "can_be_edited": outgoing && kind == "messageText",
+                    "can_be_edited": outgoing && (kind == "messageText" || found["content"]["caption"].is_object()),
                     "can_be_forwarded": !service,
                     "can_be_copied": true,
                     "can_be_saved": true,
@@ -692,6 +692,40 @@ mod tests {
         let rows = ask(&demo, request).0;
         assert_eq!(rows["total_count"], 2);
         assert_eq!(rows["reactions"][0]["sender_id"]["user_id"], 7);
+    }
+
+    #[test]
+    fn a_caption_is_edited_in_place() {
+        let demo = Demo::new();
+        let (sent, _) = ask(&demo, json!({"@type": "sendMessage", "chat_id": 10, "input_message_content": {
+            "@type": "inputMessagePhoto",
+            "photo": {"@type": "inputPhoto", "photo": {"@type": "inputFileLocal", "path": "a.jpg"}, "width": 4, "height": 3},
+            "caption": {"@type": "formattedText", "text": "old"},
+        }}));
+        let id = sent["id"].as_i64().unwrap();
+        let props = |message: i64| ask(&demo, json!({"@type": "getMessageProperties", "chat_id": 10, "message_id": message})).0;
+        assert_eq!(props(id)["can_be_edited"], true);
+        // Someone else's captioned file.
+        assert_eq!(props(8 * STEP)["can_be_edited"], false);
+
+        let caption = json!({"@type": "formattedText", "text": "new"});
+        let (edited, updates) = ask(&demo, json!({
+            "@type": "editMessageCaption", "chat_id": 10, "message_id": id,
+            "caption": caption, "show_caption_above_media": true,
+        }));
+        assert_eq!(updates[0]["@type"], "updateMessageContent");
+        assert_eq!(updates[1]["@type"], "updateMessageEdited");
+        let stored = history(&demo, 10).into_iter().find(|m| m["id"] == id).unwrap();
+        assert!(stored["edit_date"].as_i64().unwrap() > 0);
+        for content in [&edited["content"], &updates[0]["new_content"], &stored["content"]] {
+            assert_eq!(content["@type"], "messagePhoto");
+            assert_eq!(content["caption"], caption);
+            assert_eq!(content["show_caption_above_media"], true);
+            assert_eq!(content["photo"]["sizes"][0]["width"], 4);
+        }
+        // A text message has no caption to edit.
+        let refused = demo.handle(&json!({"@type": "editMessageCaption", "chat_id": 10, "message_id": 2 * STEP, "caption": caption}));
+        assert_eq!(refused.0["@type"], "error");
     }
 
     #[test]

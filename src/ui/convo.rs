@@ -103,6 +103,10 @@ pub(super) struct Props {
     pub delete_all: bool,
 }
 
+/// Names picked from the member list for a text not sent yet, and that text.
+#[derive(Default)]
+pub(super) struct PickedMentions(Vec<logic::PendingMention>, String);
+
 pub struct State {
     window: AnyWindowHandle,
     /// Chat the per-chat state below belongs to.
@@ -1126,6 +1130,31 @@ impl Hotline {
         logic::merge_mentions(formatted, &self.convo.mention_text, &mentions)
     }
 
+    /// The same for an edit, which keeps the picked names: an edit Telegram
+    /// refuses stays in the composer to be sent again.
+    pub(super) fn convo_edited_text(&mut self, formatted: Value) -> Value {
+        self.convo.mention = None;
+        self.convo.mention_seq += 1;
+        logic::merge_mentions(formatted, &self.convo.mention_text, &self.convo.text_mentions)
+    }
+
+    /// Take the names picked in the composer's text out with it, so they can
+    /// come back when that text does.
+    pub(super) fn convo_take_mentions(&mut self) -> PickedMentions {
+        self.convo.mention = None;
+        self.convo.mention_seq += 1;
+        PickedMentions(std::mem::take(&mut self.convo.text_mentions), self.convo.mention_text.clone())
+    }
+
+    /// Put back names taken with `convo_take_mentions`, along with the text
+    /// they sit in, which the composer holds again.
+    pub(super) fn convo_restore_mentions(&mut self, picked: PickedMentions) {
+        self.convo.mention = None;
+        self.convo.mention_seq += 1;
+        self.convo.text_mentions = picked.0;
+        self.convo.mention_text = picked.1;
+    }
+
     /// Route a message being sent into the comment thread or forum topic on
     /// screen.
     pub(super) fn convo_decorate_send(&self, request: &mut Value) {
@@ -1398,7 +1427,7 @@ impl Hotline {
         let private = chat.is_some_and(|c| c.user_id().is_some());
         let basic = chat.is_some_and(|c| matches!(c.kind, ChatKind::BasicGroup { .. }));
         Props {
-            edit: sent && message.outgoing && message.is_text() && !chat.is_some_and(|c| c.is_channel()),
+            edit: sent && message.outgoing && message.can_edit_text() && !chat.is_some_and(|c| c.is_channel()),
             pin: sent && !message.is_service() && chat.is_some_and(|c| self.can_pin_here(c)),
             forward: sent && open && !message.is_service(),
             copy: open,
@@ -1418,6 +1447,20 @@ impl Hotline {
         self.secret_props(message.chat_id, props)
     }
 
+    /// Telegram's answer to `getMessageProperties`, as what a message allows.
+    pub(super) fn props_from(&self, found: &Value, message: &Message) -> Props {
+        let flag = |name: &str| found[name].as_bool().unwrap_or(false);
+        Props {
+            edit: flag("can_be_edited") && message.can_edit_text(),
+            pin: flag("can_be_pinned") && self.pins_here(),
+            forward: flag("can_be_forwarded"),
+            copy: flag("can_be_copied"),
+            reply: flag("can_be_replied"),
+            delete_self: flag("can_be_deleted_only_for_self"),
+            delete_all: flag("can_be_deleted_for_all_users"),
+        }
+    }
+
     /// Ask Telegram what the message under the context menu allows.
     pub(super) fn fetch_props(&mut self, message_id: i64, cx: &mut Context<Self>) {
         self.convo.props = None;
@@ -1432,16 +1475,7 @@ impl Hotline {
             this.update(cx, |this, cx| {
                 if !this.store.window_is(chat, epoch) { return; }
                 let Some(message) = this.store.find_message(message_id) else { return };
-                let flag = |name: &str| found[name].as_bool().unwrap_or(false);
-                let props = Props {
-                    edit: flag("can_be_edited") && message.is_text(),
-                    pin: flag("can_be_pinned") && this.pins_here(),
-                    forward: flag("can_be_forwarded"),
-                    copy: flag("can_be_copied"),
-                    reply: flag("can_be_replied"),
-                    delete_self: flag("can_be_deleted_only_for_self"),
-                    delete_all: flag("can_be_deleted_for_all_users"),
-                };
+                let props = this.props_from(&found, message);
                 this.convo.props = Some((message_id, props));
                 if this.menu.is_some() {
                     cx.notify();
