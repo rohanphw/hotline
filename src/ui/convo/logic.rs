@@ -179,6 +179,49 @@ pub fn keep_pinned(shown: Option<i64>, ids: &[i64]) -> usize {
     shown.and_then(|id| ids.iter().position(|other| *other == id)).unwrap_or(0)
 }
 
+/// Add a page of pins to the ones already known: newest first, each once.
+pub fn merge_pinned<T>(pins: &mut Vec<T>, more: impl IntoIterator<Item = T>, id: impl Fn(&T) -> i64) {
+    pins.extend(more);
+    pins.sort_by(|a, b| id(b).cmp(&id(a)));
+    pins.dedup_by_key(|pin| id(pin));
+}
+
+/// How many messages are pinned: what Telegram reports, but never fewer than
+/// are loaded (it may not know the count, and says -1 then).
+pub fn pinned_total(reported: i64, loaded: usize) -> usize {
+    (reported.max(0) as usize).max(loaded)
+}
+
+/// The position indicator beside the pinned preview: how many segments to
+/// draw and which one is lit, counted from the top. The newest pin (index 0)
+/// is the bottom one; past `max` pins the strip slides along with the shown one.
+pub fn pin_segments(index: usize, count: usize, max: usize) -> (usize, usize) {
+    if count == 0 || max == 0 {
+        return (0, 0);
+    }
+    let from_top = count - 1 - index.min(count - 1);
+    let shown = count.min(max);
+    let start = from_top.saturating_sub(shown / 2).min(count - shown);
+    (shown, from_top - start)
+}
+
+/// Narrowest conversation whose header still has room for the pinned preview
+/// between the identity and the actions; below it the preview is a bar of
+/// its own under the header.
+pub const PIN_INLINE_MIN: f32 = 600.;
+
+/// Width of the conversation column in a window `viewport` wide, with or
+/// without the info panel beside it as a third column.
+pub fn conversation_width(viewport: f32, side_column: bool) -> f32 {
+    use crate::theme::{GAP, INFO_WIDTH, RAIL_WIDTH, SIDEBAR_WIDTH};
+    let side = if side_column { INFO_WIDTH + GAP } else { 0. };
+    (viewport - GAP * 2. - (RAIL_WIDTH + GAP + SIDEBAR_WIDTH) - GAP - side).max(0.)
+}
+
+pub fn pin_inline(conversation_width: f32) -> bool {
+    conversation_width >= PIN_INLINE_MIN
+}
+
 // ---------------------------------------------------------------------------
 // Telegram links
 // ---------------------------------------------------------------------------
@@ -693,6 +736,49 @@ mod tests {
         assert_eq!(keep_pinned(Some(20), &[30, 20, 10]), 1);
         assert_eq!(keep_pinned(Some(25), &[30, 20, 10]), 0);
         assert_eq!(keep_pinned(None, &[30]), 0);
+    }
+
+    #[test]
+    fn pinned_pages_merge_newest_first_without_repeats() {
+        let mut pins = vec![(30, "c"), (20, "b")];
+        // The next page starts at the message the last one ended on.
+        merge_pinned(&mut pins, vec![(20, "b"), (10, "a"), (5, "z")], |p| p.0);
+        assert_eq!(pins.iter().map(|p| p.0).collect::<Vec<_>>(), vec![30, 20, 10, 5]);
+        merge_pinned(&mut pins, Vec::new(), |p| p.0);
+        assert_eq!(pins.len(), 4);
+        // The count is Telegram's, unless it doesn't know or is behind.
+        assert_eq!(pinned_total(120, 50), 120);
+        assert_eq!(pinned_total(-1, 50), 50);
+        assert_eq!(pinned_total(3, 4), 4);
+    }
+
+    #[test]
+    fn pin_segments_put_newest_at_the_bottom_and_slide() {
+        assert_eq!(pin_segments(0, 0, 4), (0, 0));
+        assert_eq!(pin_segments(0, 1, 4), (1, 0));
+        assert_eq!(pin_segments(0, 3, 4), (3, 2));
+        assert_eq!(pin_segments(2, 3, 4), (3, 0));
+        // More pins than segments: the ends stay at the ends, the middle slides.
+        assert_eq!(pin_segments(0, 10, 4), (4, 3));
+        assert_eq!(pin_segments(9, 10, 4), (4, 0));
+        assert_eq!(pin_segments(5, 10, 4), (4, 2));
+        // An index past the end counts as the oldest.
+        assert_eq!(pin_segments(99, 10, 4), (4, 0));
+        for index in 0..10 {
+            let (shown, lit) = pin_segments(index, 10, 4);
+            assert!(lit < shown);
+        }
+    }
+
+    #[test]
+    fn pinned_preview_moves_under_a_narrow_header() {
+        use crate::theme::{GAP, INFO_WIDTH};
+        let wide = conversation_width(1400., false);
+        assert_eq!(wide - conversation_width(1400., true), INFO_WIDTH + GAP);
+        assert!(pin_inline(wide));
+        assert!(!pin_inline(conversation_width(900., false)));
+        assert!(!pin_inline(conversation_width(crate::theme::THREE_COLUMN_MIN, true)));
+        assert_eq!(conversation_width(100., true), 0.);
     }
 
     fn chat(username: &str, post: Option<i64>) -> Option<TgLink> {

@@ -122,6 +122,13 @@ impl AssetSource for Assets {
 }
 
 #[test]
+fn pinned_list_icon_is_embedded() {
+    let svg = Assets.load("icons/pin-list.svg").unwrap().unwrap();
+    assert!(svg.starts_with(b"<svg") && svg.ends_with(b"</svg>"));
+    assert!(Assets.load("icons/no-such-icon.svg").unwrap().is_none());
+}
+
+#[test]
 fn in_app_logo_has_transparent_background_and_clean_edges() {
     let bytes = Assets.load("images/logo.png").unwrap().unwrap();
     let logo = image::load_from_memory(&bytes).unwrap().into_rgba8();

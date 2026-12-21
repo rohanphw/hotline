@@ -21,10 +21,12 @@ use crate::{
     store::{Chat, ChatKind, ListKey, Membership, Message, Origin, Sender, Sending, Thread, preview_text},
 };
 
-/// One pinned message, as the bar under the header shows it.
+/// One pinned message, as the header and the list of all pins show it.
 pub(super) struct Pin {
     pub id: i64,
     pub text: SharedString,
+    pub sender: SharedString,
+    pub date: i64,
 }
 
 pub(super) struct MentionItem {
@@ -117,6 +119,14 @@ pub struct State {
     pub(super) pinned: Vec<Pin>,
     pub(super) pinned_ix: usize,
     pinned_seq: u64,
+    /// How many messages are pinned, loaded or not.
+    pinned_total: usize,
+    /// Where the next page of pins starts; 0 once all are loaded.
+    pub(super) pinned_next: i64,
+    pub(super) pinned_more_busy: bool,
+    /// The list of all pinned messages is open.
+    pub(super) pins_open: bool,
+    pub(super) pins_scroll: ScrollHandle,
     /// (Chat, topic) -> newest pinned message when the user hid the bar.
     pinned_hidden: HashMap<logic::PinPlace, i64>,
 
@@ -185,6 +195,11 @@ impl State {
             pinned: Vec::new(),
             pinned_ix: 0,
             pinned_seq: 0,
+            pinned_total: 0,
+            pinned_next: 0,
+            pinned_more_busy: false,
+            pins_open: false,
+            pins_scroll: ScrollHandle::new(),
             pinned_hidden: HashMap::new(),
             admins: HashMap::new(),
             pending_jump: None,
@@ -220,6 +235,8 @@ impl State {
         self.pinned.clear();
         self.pinned_ix = 0;
         self.pinned_seq += 1;
+        self.forget_pinned_pages();
+        self.pins_open = false;
         self.pinned_hidden.clear();
         self.admins.clear();
         self.pending_jump = None;
@@ -241,6 +258,13 @@ impl State {
         self.deleting_chat = None;
         self.opened_seq += 1;
         self.pinned_reload = None;
+    }
+
+    /// The pins are gone or about to be fetched afresh: so is their paging.
+    fn forget_pinned_pages(&mut self) {
+        self.pinned_total = 0;
+        self.pinned_next = 0;
+        self.pinned_more_busy = false;
     }
 }
 
@@ -302,6 +326,8 @@ impl Hotline {
                     let before = self.convo.pinned.len();
                     self.convo.pinned.retain(|p| !deleted.contains(&p.id));
                     if self.convo.pinned.len() != before {
+                        let gone = before - self.convo.pinned.len();
+                        self.convo.pinned_total = self.convo.pinned_total.saturating_sub(gone);
                         self.convo.pinned_ix = self.convo.pinned_ix.min(self.convo.pinned.len().saturating_sub(1));
                         cx.notify();
                     }
@@ -326,7 +352,7 @@ impl Hotline {
 
     /// Escape: close whatever this area has open. True if something closed.
     pub(super) fn convo_dismiss(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.convo.delete.take().is_some() || self.convo.invite.take().is_some() {
+        if self.convo.delete.take().is_some() || self.convo.invite.take().is_some() || std::mem::take(&mut self.convo.pins_open) {
             cx.notify();
             return true;
         }
@@ -382,6 +408,8 @@ impl Hotline {
         convo.pinned.clear();
         convo.pinned_ix = 0;
         convo.pinned_seq += 1;
+        convo.forget_pinned_pages();
+        convo.pins_open = false;
         convo.admins.clear();
         convo.mention = None;
         convo.mention_seq += 1;
@@ -453,7 +481,7 @@ impl Hotline {
 
     /// Whether one of this area's dialogs covers the window.
     pub(super) fn convo_overlay_open(&self) -> bool {
-        self.convo.delete.is_some() || self.convo.invite.is_some() || self.convo.forward.is_some()
+        self.convo.delete.is_some() || self.convo.invite.is_some() || self.convo.forward.is_some() || self.convo.pins_open
     }
 
     // -- membership ---------------------------------------------------------
@@ -654,41 +682,105 @@ impl Hotline {
 
     // -- pinned messages ----------------------------------------------------
 
-    fn load_pinned(&mut self, cx: &mut Context<Self>) {
-        let chat_id = self.convo.chat_id;
-        self.convo.pinned_seq += 1;
-        let seq = self.convo.pinned_seq;
+    /// A page of the pinned messages on screen, from `from` towards older
+    /// ones (0 starts at the newest).
+    fn pinned_request(&self, from: i64) -> Value {
         let mut request = json!({
-            "@type": "searchChatMessages", "chat_id": chat_id, "query": "", "from_message_id": 0,
+            "@type": "searchChatMessages", "chat_id": self.convo.chat_id, "query": "", "from_message_id": from,
             "offset": 0, "limit": 50, "filter": {"@type": "searchMessagesFilterPinned"},
         });
         // In a forum topic, only what is pinned in that topic.
         if let Some(topic) = self.shown_topic() {
             request["topic_id"] = logic::thread_topic(0, topic);
         }
-        let response = self.store.td.request(request);
+        request
+    }
+
+    /// Take in a page of pinned messages: the first one (`fresh`) replaces
+    /// what was known, a later one adds to it. The pin on show stays on show.
+    fn take_pinned(&mut self, fresh: bool, found: &Value) {
+        let shown = self.convo.pinned.get(self.convo.pinned_ix).map(|p| p.id);
+        let mut pins = if fresh { Vec::new() } else { std::mem::take(&mut self.convo.pinned) };
+        let before = pins.len();
+        let me = Sender::User(self.store.me);
+        let mut page: Vec<Pin> = Vec::new();
+        for message in found["messages"].as_array().into_iter().flatten().filter(|m| m.is_object()) {
+            let message = self.store.parse_message(message);
+            let sender = if message.sender == me { "You".into() } else { self.store.sender_name(message.sender) };
+            page.push(Pin { id: message.id, text: preview_text(&message.content), sender, date: message.date });
+        }
+        logic::merge_pinned(&mut pins, page, |p| p.id);
+        // A page that brought nothing new is the last one, whatever it says.
+        self.convo.pinned_next = if pins.len() == before { 0 } else { int(&found["next_from_message_id"]) };
+        self.convo.pinned_total = logic::pinned_total(int(&found["total_count"]), pins.len());
+        let ids: Vec<i64> = pins.iter().map(|p| p.id).collect();
+        self.convo.pinned_ix = logic::keep_pinned(shown, &ids);
+        self.convo.pinned = pins;
+    }
+
+    fn load_pinned(&mut self, cx: &mut Context<Self>) {
+        let chat_id = self.convo.chat_id;
+        self.convo.pinned_seq += 1;
+        // A page still on its way belongs to the list this one replaces.
+        self.convo.pinned_more_busy = false;
+        let seq = self.convo.pinned_seq;
+        let response = self.store.td.request(self.pinned_request(0));
         cx.spawn(async move |this, cx| {
             let Ok(found) = response.await else { return };
             this.update(cx, |this, cx| {
                 if this.convo.pinned_seq != seq || this.convo.chat_id != chat_id {
                     return;
                 }
-                let shown = this.convo.pinned.get(this.convo.pinned_ix).map(|p| p.id);
-                let mut pins: Vec<Pin> = Vec::new();
-                for message in found["messages"].as_array().into_iter().flatten().filter(|m| m.is_object()) {
-                    let message = this.store.parse_message(message);
-                    pins.push(Pin { id: message.id, text: preview_text(&message.content) });
-                }
-                pins.sort_by(|a, b| b.id.cmp(&a.id));
-                pins.dedup_by_key(|p| p.id);
-                let ids: Vec<i64> = pins.iter().map(|p| p.id).collect();
-                this.convo.pinned_ix = logic::keep_pinned(shown, &ids);
-                this.convo.pinned = pins;
+                this.take_pinned(true, &found);
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Fetch the pins after the ones loaded so far, if there are more.
+    pub(super) fn load_more_pinned(&mut self, cx: &mut Context<Self>) {
+        let from = self.convo.pinned_next;
+        if from == 0 || self.convo.pinned_more_busy || !self.pins_here() {
+            return;
+        }
+        self.convo.pinned_more_busy = true;
+        let (chat_id, seq) = (self.convo.chat_id, self.convo.pinned_seq);
+        let response = self.store.td.request(self.pinned_request(from));
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                // The pins were fetched afresh meanwhile, or another chat is open.
+                if this.convo.pinned_seq != seq || this.convo.chat_id != chat_id {
+                    return;
+                }
+                this.convo.pinned_more_busy = false;
+                match result {
+                    Ok(found) => this.take_pinned(false, &found),
+                    Err(error) => this.show_notice(error.to_string(), cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// How many messages are pinned here, loaded or not.
+    pub(super) fn pinned_count(&self) -> usize {
+        self.convo.pinned_total.max(self.convo.pinned.len())
+    }
+
+    /// Whether the header has room for the pinned preview; otherwise it is a
+    /// bar of its own under the header.
+    pub(super) fn pin_inline(&self, window: &Window) -> bool {
+        let width = window.viewport_size().width;
+        // The info panel beside the conversation takes its share.
+        let side = !self.settings.open && (self.manage.open.is_some() || self.info.open.is_some());
+        let roomy = width >= px(crate::theme::THREE_COLUMN_MIN);
+        logic::pin_inline(logic::conversation_width(f32::from(width) / crate::theme::scale(), side && roomy))
     }
 
     /// The chat and topic whose pins the bar shows.
@@ -713,7 +805,36 @@ impl Hotline {
         let Some((pin, ix, count)) = self.shown_pin() else { return };
         let id = pin.id;
         self.convo.pinned_ix = logic::next_pinned(ix, count);
+        // Nearly through the loaded ones: have the older ones ready.
+        if ix + 2 >= count {
+            self.load_more_pinned(cx);
+        }
         self.jump_to_message(self.convo.chat_id, id, cx);
+    }
+
+    /// The list of every pinned message, from the button beside the preview.
+    pub(super) fn open_pins(&mut self, cx: &mut Context<Self>) {
+        if self.shown_pin().is_none() {
+            return;
+        }
+        self.convo.pins_open = true;
+        self.convo.pins_scroll = ScrollHandle::new();
+        cx.notify();
+    }
+
+    pub(super) fn close_pins(&mut self, cx: &mut Context<Self>) {
+        self.convo.pins_open = false;
+        cx.notify();
+    }
+
+    /// A row of that list was picked: show the message, and it in the preview.
+    pub(super) fn pins_jump(&mut self, message_id: i64, cx: &mut Context<Self>) {
+        self.convo.pins_open = false;
+        if let Some(ix) = self.convo.pinned.iter().position(|p| p.id == message_id) {
+            self.convo.pinned_ix = ix;
+        }
+        self.jump_to_message(self.convo.chat_id, message_id, cx);
+        cx.notify();
     }
 
     /// Hide the bar until something newer is pinned.
@@ -727,7 +848,13 @@ impl Hotline {
 
     pub(super) fn unpin_shown(&mut self, cx: &mut Context<Self>) {
         let Some((pin, ..)) = self.shown_pin() else { return };
-        let request = json!({"@type": "unpinChatMessage", "chat_id": self.convo.chat_id, "message_id": pin.id});
+        let id = pin.id;
+        self.unpin_message(id, cx);
+    }
+
+    /// Unpin one of the pinned messages on screen.
+    pub(super) fn unpin_message(&mut self, message_id: i64, cx: &mut Context<Self>) {
+        let request = json!({"@type": "unpinChatMessage", "chat_id": self.convo.chat_id, "message_id": message_id});
         self.request_logged(request, cx);
     }
 

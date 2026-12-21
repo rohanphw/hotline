@@ -213,6 +213,8 @@ impl Hotline {
                 .children(jump)
         });
 
+        // In a roomy header the pinned preview sits in it, not under it.
+        let pin_inline = self.pin_inline(window);
         // Toast for errors and confirmations: drops in from under the header.
         // Keyed by its sequence number so a new notice animates again.
         let notice = self.notice.clone().map(|text| {
@@ -252,7 +254,7 @@ impl Hotline {
                 .child(div().min_w_0().child(text))
                 .children(open_chat);
             // Below the header, and below the pinned bar when there is one.
-            let top = if self.shown_pin().is_some() { 116. } else { 70. } + if self.player.bar_visible() { super::player::BAR_HEIGHT } else { 0. };
+            let top = if self.shown_pin().is_some() && !pin_inline { 116. } else { 70. } + if self.player.bar_visible() { super::player::BAR_HEIGHT } else { 0. };
             div().absolute().top(px(top)).left_0().w_full().px(px(16.)).flex().justify_center().child(motion::appear(
                 toast,
                 ElementId::NamedInteger("notice-in".into(), self.notice_seq),
@@ -302,7 +304,7 @@ impl Hotline {
         // A forum shows its topics in place of the messages.
         if open.topic_list {
             let pane = pane
-                .child(self.render_header(chat, cx))
+                .child(self.render_header(chat, window, cx))
                 .children(self.render_now_playing(cx))
                 .child(self.render_topic_list(chat, window, cx))
                 .children(notice);
@@ -310,9 +312,9 @@ impl Hotline {
         }
 
         let pane = pane
-            .child(self.render_header(chat, cx))
+            .child(self.render_header(chat, window, cx))
             .children(self.render_now_playing(cx))
-            .children(self.render_pinned_bar(chat, cx))
+            .children(if pin_inline { None } else { self.render_pinned_bar(chat, cx) })
             .child(messages)
             .child(self.render_composer(chat, window, cx))
             .children(floating)
@@ -337,7 +339,7 @@ impl Hotline {
         motion::appear(pane, ElementId::NamedInteger("conversation".into(), chat_id as u64), motion::MEDIUM, 8.)
     }
 
-    fn render_header(&self, chat: &Chat, cx: &mut Context<Self>) -> AnyElement {
+    fn render_header(&self, chat: &Chat, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let store = &self.store;
         let chat_id = chat.id;
         let saved = chat.id == store.me;
@@ -477,19 +479,37 @@ impl Hotline {
                 .child(if topic.is_some() { "Topics" } else { "Back to channel" })
                 .on_click(cx.listener(|this, _, window, cx| this.close_thread(window, cx)))
         });
-        drag_strip()
-            .h(px(60.))
-            .px(px(16.))
-            .gap(px(12.))
-            .flex()
-            .items_center()
-            .border_b_1()
-            .border_color(theme::HAIRLINE)
+        // Three floating capsules: who this is, what is pinned, what can be
+        // done. The space between them still moves the window.
+        let identity = header_capsule()
+            .min_w_0()
+            .pl(px(if back.is_some() { 7. } else { 4. }))
+            .pr(px(16.))
+            .gap(px(10.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(back)
             .child(identity)
-            .child(div().flex_1())
-            .children(topic.map(|topic| self.topic_header_button(chat_id, topic, cx)))
-            .when(store.is_muted(chat) && thread.is_none(), |bar| bar.child(icon(ic::MUTE, 16., theme::TEXT_FAINT)))
+            .when(store.is_muted(chat) && thread.is_none(), |capsule| capsule.child(icon(ic::MUTE, 16., theme::TEXT_FAINT)));
+        // A header too narrow for it leaves the pinned preview to the bar below.
+        let pinned = if self.pin_inline(window) { self.render_pinned_capsule(chat, cx) } else { None };
+        // More actions: the topic's menu in a topic, else the chat's.
+        let more = match topic {
+            Some(topic) => self.topic_header_button(chat_id, topic, cx),
+            None => icon_button("header-more", ic::MORE, 34.)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_chat_menu(chat_id, event, window, cx);
+                    }),
+                )
+                .into_any_element(),
+        };
+        let actions = header_capsule()
+            .flex_none()
+            .px(px(6.))
+            .gap(px(4.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(self.secret_header_timer(chat, cx))
             .when_some(self.joinable_video_chat(chat).filter(|_| thread.is_none()), |bar, call_id| {
                 let chat_id = chat.id;
@@ -546,6 +566,17 @@ impl Hotline {
                     )
                 },
             )
+            .child(more);
+        drag_strip()
+            .h(px(60.))
+            .px(px(12.))
+            .gap(px(10.))
+            .flex()
+            .items_center()
+            .child(identity)
+            // The preview keeps a readable width; a long name gives way first.
+            .child(div().flex_1().min_w(px(if pinned.is_some() { 220. } else { 0. })).flex().justify_center().children(pinned))
+            .child(actions)
             .into_any_element()
     }
 
@@ -2169,6 +2200,20 @@ fn poll_caption(closed: bool, multiple: bool, members_only: bool) -> String {
         (false, false) => "Poll",
     };
     if members_only && !closed { format!("{kind} · members only") } else { kind.to_owned() }
+}
+
+/// One of the floating capsules the chat header is made of: a dark, faintly
+/// glassy pill lifted off the panel.
+pub(super) fn header_capsule() -> Div {
+    div()
+        .h(px(46.))
+        .rounded_full()
+        .bg(theme::hexa(0xffffff, 0.055))
+        .border_1()
+        .border_color(theme::EDGE)
+        .shadow_md()
+        .flex()
+        .items_center()
 }
 
 /// Centered rounded label used for dates and service messages.

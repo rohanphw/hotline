@@ -8,7 +8,7 @@ use gpui::{
     div, prelude::*,
 };
 
-use super::{BottomBar, Gone};
+use super::{BottomBar, Gone, logic};
 use crate::{
     store::{Chat, ChatKind},
     theme,
@@ -60,17 +60,55 @@ pub(in crate::ui) fn dialog_row(id: &'static str, label: impl Into<SharedString>
         .child(label.into())
 }
 
-impl Hotline {
-    // -- under the header ---------------------------------------------------
+/// Quiet "Unpin" beside a pinned message.
+fn unpin_button(id: impl Into<ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(26.))
+        .px(px(10.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .text_size(px(12.5))
+        .text_color(theme::TEXT_DIM)
+        .hover(|s| s.bg(theme::hexa(0xffffff, 0.08)).text_color(theme::TEXT))
+        .active(|s| s.opacity(0.7))
+        .child("Unpin")
+}
 
-    /// Slim bar showing the pinned message; clicking jumps to it.
-    pub(in crate::ui) fn render_pinned_bar(&self, chat: &Chat, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (pin, ix, count) = self.shown_pin()?;
+impl Hotline {
+    // -- in and under the header --------------------------------------------
+
+    /// What the pinned preview is made of, in the header's capsule or in the
+    /// bar under a narrow header: the position among the pins, two lines of
+    /// text, and the controls after them.
+    fn pinned_parts(&self, chat: &Chat, cx: &mut Context<Self>) -> Option<(AnyElement, AnyElement, Vec<AnyElement>)> {
+        let (pin, ix, _) = self.shown_pin()?;
+        // Counts the pins not loaded yet too.
+        let count = self.pinned_count();
         let title: SharedString = if count > 1 {
             // Newest is #count, like the official apps number them.
-            format!("Pinned message #{}", count - ix).into()
+            format!("Pinned message #{}", count.saturating_sub(ix)).into()
         } else {
             "Pinned message".into()
+        };
+        // One segment per pin, the shown one lit; the newest is at the bottom.
+        let leading = if count > 1 {
+            let (shown, lit) = logic::pin_segments(ix, count, 4);
+            div()
+                .flex_none()
+                .w(px(3.))
+                .h(px(30.))
+                .gap(px(2.))
+                .flex()
+                .flex_col()
+                .children((0..shown).map(|segment| {
+                    div().flex_1().w_full().rounded_full().bg(if segment == lit { theme::ACCENT } else { theme::hexa(0x3b8bff, 0.3) })
+                }))
+                .into_any_element()
+        } else {
+            icon(ic::PIN, 16., theme::ACCENT).into_any_element()
         };
         let text = div()
             .flex_1()
@@ -89,7 +127,65 @@ impl Hotline {
             .child(div().truncate().text_size(px(13.)).line_height(px(18.)).text_color(theme::TEXT_DIM).child(pin.text.clone()));
         // Cycling to another pin slides its text in.
         let text = motion::appear(text, ElementId::NamedInteger("pin-text".into(), pin.id as u64), motion::FAST, 6.);
-        let can_unpin = self.can_pin_here(chat);
+        let mut controls: Vec<AnyElement> = Vec::new();
+        if count > 1 {
+            // Several pins: the list of them all, where each can be unpinned.
+            controls.push(
+                icon_button("all-pins", ic::PIN_LIST, 30.)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.open_pins(cx);
+                    }))
+                    .into_any_element(),
+            );
+        } else if self.can_pin_here(chat) {
+            controls.push(
+                unpin_button("unpin")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.unpin_shown(cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        controls.push(
+            icon_button("hide-pinned", ic::CLOSE, 28.)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.hide_pinned(cx);
+                }))
+                .into_any_element(),
+        );
+        Some((leading, text, controls))
+    }
+
+    /// The pinned preview as the header's middle capsule. A click shows the
+    /// pinned message and moves on to the next older one.
+    pub(in crate::ui) fn render_pinned_capsule(&self, chat: &Chat, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (leading, text, controls) = self.pinned_parts(chat, cx)?;
+        let capsule = crate::ui::chat::header_capsule()
+            .id("pinned-bar")
+            .w_full()
+            .max_w(px(480.))
+            .min_w_0()
+            .pl(px(16.))
+            .pr(px(8.))
+            .gap(px(10.))
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::hexa(0xffffff, 0.085)))
+            // Keep clicks on it from starting a window drag.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(leading)
+            .child(div().flex_1().min_w_0().flex().child(text))
+            .children(controls)
+            .on_click(cx.listener(|this, _, _, cx| this.pinned_clicked(cx)));
+        Some(capsule.into_any_element())
+    }
+
+    /// The pinned preview as a slim bar of its own, where the header is too
+    /// narrow to hold it; clicking jumps to the message.
+    pub(in crate::ui) fn render_pinned_bar(&self, chat: &Chat, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (leading, text, controls) = self.pinned_parts(chat, cx)?;
         let bar = div()
             .id("pinned-bar")
             .flex_none()
@@ -103,32 +199,9 @@ impl Hotline {
             .border_color(theme::HAIRLINE)
             .cursor_pointer()
             .hover(|s| s.bg(theme::hexa(0xffffff, 0.025)))
-            .child(icon(ic::PIN, 16., theme::ACCENT))
+            .child(leading)
             .child(div().flex_1().min_w_0().flex().child(text))
-            .when(can_unpin, |bar| {
-                bar.child(
-                    div()
-                        .id("unpin")
-                        .h(px(26.))
-                        .px(px(10.))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .text_size(px(12.5))
-                        .text_color(theme::TEXT_DIM)
-                        .hover(|s| s.bg(theme::hexa(0xffffff, 0.08)).text_color(theme::TEXT))
-                        .active(|s| s.opacity(0.7))
-                        .child("Unpin")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.unpin_shown(cx);
-                        })),
-                )
-            })
-            .child(icon_button("hide-pinned", ic::CLOSE, 28.).on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.hide_pinned(cx);
-            })))
+            .children(controls)
             .on_click(cx.listener(|this, _, _, cx| this.pinned_clicked(cx)));
         Some(bar.into_any_element())
     }
@@ -348,6 +421,8 @@ impl Hotline {
             Some(self.render_invite(cx))
         } else if self.convo.forward.is_some() {
             Some(self.render_forward(window, cx))
+        } else if self.convo.pins_open {
+            Some(self.render_pins_dialog(window, cx))
         } else {
             None
         }
@@ -385,6 +460,135 @@ impl Hotline {
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, window, cx| close(this, window, cx)))
             .child(motion::appear(card, ElementId::Name(name.into()), motion::MEDIUM, 10.));
         motion::fade(backdrop, ElementId::Name(format!("{name}-backdrop").into()), motion::FAST)
+    }
+
+    /// Every pinned message of the conversation, newest first; a row shows
+    /// its message in the chat.
+    fn render_pins_dialog(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let convo = &self.convo;
+        let can_unpin = self.store.chats.get(&convo.chat_id).is_some_and(|chat| self.can_pin_here(chat));
+        let shown = self.shown_pin().map(|(pin, ..)| pin.id);
+        let count = self.pinned_count();
+
+        let mut rows: Vec<AnyElement> = convo
+            .pinned
+            .iter()
+            .map(|pin| {
+                let id = pin.id;
+                let date: SharedString = format!("{} at {}", util::day_label(pin.date), util::clock(pin.date)).into();
+                div()
+                    .id(ElementId::NamedInteger("pin-row".into(), id as u64))
+                    .map(crate::ui::widgets::tab_button)
+                    .flex_none()
+                    .h(px(52.))
+                    .pl(px(12.))
+                    .pr(px(6.))
+                    .gap(px(12.))
+                    .rounded(px(theme::RADIUS_INSET))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::hexa(0xffffff, 0.07)))
+                    .active(|s| s.bg(theme::hexa(0xffffff, 0.11)))
+                    // The one the header shows is the lit one.
+                    .child(icon(ic::PIN, 16., if shown == Some(id) { theme::ACCENT } else { theme::TEXT_FAINT }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(pin.sender.clone()))
+                                    .child(div().flex_none().text_size(px(12.)).text_color(theme::TEXT_FAINT).child(date)),
+                            )
+                            .child(div().truncate().text_size(px(13.)).line_height(px(18.)).text_color(theme::TEXT_DIM).child(pin.text.clone())),
+                    )
+                    .when(can_unpin, |row| {
+                        row.child(unpin_button(ElementId::NamedInteger("pin-row-unpin".into(), id as u64)).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.unpin_message(id, cx);
+                            },
+                        )))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.pins_jump(id, cx)))
+                    .into_any_element()
+            })
+            .collect();
+        // Telegram hands the pins out a page at a time.
+        if convo.pinned_next != 0 {
+            let busy = convo.pinned_more_busy;
+            rows.push(
+                div()
+                    .id("pins-more")
+                    .map(crate::ui::widgets::tab_button)
+                    .flex_none()
+                    .h(px(40.))
+                    .rounded(px(theme::RADIUS_INSET))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if busy { theme::TEXT_FAINT } else { theme::ACCENT })
+                    .when(!busy, |row| row.cursor_pointer().hover(|s| s.bg(theme::hexa(0xffffff, 0.07))).active(|s| s.opacity(0.75)))
+                    .child(if busy { "Loading…" } else { "Show older pinned messages" })
+                    .on_click(cx.listener(|this, _, _, cx| this.load_more_pinned(cx)))
+                    .into_any_element(),
+            );
+        }
+
+        let body: AnyElement = if rows.is_empty() {
+            div()
+                .h(px(120.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme::TEXT_FAINT)
+                .child("No pinned messages")
+                .into_any_element()
+        } else {
+            div()
+                .id("pins-list")
+                .min_h_0()
+                .max_h(px(420.))
+                .overflow_y_scroll()
+                .track_scroll(&convo.pins_scroll)
+                .px(px(8.))
+                .flex()
+                .flex_col()
+                .children(rows)
+                .into_any_element()
+        };
+        let title: SharedString = match count {
+            0 => "Pinned messages".into(),
+            1 => "1 pinned message".into(),
+            n => format!("{n} pinned messages").into(),
+        };
+        let card = div()
+            .w(px(420.))
+            .max_h(window.viewport_size().height - px(40.))
+            .pb(px(8.))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(52.))
+                    .flex_none()
+                    .pl(px(18.))
+                    .pr(px(10.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().truncate().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(icon_button("pins-close", ic::CLOSE, 32.).on_click(cx.listener(|this, _, _, cx| this.close_pins(cx)))),
+            )
+            .child(body);
+        self.dialog("pins-dialog", card, |this, _, cx| this.close_pins(cx), cx)
     }
 
     fn render_delete_dialog(&self, cx: &mut Context<Self>) -> AnyElement {

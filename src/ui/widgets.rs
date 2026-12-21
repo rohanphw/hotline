@@ -24,6 +24,7 @@ pub mod ic {
     pub const CLOCK: &str = "icons/clock.svg";
     pub const ALERT: &str = "icons/alert.svg";
     pub const PIN: &str = "icons/pin.svg";
+    pub const PIN_LIST: &str = "icons/pin-list.svg";
     pub const MUTE: &str = "icons/mute.svg";
     pub const PLAY: &str = "icons/play.svg";
     pub const FILE: &str = "icons/file.svg";
