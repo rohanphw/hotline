@@ -190,6 +190,23 @@ impl Swipe {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn mute_only_changes_the_mute_override() {
+        let mut expected = json!({
+            "@type": "chatNotificationSettings", "use_default_mute_for": true, "mute_for": 60,
+            "use_default_sound": false, "sound_id": "42", "use_default_show_preview": false,
+            "show_preview": false, "disable_mention_notifications": true, "mute_stories": true,
+        });
+        let muted = mute_settings(expected.clone(), true).unwrap();
+        expected["use_default_mute_for"] = json!(false);
+        expected["mute_for"] = json!(366 * 86_400);
+        assert_eq!(muted, expected);
+        expected["mute_for"] = json!(0);
+        assert_eq!(mute_settings(muted, false).unwrap(), expected);
+        assert!(mute_settings(Value::Null, true).is_none());
+        assert!(mute_settings(json!({"@type": "error"}), false).is_none());
+    }
+
+    #[test]
     fn drafts_and_captions_keep_only_valid_custom_emoji_after_trimming() {
         let text = emoji_text("  😀✨ ", &[(0..1, 2), (3..4, 3), (6..9, 4), (9..10, 5), (10..17, 6)]);
         let caption = attachment_content(std::path::Path::new("photo.jpg"), text.clone());
@@ -1603,24 +1620,23 @@ impl Hotline {
         self.menu = None;
         let Some(chat) = self.store.chats.get(&chat_id) else { return };
         let mute = !self.store.is_muted(chat);
-        self.request_logged(
-            json!({
-                "@type": "setChatNotificationSettings", "chat_id": chat_id,
-                "notification_settings": {
-                    "@type": "chatNotificationSettings",
-                    "use_default_mute_for": false,
-                    "mute_for": if mute { 366 * 86_400 } else { 0 },
-                    "use_default_sound": true,
-                    "use_default_show_preview": true,
-                    "use_default_mute_stories": true,
-                    "use_default_story_sound": true,
-                    "use_default_show_story_poster": true,
-                    "use_default_disable_pinned_message_notifications": true,
-                    "use_default_disable_mention_notifications": true,
-                },
-            }),
-            cx,
-        );
+        let response = self.store.td.request(json!({"@type": "getChat", "chat_id": chat_id}));
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                let mut chat = match result {
+                    Ok(chat) => chat,
+                    Err(error) => return this.show_notice(error.to_string(), cx),
+                };
+                let Some(settings) = mute_settings(chat["notification_settings"].take(), mute) else {
+                    return this.show_notice("Couldn’t load notification settings.", cx);
+                };
+                this.request_logged(json!({
+                    "@type": "setChatNotificationSettings", "chat_id": chat_id,
+                    "notification_settings": settings,
+                }), cx);
+            }).ok();
+        }).detach();
         cx.notify();
     }
 
@@ -1779,6 +1795,16 @@ fn attachment_content(path: &std::path::Path, caption: Value) -> Value {
             "caption": caption,
         }),
     }
+}
+
+// TDLib replaces the whole object, including per-chat exceptions.
+fn mute_settings(mut settings: Value, mute: bool) -> Option<Value> {
+    if settings["@type"] != "chatNotificationSettings" {
+        return None;
+    }
+    settings["use_default_mute_for"] = json!(false);
+    settings["mute_for"] = json!(if mute { 366 * 86_400 } else { 0 });
+    Some(settings)
 }
 
 fn notification_tag(chat_id: i64, topic: i32) -> String {
