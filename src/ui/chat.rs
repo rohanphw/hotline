@@ -67,6 +67,7 @@ impl Hotline {
     }
 
     pub(super) fn render_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.sync_bot_placeholder(cx);
         // A file drag that left the window ends without a final move event.
         if self.drop_hover && !cx.has_active_drag() {
             self.drop_hover = false;
@@ -563,6 +564,9 @@ impl Hotline {
         if let Some(recording) = self.render_recording_bar(cx) {
             return recording;
         }
+        if let Some(start) = self.render_bot_start(chat, cx) {
+            return start;
+        }
         // Comments take text only; files would land in the group itself.
         let in_thread = store.open.as_ref().is_some_and(|o| o.chat_id == chat_id && o.thread.as_ref().is_some_and(|t| t.topic == 0));
 
@@ -622,17 +626,19 @@ impl Hotline {
                 }
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "tab" && !event.keystroke.modifiers.modified() && this.mention_pick_selected(cx) {
+                if event.keystroke.key == "tab" && !event.keystroke.modifiers.modified() && (this.mention_pick_selected(cx) || this.bot_complete(cx)) {
                     cx.stop_propagation();
                 }
             }))
             .children(self.render_mention_popup(cx))
+            .children(self.render_bot_commands(chat, cx))
             .children(context)
             .child(
                 div()
                     .flex()
                     .items_end()
                     .gap(px(8.))
+                    .children(self.bot_controls(chat, cx))
                     .when(!in_thread, |row| {
                         row.child(icon_button("attach", ic::ATTACH, 40.).on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))))
                     })
@@ -687,6 +693,7 @@ impl Hotline {
                             .into_any_element()
                     }),
             )
+            .children(self.render_bot_keyboard(chat, cx))
             .into_any_element()
     }
 
@@ -793,6 +800,18 @@ impl Hotline {
                 div().w(px(32.)).flex_none().into_any_element()
             });
         }
+        let bubble = match self.inline_keyboard(chat.id, message.id, cx) {
+            Some(keyboard) => div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .max_w(px(BUBBLE_MAX))
+                .gap(px(4.))
+                .child(bubble)
+                .child(keyboard)
+                .into_any_element(),
+            None => bubble,
+        };
         column.child(arrive(row.child(bubble), message.id)).into_any_element()
     }
 

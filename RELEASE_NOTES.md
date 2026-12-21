@@ -2,7 +2,10 @@
 
 ## New
 
-- **New logo**, in the app, the Dock and the installer.
+- **Winking ghost logo** in the app, the Dock and the installer.
+- **Bot chats.** Use Start in an empty bot chat, open Menu or type `/` to
+  find commands. Press Tab to complete a command or click it to send.
+  Reply keyboards appear below the composer and inline buttons below messages.
 - **Secret chats.** Start an end-to-end encrypted chat from someone's profile
   or the new-chat dialog. Compare the key picture, set a self-destruct timer,
   and end the chat for both sides when you delete it.
@@ -59,6 +62,9 @@ sharing, posting stories and sending messages still need testing. No signed
 or notarized installer has been prepared for this PR.
 
 ## Known limitations
+
+Bot web apps open in the browser. Actions requiring Telegram mini app
+integration, payments, login, contact or location sharing are unavailable.
 
 Live streams play the first available video channel. Music shuffle, setting
 your own emoji status, editing a posted story, self-destructing photos in secret chats

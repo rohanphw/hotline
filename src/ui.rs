@@ -1,6 +1,7 @@
 //! Root view: owns all state, pumps TDLib updates, and routes user intent.
 
 mod auth;
+mod bots;
 mod call;
 mod chat;
 mod group_call;
@@ -8,6 +9,7 @@ mod convo;
 mod create;
 mod frame_log;
 mod info;
+mod inline;
 pub mod lifecycle;
 mod manage;
 mod motion;
@@ -274,6 +276,7 @@ pub struct Hotline {
     config: Option<Config>,
     demo: bool,
     focus: FocusHandle,
+    bots: bots::Bots,
     keyboard: keyboard::Navigation,
 
     // Login
@@ -481,6 +484,7 @@ impl Hotline {
             config: Config::load(),
             demo,
             focus: cx.focus_handle(),
+            bots: bots::Bots::default(),
             keyboard: keyboard::Navigation::new(cx),
             api_id,
             api_hash,
@@ -709,6 +713,7 @@ impl Hotline {
                 if !self.demo {
                     let (td, updates) = Td::start();
                     self.store = Store::new(td);
+                    self.bots = bots::Bots::default();
                     self.results = None;
                     self.loading_lists.clear();
                     self.exhausted_lists.clear();
@@ -1132,6 +1137,7 @@ impl Hotline {
             self.close_info(cx);
         }
         self.store.open_chat(chat_id);
+        self.load_bot_controls(chat_id, cx);
         self.topics_chat_opened(chat_id);
         self.convo_chat_opened(chat_id, cx);
         self.recorder_chat_opened(chat_id, cx);
@@ -1180,6 +1186,47 @@ impl Hotline {
         self.load_history(cx);
         self.focus_composer(window, cx);
         cx.notify();
+    }
+
+    fn load_bot_controls(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        let Some(open) = &self.store.open else { return };
+        let epoch = open.epoch;
+        if let Some(crate::store::ChatKind::Private { user_id }) = self.store.chats.get(&chat_id).map(|c| c.kind)
+            && self.store.users.get(&user_id).is_some_and(|u| u.is_bot)
+            && !self.store.bot_info.contains_key(&user_id)
+        {
+            let td = self.store.td.clone();
+            let request = td.request(json!({"@type": "getUserFullInfo", "user_id": user_id}));
+            cx.spawn(async move |this, cx| {
+                let Ok(info) = request.await else { return };
+                this.update(cx, |this, cx| {
+                    if std::sync::Arc::ptr_eq(&td, &this.store.td)
+                        && this.store.window_is(chat_id, epoch)
+                        && !this.store.bot_info.contains_key(&user_id)
+                    {
+                        this.store.note_bot_info(user_id, &info);
+                        cx.notify();
+                    }
+                }).ok();
+            }).detach();
+        }
+        // The current keyboard can predate the first page of chat history.
+        if let Some(id) = self.store.missing_reply_keyboard(chat_id) {
+            let td = self.store.td.clone();
+            let request = td.request(json!({"@type": "getMessage", "chat_id": chat_id, "message_id": id}));
+            cx.spawn(async move |this, cx| {
+                let Ok(message) = request.await else { return };
+                this.update(cx, |this, cx| {
+                    if std::sync::Arc::ptr_eq(&td, &this.store.td)
+                        && this.store.window_is(chat_id, epoch)
+                        && this.store.missing_reply_keyboard(chat_id) == Some(id)
+                    {
+                        this.store.parse_message(&message);
+                        cx.notify();
+                    }
+                }).ok();
+            }).detach();
+        }
     }
 
     fn close_chat(&mut self, cx: &mut Context<Self>) {
@@ -1275,7 +1322,13 @@ impl Hotline {
     // -- composing ----------------------------------------------------------
 
     fn composer_changed(&mut self, cx: &mut Context<Self>) {
+        // The command list follows the input, including when the slash is erased.
         let Some(open) = &self.store.open else { return };
+        if let Some(crate::store::ChatKind::Private { user_id }) = self.store.chats.get(&open.chat_id).map(|c| c.kind)
+            && self.store.bot_info.contains_key(&user_id)
+        {
+            cx.notify();
+        }
         if self.composer.read(cx).is_empty() || self.editing.is_some() {
             return;
         }
@@ -1636,6 +1689,7 @@ impl Hotline {
         } else if self.info.open.is_some() {
             // One screen back; closes the panel from its first screen.
             self.info_back(cx);
+        } else if self.dismiss_bot_menu(cx) {
         } else if self.reply_to.is_some() || self.editing.is_some() {
             self.cancel_compose_mode(cx);
         } else if self.results.is_some() || !self.search.read(cx).is_empty() {

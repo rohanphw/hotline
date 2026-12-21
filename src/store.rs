@@ -913,12 +913,23 @@ pub struct Changes {
     pub group_calls: Vec<i32>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct BotInfo {
+    pub commands: Vec<(String, String)>,
+    pub menu: Option<(String, String)>,
+}
+
 pub struct Store {
     pub td: Arc<Td>,
     pub auth: Auth,
     pub connection: Connection,
     pub me: i64,
     pub users: HashMap<i64, User>,
+    pub bot_info: HashMap<i64, BotInfo>,
+    pub inline_keyboards: HashMap<(i64, i64), Value>,
+    pub reply_keyboards: HashMap<i64, (i64, Value)>,
+    // TDLib can select a keyboard before its message is loaded.
+    reply_markup_ids: HashMap<i64, i64>,
     pub chats: HashMap<i64, Chat>,
     pub member_counts: HashMap<i64, i32>,
     /// Membership and settings, keyed like `member_counts`.
@@ -976,6 +987,10 @@ impl Store {
             connection: Connection::Connecting,
             me: 0,
             users: HashMap::new(),
+            bot_info: HashMap::new(),
+            inline_keyboards: HashMap::new(),
+            reply_keyboards: HashMap::new(),
+            reply_markup_ids: HashMap::new(),
             chats: HashMap::new(),
             member_counts: HashMap::new(),
             groups: HashMap::new(),
@@ -1565,6 +1580,9 @@ impl Store {
                 }
             }
             "updateUser" => self.apply_user(&update["user"]),
+            "updateUserFullInfo" => {
+                self.note_bot_info(int(&update["user_id"]), &update["user_full_info"]);
+            }
             "updateUserStatus" => {
                 let status = parse_status(&update["status"]);
                 if let Some(user) = self.users.get_mut(&int(&update["user_id"])) {
@@ -1614,6 +1632,15 @@ impl Store {
                 }
             }
             "updateNewChat" => self.apply_new_chat(&update["chat"]),
+            "updateChatReplyMarkup" => {
+                let chat = int(&update["chat_id"]);
+                let message = &update["reply_markup_message"];
+                let id = int(&message["id"]);
+                self.select_reply_markup(chat, id);
+                if id != 0 {
+                    self.note_markup(chat, id, &message["reply_markup"]);
+                }
+            }
             "updateChatEmojiStatus" => {
                 let status = self.emoji_status(&update["emoji_status"]);
                 if let Some(chat) = self.chats.get_mut(&int(&update["chat_id"])) {
@@ -1758,6 +1785,9 @@ impl Store {
             "updateMessageSendSucceeded" | "updateMessageSendFailed" => {
                 let message = self.parse_message(&update["message"]);
                 let old_id = int(&update["old_message_id"]);
+                if old_id != message.id {
+                    self.inline_keyboards.remove(&(message.chat_id, old_id));
+                }
                 if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == message.chat_id) {
                     let had_old = open.index_of(old_id).is_some();
                     remove_message(open, old_id);
@@ -1784,6 +1814,11 @@ impl Store {
                 });
             }
             "updateMessageEdited" => {
+                self.note_markup(
+                    int(&update["chat_id"]),
+                    int(&update["message_id"]),
+                    &update["reply_markup"],
+                );
                 let edited = int(&update["edit_date"]) > 0;
                 self.with_open_message(update, |message| message.edited = edited);
             }
@@ -1803,9 +1838,13 @@ impl Store {
                     return;
                 }
                 let chat_id = int(&update["chat_id"]);
-                if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == chat_id) {
-                    for id in update["message_ids"].as_array().into_iter().flatten() {
-                        remove_message(open, int(id));
+                for id in update["message_ids"].as_array().into_iter().flatten().map(int) {
+                    self.inline_keyboards.remove(&(chat_id, id));
+                    if self.reply_markup_ids.get(&chat_id) == Some(&id) {
+                        self.select_reply_markup(chat_id, 0);
+                    }
+                    if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == chat_id) {
+                        remove_message(open, id);
                     }
                 }
             }
@@ -2071,8 +2110,61 @@ impl Store {
         self.users.insert(int(&v["id"]), user);
     }
 
+    pub fn note_bot_info(&mut self, user_id: i64, full_info: &Value) {
+        let info = &full_info["bot_info"];
+        if !present(info) {
+            self.bot_info.remove(&user_id);
+            return;
+        }
+        let commands = info["commands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| (st(&c["command"]).to_owned(), st(&c["description"]).to_owned()))
+            .collect();
+        let button = &info["menu_button"];
+        let url = st(&button["url"]);
+        let menu = (!url.is_empty()).then(|| (st(&button["text"]).to_owned(), url.to_owned()));
+        self.bot_info.insert(user_id, BotInfo { commands, menu });
+    }
+
+    pub fn missing_reply_keyboard(&self, chat_id: i64) -> Option<i64> {
+        self.reply_markup_ids
+            .get(&chat_id)
+            .copied()
+            .filter(|_| !self.reply_keyboards.contains_key(&chat_id))
+    }
+
+    fn select_reply_markup(&mut self, chat_id: i64, id: i64) {
+        self.reply_keyboards.remove(&chat_id);
+        if id == 0 {
+            self.reply_markup_ids.remove(&chat_id);
+        } else {
+            self.reply_markup_ids.insert(chat_id, id);
+        }
+    }
+
+    fn note_markup(&mut self, chat_id: i64, id: i64, markup: &Value) {
+        let kind = st(&markup["@type"]);
+        if kind == "replyMarkupInlineKeyboard" {
+            self.inline_keyboards.insert((chat_id, id), markup.clone());
+        } else {
+            self.inline_keyboards.remove(&(chat_id, id));
+        }
+        // Scrolling through old messages must never bring back an obsolete keyboard.
+        if self.reply_markup_ids.get(&chat_id) == Some(&id) {
+            match kind {
+                "replyMarkupShowKeyboard" | "replyMarkupForceReply" => {
+                    self.reply_keyboards.insert(chat_id, (id, markup.clone()));
+                }
+                _ => self.select_reply_markup(chat_id, 0),
+            }
+        }
+    }
+
     fn apply_new_chat(&mut self, v: &Value) {
         let id = int(&v["id"]);
+        self.select_reply_markup(id, int(&v["reply_markup_message_id"]));
         let kind = match st(&v["type"]["@type"]) {
             "chatTypePrivate" => ChatKind::Private { user_id: int(&v["type"]["user_id"]) },
             "chatTypeSecret" => ChatKind::Secret { user_id: int(&v["type"]["user_id"]) },
@@ -2245,6 +2337,7 @@ impl Store {
     // -- message parsing ---------------------------------------------------
 
     pub fn parse_message(&mut self, v: &Value) -> Message {
+        self.note_markup(int(&v["chat_id"]), int(&v["id"]), &v["reply_markup"]);
         let (views, reactions, replies) = parse_interaction(&v["interaction_info"]);
         self.want_custom_emoji(&reactions);
         let reply = (st(&v["reply_to"]["@type"]) == "messageReplyToMessage").then(|| {
@@ -3107,6 +3200,72 @@ mod tests {
             message["topic_id"] = json!({"@type": "messageTopicThread", "message_thread_id": thread});
         }
         json!({"@type": "updateNewMessage", "message": message})
+    }
+
+    #[test]
+    fn bot_commands_and_menu_follow_full_info() {
+        let mut store = store();
+        apply(&mut store, json!({"@type": "updateUserFullInfo", "user_id": 3,
+            "user_full_info": {"bot_info": {
+                "commands": [{"command": "help", "description": "Get help"}],
+                "menu_button": {"text": "Open", "url": "https://example.org"}
+            }}}));
+        let bot = &store.bot_info[&3];
+        assert_eq!(bot.commands, vec![("help".to_owned(), "Get help".to_owned())]);
+        assert_eq!(bot.menu, Some(("Open".into(), "https://example.org".into())));
+        store.note_bot_info(3, &json!({"bot_info": {"commands": []}}));
+        assert!(store.bot_info[&3].commands.is_empty());
+        assert!(store.bot_info[&3].menu.is_none());
+    }
+
+    #[test]
+    fn reply_keyboard_follows_chat_selection_even_when_history_arrives_late() {
+        let mut store = store();
+        apply(&mut store, json!({"@type": "updateNewChat", "chat": {
+            "id": 5, "reply_markup_message_id": 10
+        }}));
+        assert_eq!(store.missing_reply_keyboard(5), Some(10));
+        let mut message = incoming(10, 5, 0)["message"].clone();
+        message["reply_markup"] = json!({"@type": "replyMarkupShowKeyboard", "one_time": true});
+        store.parse_message(&message);
+        assert_eq!(store.missing_reply_keyboard(5), None);
+        assert_eq!(store.reply_keyboards[&5].0, 10);
+
+        apply(&mut store, json!({"@type": "updateChatReplyMarkup", "chat_id": 5,
+            "reply_markup_message": {"id": 11, "reply_markup": {"@type": "replyMarkupForceReply"}}}));
+        store.parse_message(&message);
+        assert_eq!(store.reply_keyboards[&5].0, 11);
+        apply(&mut store, json!({"@type": "updateDeleteMessages", "chat_id": 5, "message_ids": [11]}));
+        assert!(store.reply_keyboards.is_empty());
+        assert_eq!(store.missing_reply_keyboard(5), None);
+
+        apply(&mut store, json!({"@type": "updateChatReplyMarkup", "chat_id": 5, "reply_markup_message": message}));
+        assert_eq!(store.reply_keyboards[&5].0, 10);
+        apply(&mut store, json!({"@type": "updateChatReplyMarkup", "chat_id": 5}));
+        store.parse_message(&message);
+        assert!(store.reply_keyboards.is_empty());
+    }
+
+    #[test]
+    fn inline_keyboard_tracks_edits_and_real_deletions_per_chat() {
+        let mut store = store();
+        let mut update = incoming(10, 5, 0);
+        let keyboard = json!({"@type": "replyMarkupInlineKeyboard", "rows": [[{"text": "Go"}]]});
+        update["message"]["reply_markup"] = keyboard.clone();
+        apply(&mut store, update.clone());
+        store.open_chat(6);
+        update["message"]["chat_id"] = json!(6);
+        store.merge_page(6, &json!({"messages": [update["message"]]}));
+        assert_eq!(store.inline_keyboards[&(5, 10)], keyboard);
+        assert_eq!(store.inline_keyboards[&(6, 10)], keyboard);
+
+        apply(&mut store, json!({"@type": "updateMessageEdited", "chat_id": 5, "message_id": 10}));
+        assert!(!store.inline_keyboards.contains_key(&(5, 10)));
+        apply(&mut store, json!({"@type": "updateDeleteMessages", "chat_id": 6,
+            "message_ids": [10], "from_cache": true}));
+        assert_eq!(store.inline_keyboards[&(6, 10)], keyboard);
+        apply(&mut store, json!({"@type": "updateDeleteMessages", "chat_id": 6, "message_ids": [10]}));
+        assert!(store.inline_keyboards.is_empty());
     }
 
     fn open_ids(store: &Store) -> Vec<i64> {
