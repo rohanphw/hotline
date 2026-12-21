@@ -17,6 +17,7 @@ use super::Hotline;
 pub(super) struct Item {
     id: &'static str,
     label: String,
+    subtitle: Option<String>,
     symbol: &'static str,
     key: &'static str,
     destructive: bool,
@@ -25,7 +26,12 @@ pub(super) struct Item {
 
 impl Item {
     pub(super) fn new(id: &'static str, label: impl Into<String>, symbol: &'static str) -> Self {
-        Self { id, label: label.into(), symbol, key: "", destructive: false, palette: None }
+        Self { id, label: label.into(), subtitle: None, symbol, key: "", destructive: false, palette: None }
+    }
+
+    pub(super) fn subtitle(mut self, text: String) -> Self {
+        self.subtitle = Some(text);
+        self
     }
 
     pub(super) fn shortcut(mut self, key: &'static str) -> Self {
@@ -131,6 +137,13 @@ fn build_menu(items: Vec<Item>, target: &Target, ids: &mut Vec<&'static str>, pa
             let key = NSString::from_str(item.key);
             let row: Retained<AnyObject> =
                 msg_send![&menu, addItemWithTitle: &*title, action: sel!(choose:), keyEquivalent: &*key];
+            if let Some(text) = item.subtitle {
+                let supported: Bool = msg_send![&row, respondsToSelector: sel!(setSubtitle:)];
+                if supported.as_bool() {
+                    let subtitle = NSString::from_str(&text);
+                    let _: () = msg_send![&row, setSubtitle: &*subtitle];
+                }
+            }
             if let Some(items) = item.palette {
                 let submenu = build_menu(items, target, ids, true);
                 let _: () = msg_send![&row, setSubmenu: &*submenu];

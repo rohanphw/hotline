@@ -273,8 +273,8 @@ impl Demo {
             json!({"@type": "messageReplyToMessage", "chat_id": chat, "message_id": id * STEP,
                    "quote": {"text": {"text": quote}}})
         };
-        let reactions = |list: &[(&str, i64, bool)]| {
-            json!({"view_count": 0, "reactions": {"reactions": list.iter().map(|(e, n, mine)| json!({
+        let reactions = |visible: bool, list: &[(&str, i64, bool)]| {
+            json!({"view_count": 0, "reactions": {"can_get_added_reactions": visible, "reactions": list.iter().map(|(e, n, mine)| json!({
                 "type": {"@type": "reactionTypeEmoji", "emoji": e}, "total_count": n, "is_chosen": mine,
             })).collect::<Vec<_>>()}})
         };
@@ -306,7 +306,7 @@ impl Demo {
             },
             {
                 let mut v = message(7, 10, 2, t - 2 * h + 5 * m, text("Perfect, I'll book it."));
-                v["interaction_info"] = reactions(&[("👍", 1, true)]);
+                v["interaction_info"] = reactions(false, &[("👍", 1, true)]);
                 v
             },
             message(8, 10, 2, t - 9 * m, json!({"@type": "messageDocument",
@@ -335,11 +335,15 @@ impl Demo {
                     ],
                     "total_voter_count": 37, "is_closed": false,
                 }}));
-                v["interaction_info"] = reactions(&[("🔥", 6, false), ("👍", 3, true)]);
+                v["interaction_info"] = reactions(true, &[("🔥", 6, false), ("👍", 3, true)]);
                 v["is_pinned"] = json!(true);
                 v
             },
-            message(6, 20, ME, t - 2 * h, text("GPU text rendering gets my vote. Happy to demo what I've been building.")),
+            {
+                let mut v = message(6, 20, ME, t - 2 * h, text("GPU text rendering gets my vote. Happy to demo what I've been building."));
+                v["interaction_info"] = reactions(true, &[("👏", 2, false), ("🔥", 1, false)]);
+                v
+            },
             {
                 let mut v = message(7, 20, 3, t - 2 * h + m, text("Please do! Is it open source?"));
                 v["reply_to"] = reply(6, 20, "GPU text rendering gets my vote.");
@@ -763,10 +767,22 @@ impl Demo {
             }
             "addMessageReaction" | "removeMessageReaction" => {
                 let message_id = request["message_id"].as_i64().unwrap_or(0);
-                let reactions = if request["@type"] == "addMessageReaction" {
-                    vec![json!({"type": request["reaction_type"], "total_count": 1, "is_chosen": true})]
-                } else { Vec::new() };
-                let info = json!({"view_count": 0, "reactions": {"reactions": reactions}});
+                let Some(message) = state.history.iter_mut().find(|(id, _)| *id == chat_id)
+                    .and_then(|(_, messages)| messages.iter_mut().find(|m| m["id"] == message_id))
+                else { return (failure("Message not found"), vec![]) };
+                let info = &mut message["interaction_info"];
+                let mut reactions = info["reactions"]["reactions"].as_array().cloned().unwrap_or_default();
+                let adding = request["@type"] == "addMessageReaction";
+                if let Some(item) = reactions.iter_mut().find(|r| r["type"] == request["reaction_type"]) {
+                    if item["is_chosen"] != adding {
+                        item["total_count"] = json!(item["total_count"].as_i64().unwrap_or(0) + if adding { 1 } else { -1 });
+                        item["is_chosen"] = json!(adding);
+                    }
+                    reactions.retain(|r| r["total_count"] != 0);
+                } else if adding {
+                    reactions.push(json!({"type": request["reaction_type"], "total_count": 1, "is_chosen": true}));
+                }
+                info["reactions"] = json!({"can_get_added_reactions": chat_id == 20, "reactions": reactions});
                 (ok, vec![json!({"@type": "updateMessageInteractionInfo", "chat_id": chat_id, "message_id": message_id, "interaction_info": info})])
             }
             // -- settings ---------------------------------------------------

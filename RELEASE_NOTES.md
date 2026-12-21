@@ -1,40 +1,49 @@
-# Hotline 0.3.3
+# Hotline 0.3.4
 
-Reply to a specific passage, copy just the words you need and use native Mac
-menus throughout your conversations.
+See who read or reacted to a message, recognize photos in the chat list
+and choose when Hotline installs an update.
 
-## Quote part of a message
+## Message Info
 
-Drag across text in a message or media caption, then right-click the highlight.
+Right-click a message you sent and choose **Message Info**. On macOS 14.4
+and later, the menu also shows a summary before you open the details.
 
-- **Quote** puts the selected passage above the composer. Check it before
-  sending your reply. Hotline preserves the passage’s position, even if the
-  same words appear twice.
-- **Reply** responds to the entire message.
-- **Copy Selected Text** (⌘C) copies only the highlight. Press Escape to
-  clear the selection.
+- **Private chats** show whether the message was read and the time it was
+  opened when Telegram shares it.
+- **Groups** show who read the message and when, where available. Forum
+  topics use their own read markers. Channel posts show view counts.
+- **Reactions** show names, emoji and timestamps when available. Choose
+  **Show more reactions** to load the next page.
 
-Quotes work with text, attachments, stickers, voice notes and video notes,
-including in forum topics. Telegram’s permissions and quote length limit
-apply. Quoting a selection is unavailable in secret chats.
+Telegram limits reader and reaction lists by chat, message age and privacy
+settings. A sent message has reached Telegram. [Telegram does not report
+delivery to individual devices](https://telegram.org/faq#q-what-do-the-check-marks-mean).
 
-## Mac menus and reactions
+## Attachment previews
 
-- Messages, chat rows, chat headers and the photo viewer now use native
-  AppKit context menus. macOS controls their appearance, including Liquid
-  Glass on supported systems.
-- Quick reactions appear in a row on macOS 14 and later. Older Macs use a
-  submenu. Use **More Reactions** to open the full picker. Hotline keeps its
-  own menu available when reaction choices take longer to load.
-- Fixed a bug where a red heart could turn white on a selected reaction.
-- Reply and composer previews keep their inset background without the
-  colored stripe along the left edge.
+A small thumbnail now appears beside the caption in the chat list. A photo
+you send in a private chat gets up to two lines of caption without the
+extra “You” line or “Photo,” prefix.
 
-## Install or update
+Previews also support videos, GIFs, video notes, stickers and documents
+with thumbnails. Secret chats and spoiler media keep their images hidden
+in the chat list.
 
-Requires macOS 12 or later on Apple silicon. In Hotline, open **Settings →
-General → Check for updates**. For a fresh install, download
-`Hotline-0.3.3.dmg`, open it and drag Hotline into Applications. Quit the
-previous copy first if you’re replacing it.
+## You decide when to update
 
-[Changes since 0.3.2](https://github.com/rohanphw/hotline/compare/v0.3.2...v0.3.3)
+Starting with 0.3.4, automatic checks run shortly after launch and every
+30 minutes while Hotline is running. If a check is overdue when you return,
+Hotline catches up. A new version appears in a notification inside the app.
+
+- **Update** downloads and verifies the offered version, then installs it
+  and restarts Hotline. Finish any active call before updating.
+- **Later** hides that version’s notification for the rest of the session.
+  You can still install it from **Settings → General**.
+
+## Install 0.3.4
+
+Requires macOS 12 or later on Apple silicon. Use **Settings → General →
+Check for updates** in your current version. To install manually, quit
+Hotline, open `Hotline-0.3.4.dmg` and drag Hotline into Applications.
+
+[Full changelog from 0.3.3](https://github.com/rohanphw/hotline/compare/v0.3.3...v0.3.4)

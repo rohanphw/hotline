@@ -235,6 +235,26 @@ fn last_message_updates(chat: i64, message: &Value) -> Vec<Value> {
     ]
 }
 
+fn added_reactions(message: &Value, request: &Value, date: i64) -> Value {
+    let mut users = [3, 4, 5, 6, 9, 2, 7, 8].into_iter();
+    let mut rows = Vec::new();
+    for reaction in message["interaction_info"]["reactions"]["reactions"].as_array().into_iter().flatten() {
+        let count = reaction["total_count"].as_u64().unwrap_or(0) as usize;
+        let mine = (reaction["is_chosen"] == true).then_some(ME);
+        for id in mine.into_iter().chain(users.by_ref()).take(count) {
+            if request["reaction_type"].is_null() || request["reaction_type"] == reaction["type"] {
+                rows.push(json!({"@type": "addedReaction", "type": reaction["type"], "date": (date + 120 - id).min(now()),
+                    "sender_id": {"@type": "messageSenderUser", "user_id": id}}));
+            }
+        }
+    }
+    let offset = request["offset"].as_str().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0).min(rows.len());
+    let limit = request["limit"].as_u64().unwrap_or(100) as usize;
+    let end = offset.saturating_add(limit).min(rows.len());
+    let next = if end < rows.len() { end.to_string() } else { String::new() };
+    json!({"@type": "addedReactions", "total_count": rows.len(), "reactions": &rows[offset..end], "next_offset": next})
+}
+
 /// Answer `request` if it belongs to this area: (response, follow-up updates).
 pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
     let ok = json!({"@type": "ok"});
@@ -429,10 +449,27 @@ pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
             let updates = copies.iter().flat_map(|copy| last_message_updates(chat_id, copy)).collect();
             (json!({"@type": "messages", "total_count": copies.len(), "messages": copies}), updates)
         }
-        "getMessageProperties" => {
+        "getMessageProperties" | "getMessageReadDate" | "getMessageViewers" | "getMessageAddedReactions" => {
             let found = with_history(|history| messages_of(history, chat_id).and_then(|m| m.iter().find(|m| m["id"] == message_id).cloned()));
             let Some(found) = found else { return Some((failure("Message not found"), vec![])) };
             let outgoing = found["is_outgoing"] == true;
+            let can_get_read_date = outgoing && chat_id == 10 && message_id <= 9 * STEP;
+            let can_get_viewers = outgoing && chat_id == GROUP && message_id == 6 * STEP;
+            let date = found["date"].as_i64().unwrap_or(0);
+            match request["@type"].as_str()? {
+                "getMessageReadDate" if can_get_read_date => {
+                    return Some((json!({"@type": "messageReadDateRead", "read_date": date + 25}), vec![]));
+                }
+                "getMessageViewers" if can_get_viewers => {
+                    let viewers = [6, 5, 4, 3].map(|id: i64| json!({"@type": "messageViewer", "user_id": id, "view_date": date + id * 10}));
+                    return Some((json!({"@type": "messageViewers", "viewers": viewers}), vec![]));
+                }
+                "getMessageAddedReactions" if found["interaction_info"]["reactions"]["can_get_added_reactions"] == true => {
+                    return Some((added_reactions(&found, request, date), vec![]));
+                }
+                "getMessageProperties" => {}
+                _ => return Some((failure("Unavailable for this message"), vec![])),
+            }
             let kind = found["content"]["@type"].as_str().unwrap_or("");
             let service = !matches!(
                 kind,
@@ -443,6 +480,8 @@ pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
             (
                 json!({
                     "@type": "messageProperties",
+                    "can_get_read_date": can_get_read_date,
+                    "can_get_viewers": can_get_viewers,
                     "can_be_edited": outgoing && kind == "messageText",
                     "can_be_forwarded": !service,
                     "can_be_copied": true,
@@ -632,6 +671,27 @@ mod tests {
         );
         let (missing, _) = demo.handle(&json!({"@type": "forwardMessages", "chat_id": ME, "from_chat_id": GROUP, "message_ids": [777]}));
         assert_eq!(missing["@type"], "error");
+    }
+
+    #[test]
+    fn receipts_follow_message_permissions() {
+        let demo = Demo::new();
+        let get = |kind: &str, chat: i64, id: i64| demo.handle(&json!({"@type": kind, "chat_id": chat, "message_id": id * STEP})).0;
+        assert_eq!(get("getMessageProperties", 10, 9)["can_get_read_date"], true);
+        assert_eq!(get("getMessageReadDate", 10, 9)["@type"], "messageReadDateRead");
+        assert_eq!(get("getMessageReadDate", 10, 10)["@type"], "error");
+        assert_eq!(get("getMessageProperties", GROUP, 6)["can_get_viewers"], true);
+        assert_eq!(get("getMessageViewers", GROUP, 6)["viewers"][0]["user_id"], 6);
+        assert_eq!(get("getMessageViewers", GROUP, 5)["@type"], "error");
+        assert_eq!(get("getMessageAddedReactions", 10, 7)["@type"], "error");
+        assert_eq!(get("getMessageAddedReactions", GROUP, 6)["total_count"], 3);
+        let mut request = json!({"@type": "removeMessageReaction", "chat_id": GROUP, "message_id": 5 * STEP,
+            "reaction_type": {"@type": "reactionTypeEmoji", "emoji": "👍"}});
+        ask(&demo, request.clone());
+        request["@type"] = json!("getMessageAddedReactions");
+        let rows = ask(&demo, request).0;
+        assert_eq!(rows["total_count"], 2);
+        assert_eq!(rows["reactions"][0]["sender_id"]["user_id"], 7);
     }
 
     #[test]

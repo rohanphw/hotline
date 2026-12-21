@@ -30,9 +30,13 @@ engine and is signed with Developer ID and notarized by Apple.
 2. Open the disk image and drag Hotline into Applications.
 3. Launch Hotline and sign in with a QR code or your phone number.
 
-**Already using Hotline?** Open **Settings → General → Check for updates**.
-Automatic checks run shortly after launch and every four hours when enabled.
-Hotline checks the download checksum, signing identity, app identifier and
+**Already using Hotline?** With automatic checks enabled, Hotline checks
+GitHub shortly after launch and every 30 minutes while running. A new release
+appears in a toast. Choose **Update** to download, verify, install and restart,
+or **Later** to dismiss that version for this session. You can return to
+**Settings → General** to install it, check manually or turn off automatic checks.
+
+Hotline verifies the download checksum, signing identity, app identifier and
 version before installing. If you tried a local preview with the same version
 number, quit Hotline and replace the copy in Applications manually.
 
@@ -45,13 +49,17 @@ number, quit Hotline and replace the copy in Applications manually.
 - **Messages** — Reply, edit, forward to a chat or topic, vote in polls and
   comment on channel posts. Press ↑ in an empty composer to edit your last
   message. Hover over a timestamp for the full date and time.
+- **Message Info** — Right-click a sent message to see its status, read time,
+  group readers and reactions where Telegram makes them available. Channel
+  posts show view counts. Telegram does not provide per-device delivery receipts.
 - **Quote a passage** — Drag over text in a message or caption and right-click
   the highlight. Choose **Quote** to reply to that passage, **Reply** for the
   entire message or **Copy Selected Text** (⌘C) to copy just the selection.
   Check the quote above the composer before sending. Escape clears a selection.
 - **Attachments** — Drag files into a chat or use the paperclip. Review the
   destination, remove files or add a caption before sending. Right-click
-  failed messages or uploads to retry when Telegram allows it.
+  failed messages or uploads to retry when Telegram allows it. In the chat
+  list, a small thumbnail appears next to the caption when available.
 - **Bots** — Open the bot menu or type `/` to filter commands. Press Tab to
   complete a command. Bots can show reply keyboards and inline buttons.
 - **Stickers and reactions** — Search sticker sets and GIFs, play animated

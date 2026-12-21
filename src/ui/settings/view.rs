@@ -585,14 +585,18 @@ impl Hotline {
             ))
             .child(value_text(concat!("Version ", env!("CARGO_PKG_VERSION"))))
             .into_any_element();
+        let offered = self.offered_update().map(str::to_owned);
         let check = row()
             .child(titled("Software update", None))
             .child(pill(
                 "check-updates",
-                "Check for updates",
-                Pill::Neutral,
+                if offered.is_some() { "Update" } else { "Check for updates" },
+                if offered.is_some() { Pill::Accent } else { Pill::Neutral },
                 true,
-                cx.listener(|this, _, _, cx| this.check_for_updates(true, cx)),
+                cx.listener(move |this, _, _, cx| match &offered {
+                    Some(version) => this.install_update(version, cx),
+                    None => this.check_for_updates(true, cx),
+                }),
             ))
             .into_any_element();
 
@@ -603,8 +607,8 @@ impl Hotline {
                     version,
                     check,
                     self.toggle_row(
-                        "Update automatically",
-                        Some("Download and install new versions as they come out"),
+                        "Check for updates automatically",
+                        Some("Show a notification when a new version is available"),
                         Toggle::AutoUpdate,
                         cx,
                     ),

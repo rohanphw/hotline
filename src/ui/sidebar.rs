@@ -2,12 +2,12 @@
 
 use gpui::{
     AnyElement, Context, Div, ElementId, Focusable, FontWeight, MouseButton, MouseDownEvent, Rgba,
-    SharedString, Window, div, prelude::*, px, uniform_list,
+    ObjectFit, SharedString, Window, div, img, prelude::*, px, uniform_list,
 };
 
 use super::{Hotline, Menu, MenuTarget, auth::drag_strip, motion, native_menu, widgets::*};
 use crate::{
-    store::{ChatKind, Connection, ListKey, Sending, Status},
+    store::{ChatKind, Connection, Content, ListKey, Sending, Status},
     theme, util,
 };
 
@@ -451,6 +451,31 @@ impl Hotline {
 
         // Two lines of preview: sender on its own line in groups, else wrapped text.
         let line = || div().h(px(18.)).truncate();
+        let media_line = |text: SharedString, wrap: bool| {
+            let label = if wrap {
+                div().max_h(px(36.)).overflow_hidden().line_clamp(2).text_ellipsis()
+            } else {
+                line()
+            }.text_color(dim).child(text);
+            let Some(media) = &chat.preview_media else { return label };
+            let path = store.file_path_if_ready(media.thumbnail)
+                .or_else(|| store.file_path_if_ready(media.local_only))
+                .or_else(|| if media.mini.is_none() { store.file_path(media.thumbnail) } else { None });
+            let image = path.map(|path| img(std::path::PathBuf::from(path.as_ref())))
+                .or_else(|| media.mini.clone().map(img));
+            let square = div().flex_none().mt(px(1.)).size(px(16.)).rounded(px(3.)).overflow_hidden();
+            let square = if let Some(image) = image {
+                square.child(image.size_full().object_fit(ObjectFit::Cover))
+            } else {
+                let glyph = match chat.last.as_ref().map(|m| &m.content) {
+                    Some(Content::Video { .. } | Content::VideoNote { .. }) => ic::VIDEO,
+                    Some(Content::Document { .. }) => ic::FILE,
+                    _ => ic::IMAGE,
+                };
+                square.child(icon(glyph, 16., dim))
+            };
+            div().flex().items_start().gap(px(4.)).child(square).child(label.flex_1().min_w_0())
+        };
         let preview: Div = if let Some(typing) = store.typing_text(chat_id) {
             div().child(line().text_color(theme::ACCENT).child(typing))
         } else if !chat.draft.is_empty() && !active {
@@ -464,13 +489,13 @@ impl Hotline {
             } else {
                 format!("{}: {}", chat.preview_sender, chat.preview).into()
             };
-            div().child(line().child(topic)).child(line().text_color(dim).child(text))
+            div().child(line().child(topic)).child(media_line(text, false))
         } else if chat.preview_sender.is_empty() {
-            div().child(div().max_h(px(36.)).overflow_hidden().line_clamp(2).text_ellipsis().text_color(dim).child(chat.preview.clone()))
+            div().child(media_line(chat.preview.clone(), true))
         } else {
             div()
                 .child(line().child(chat.preview_sender.clone()))
-                .child(line().text_color(dim).child(chat.preview.clone()))
+                .child(media_line(chat.preview.clone(), false))
         };
 
         let unread = chat.unread > 0 || chat.marked_unread;

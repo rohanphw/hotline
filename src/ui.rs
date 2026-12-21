@@ -20,6 +20,8 @@ mod player;
 mod quote;
 mod selection;
 mod reactions;
+mod receipts;
+mod receipt_view;
 mod recorder;
 mod picker;
 mod keyboard;
@@ -372,6 +374,7 @@ pub struct Hotline {
     notice_seq: u64,
     menu: Option<Menu>,
     reactions: reactions::Choices,
+    receipts: receipts::State,
     viewer: Option<SharedString>,
     drop_hover: bool,
     attachments: Option<attachments::Preview>,
@@ -456,10 +459,14 @@ impl Hotline {
             InputEvent::Escape => this.dismiss(window, cx),
             InputEvent::UpWhenEmpty => this.edit_last_message(window, cx),
         }));
-        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+        let background_updates = !demo || crate::update::has_test_feed();
+        subscriptions.push(cx.observe_window_activation(window, move |this, window, cx| {
             this.window_active = window.is_window_active();
             motion::set_window_active(this.window_active);
-            if this.window_active { this.lock_activity(cx); }
+            if this.window_active {
+                this.lock_activity(cx);
+                if background_updates { this.check_updates_if_due(true, cx); }
+            }
             if this.window_active && !this.app_lock.locked {
                 this.store.mark_open_chat_read();
                 if let Some(chat_id) = this.store.open.as_ref().map(|o| o.chat_id) {
@@ -495,15 +502,15 @@ impl Hotline {
         let stories = stories::State::new(window, cx);
         let topics = topics::State::new(window, cx);
 
-        // Look for a new version shortly after launch, then every few hours.
-        if !demo || crate::update::has_test_feed() {
+        // Recheck the wall clock after sleep even if the window stays hidden.
+        if background_updates {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(4)).await;
                 loop {
-                    if this.update(cx, |this, cx| if this.prefs.auto_update { this.check_for_updates(false, cx) }).is_err() {
+                    if this.update(cx, |this, cx| this.check_updates_if_due(false, cx)).is_err() {
                         return;
                     }
-                    cx.background_executor().timer(Duration::from_secs(4 * 60 * 60)).await;
+                    cx.background_executor().timer(Duration::from_secs(60)).await;
                 }
             })
             .detach();
@@ -571,6 +578,7 @@ impl Hotline {
             notice_seq: 0,
             menu: None,
             reactions: reactions::Choices::default(),
+            receipts: receipts::State::default(),
             viewer: None,
             drop_hover: false,
             attachments: None,
@@ -715,6 +723,7 @@ impl Hotline {
             self.settings.open = false;
             self.settings.reset();
             self.picker.reset();
+            self.receipts = receipts::State::default();
             self.info.reset();
             self.manage.reset();
             self.create.reset();
@@ -927,7 +936,7 @@ impl Hotline {
             if back {
                 self.dismiss(window, cx);
             }
-        } else if self.attachments.is_some() || self.create.open || self.convo_overlay_open() || self.topics_overlay_open() {
+        } else if self.attachments.is_some() || self.create.open || self.receipts_open() || self.convo_overlay_open() || self.topics_overlay_open() {
             // A dialog is in front: the swipe is not for what is behind it.
         } else if self.settings.open {
             if back {
@@ -1704,6 +1713,8 @@ impl Hotline {
         } else if self.menu.take().is_some() {
             self.restore_popup_focus(window, cx);
             cx.notify();
+        } else if self.receipts_open() {
+            self.close_receipts(cx);
         } else if self.attachments.is_some() {
             self.cancel_attachments(cx);
         } else if self.secret_dismiss(cx) {
@@ -1864,6 +1875,9 @@ impl Render for Hotline {
         if self.attachments.as_ref().is_some_and(|p| !p.matches(&self.store, self.reply_to, self.reply_quote.as_ref())) {
             self.cancel_attachments(cx);
         }
+        if self.receipts.id != 0 && !self.receipts_open() {
+            self.receipts = receipts::State::default();
+        }
         self.sync_modal_focus(window, cx);
         // An id here would make GPUI track pressed state across the entire
         // window and refresh every cached region on mouse down and up.
@@ -1994,6 +2008,8 @@ impl Render for Hotline {
             .children(self.render_create(window, cx))
             .children(self.render_secret_sheet(cx))
             .children(self.render_attachments(window, cx))
+            .children(self.render_receipts(cx))
+            .children(self.render_update_toast(cx))
             .children(self.render_root_notice(window))
             .children(self.render_menu(window, cx))
             .child(self.regions.overlay_pulse(cx))

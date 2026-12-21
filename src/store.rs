@@ -268,6 +268,13 @@ pub enum Scope {
 }
 
 #[derive(Clone, Debug)]
+pub struct SidebarMedia {
+    pub thumbnail: i32,
+    pub local_only: i32,
+    pub mini: Option<Arc<gpui::Image>>,
+}
+
+#[derive(Clone, Debug)]
 pub struct Chat {
     pub id: i64,
     pub title: SharedString,
@@ -288,6 +295,7 @@ pub struct Chat {
     pub preview: SharedString,
     /// Sender prefix for the preview ("You", "Alice"), if it should be shown.
     pub preview_sender: SharedString,
+    pub preview_media: Option<SidebarMedia>,
     pub draft: RichText,
     /// The group's video chat (group call id), or 0 when there is none.
     pub video_chat: i32,
@@ -649,6 +657,7 @@ pub struct Reaction {
     pub kind: ReactionKind,
     pub count: i32,
     pub chosen: bool,
+    pub recent: Vec<Sender>,
 }
 
 /// Where a forwarded message came from, when it can be opened.
@@ -675,6 +684,7 @@ pub struct Message {
     pub forwarded_from: SharedString,
     pub forward_origin: Origin,
     pub reactions: Vec<Reaction>,
+    pub can_get_added_reactions: bool,
     pub views: i32,
     pub sending: Sending,
     pub can_resend: bool,
@@ -1698,7 +1708,7 @@ impl Store {
                 let chat_id = int(&update["chat_id"]);
                 let last = present(&update["last_message"])
                     .then(|| self.parse_message(&update["last_message"]));
-                self.set_last_message(chat_id, last);
+                self.set_last_message(chat_id, last, &update["last_message"]["content"]);
                 self.set_positions(chat_id, &update["positions"]);
             }
             "updateChatPosition" => {
@@ -1856,11 +1866,12 @@ impl Store {
                 self.with_open_message(update, |message| message.edited = edited);
             }
             "updateMessageInteractionInfo" => {
-                let (views, reactions, replies) = parse_interaction(&update["interaction_info"]);
+                let (views, reactions, replies, can_get_added_reactions) = parse_interaction(&update["interaction_info"]);
                 self.want_custom_emoji(&reactions);
                 self.with_open_message(update, |message| {
                     message.views = views;
                     message.reactions = reactions;
+                    message.can_get_added_reactions = can_get_added_reactions;
                     message.replies = replies;
                 });
             }
@@ -2067,18 +2078,23 @@ impl Store {
     fn with_open_message(&mut self, update: &Value, change: impl FnOnce(&mut Message)) {
         let chat_id = int(&update["chat_id"]);
         let message_id = int(&update["message_id"]);
-        if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == chat_id) {
-            if let Some(ix) = open.index_of(message_id) {
-                change(&mut open.messages[ix]);
-                // Height may have changed; have the list re-measure this row.
-                open.list.splice(ix..ix + 1, 1);
-            }
+        let last = self.chats.get_mut(&chat_id).and_then(|c| c.last.as_mut()).filter(|m| m.id == message_id);
+        let open = self.open.as_mut().filter(|o| o.chat_id == chat_id);
+        if let Some(open) = open && let Some(ix) = open.index_of(message_id) {
+            change(&mut open.messages[ix]);
+            // Height may have changed; have the list re-measure this row.
+            open.list.splice(ix..ix + 1, 1);
+            let Some(last) = last else { return };
+            *last = open.messages[ix].clone();
+        } else if let Some(last) = last {
+            // A spoiler can be added while the chat is closed.
+            change(last);
+        } else {
+            return;
         }
-        // Keep the sidebar preview in sync when the last message was edited.
-        if self.chats.get(&chat_id).and_then(|c| c.last.as_ref()).is_some_and(|m| m.id == message_id) {
-            if let Some(message) = self.find_message(message_id).cloned() {
-                self.set_last_message(chat_id, Some(message));
-            }
+        if present(&update["new_content"]) {
+            let last = self.chats.get_mut(&chat_id).and_then(|c| c.last.take());
+            self.set_last_message(chat_id, last, &update["new_content"]);
         }
     }
 
@@ -2227,6 +2243,7 @@ impl Store {
             last: None,
             preview: SharedString::default(),
             preview_sender: SharedString::default(),
+            preview_media: None,
             draft: parse_draft(&v["draft_message"]),
             video_chat: int(&v["video_chat"]["group_call_id"]) as i32,
             video_chat_live: boolean(&v["video_chat"]["has_participants"]),
@@ -2241,21 +2258,69 @@ impl Store {
         self.chats.insert(id, chat);
         if present(&v["last_message"]) {
             let last = self.parse_message(&v["last_message"]);
-            self.set_last_message(id, Some(last));
+            self.set_last_message(id, Some(last), &v["last_message"]["content"]);
         }
         self.set_positions(id, &v["positions"]);
     }
 
-    fn set_last_message(&mut self, chat_id: i64, last: Option<Message>) {
+    fn sidebar_media(&mut self, raw: &Value, content: &Content) -> Option<SidebarMedia> {
+        if boolean(&raw["has_spoiler"]) || boolean(&raw["is_secret"]) {
+            return None;
+        }
+        let mut local_only = 0;
+        let (thumbnail, mini) = match content {
+            Content::Photo { picture, .. } => {
+                local_only = picture.as_ref().map_or(0, |p| p.file);
+                let photo = &raw["photo"];
+                let small = photo["sizes"].as_array().into_iter().flatten()
+                    .filter(|s| (1..=160).contains(&int(&s["width"]).max(int(&s["height"]))))
+                    .min_by_key(|s| int(&s["width"]).max(int(&s["height"])));
+                let file = small.map_or(0, |s| self.file_id(&s["photo"]));
+                let mini = picture.as_ref().and_then(|p| p.mini.clone()).or_else(|| parse_mini(&photo["minithumbnail"]));
+                (if file == local_only { 0 } else { file }, mini)
+            }
+            Content::Video { thumb, .. } | Content::VideoNote { thumb, .. } => {
+                let media = match content {
+                    Content::VideoNote { .. } => &raw["video_note"],
+                    Content::Video { gif: true, .. } => &raw["animation"],
+                    _ => &raw["video"],
+                };
+                (thumb.as_ref().map_or(0, |p| p.file), thumb.as_ref().and_then(|p| p.mini.clone()).or_else(|| parse_mini(&media["minithumbnail"])))
+            }
+            Content::Sticker { picture, animated, .. } => {
+                if animated.is_none() {
+                    local_only = picture.as_ref().map_or(0, |p| p.file);
+                }
+                (self.thumbnail(&raw["sticker"]).map_or(0, |p| p.file), None)
+            }
+            Content::Document { .. } => {
+                let doc = &raw["document"];
+                let thumb = self.thumbnail(doc);
+                let mini = thumb.as_ref().and_then(|p| p.mini.clone()).or_else(|| parse_mini(&doc["minithumbnail"]));
+                if thumb.is_none() && mini.is_none() { return None; }
+                (thumb.map_or(0, |p| p.file), mini)
+            }
+            _ => return None,
+        };
+        Some(SidebarMedia { thumbnail, local_only, mini })
+    }
+
+    fn set_last_message(&mut self, chat_id: i64, last: Option<Message>, raw: &Value) {
+        let Some(chat) = self.chats.get(&chat_id) else { return };
+        let secret = matches!(chat.kind, ChatKind::Secret { .. });
+        let group = chat.is_group();
+        let channel = chat.is_channel();
+        let media = last.as_ref().filter(|_| !secret).and_then(|m| self.sidebar_media(raw, &m.content));
         let (preview, sender) = match &last {
             Some(message) => {
-                let chat = self.chats.get(&chat_id);
-                let show_sender = !message.is_service()
-                    && chat.is_some_and(|c| {
-                        (c.is_group() || message.outgoing) && !c.is_channel() && c.id != self.me
-                    });
+                let show_sender = !message.is_service() && (group || (message.outgoing && media.is_none())) && !channel && chat_id != self.me;
                 let sender = if show_sender { self.short_name(message.sender) } else { "".into() };
-                (preview_text(&message.content), sender)
+                let preview = match &message.content {
+                    Content::Photo { caption, .. } | Content::Video { caption, .. } | Content::Document { caption, .. }
+                        if media.is_some() && !caption.is_empty() => one_line(&caption.text),
+                    _ => preview_text(&message.content),
+                };
+                (preview, sender)
             }
             None => Default::default(),
         };
@@ -2263,6 +2328,7 @@ impl Store {
             chat.last = last;
             chat.preview = preview;
             chat.preview_sender = sender;
+            chat.preview_media = media;
         }
     }
 
@@ -2371,7 +2437,7 @@ impl Store {
 
     pub fn parse_message(&mut self, v: &Value) -> Message {
         self.note_markup(int(&v["chat_id"]), int(&v["id"]), &v["reply_markup"]);
-        let (views, reactions, replies) = parse_interaction(&v["interaction_info"]);
+        let (views, reactions, replies, can_get_added_reactions) = parse_interaction(&v["interaction_info"]);
         self.want_custom_emoji(&reactions);
         let reply = (st(&v["reply_to"]["@type"]) == "messageReplyToMessage").then(|| {
             let r = &v["reply_to"];
@@ -2428,6 +2494,7 @@ impl Store {
             forwarded_from,
             forward_origin,
             reactions,
+            can_get_added_reactions,
             views,
             sending,
             can_resend: outgoing
@@ -2899,7 +2966,7 @@ pub fn parse_draft(v: &Value) -> RichText {
     RichText::parse(&content["text"])
 }
 
-fn parse_interaction(v: &Value) -> (i32, Vec<Reaction>, Option<i32>) {
+fn parse_interaction(v: &Value) -> (i32, Vec<Reaction>, Option<i32>, bool) {
     let reactions = v["reactions"]["reactions"]
         .as_array()
         .into_iter()
@@ -2907,11 +2974,15 @@ fn parse_interaction(v: &Value) -> (i32, Vec<Reaction>, Option<i32>) {
         .filter_map(|r| {
             let kind = ReactionKind::parse(&r["type"])?;
             let count = int(&r["total_count"]) as i32;
-            (count > 0).then(|| Reaction { kind, count, chosen: boolean(&r["is_chosen"]) })
+            (count > 0).then(|| Reaction {
+                kind, count, chosen: boolean(&r["is_chosen"]),
+                recent: r["recent_sender_ids"].as_array().into_iter().flatten().map(Sender::parse)
+                    .filter(|sender| !matches!(sender, Sender::User(0) | Sender::Chat(0))).collect(),
+            })
         })
         .collect();
     let replies = present(&v["reply_info"]).then(|| int(&v["reply_info"]["reply_count"]) as i32);
-    (int(&v["view_count"]) as i32, reactions, replies)
+    (int(&v["view_count"]) as i32, reactions, replies, boolean(&v["reactions"]["can_get_added_reactions"]))
 }
 
 /// Loudness outline of a voice message: base64 of 5-bit values.
@@ -3570,6 +3641,25 @@ mod tests {
     }
 
     #[test]
+    fn reaction_visibility_follows_interaction_info() {
+        let mut store = store();
+        store.open_chat(5);
+        let mut update = incoming(10, 5, 0);
+        let info = json!({"reactions": {"can_get_added_reactions": true, "reactions": [{
+            "type": {"@type": "reactionTypeEmoji", "emoji": "👍"}, "total_count": 4,
+            "recent_sender_ids": [{"@type": "messageSenderUser", "user_id": 7}, {"@type": "messageSenderChat", "chat_id": -9}],
+        }]}});
+        update["message"]["interaction_info"] = info.clone();
+        apply(&mut store, update);
+        assert!(store.find_message(10).unwrap().can_get_added_reactions);
+        assert_eq!(store.find_message(10).unwrap().reactions[0].recent, vec![Sender::User(7), Sender::Chat(-9)]);
+        for value in [Value::Null, info] {
+            apply(&mut store, json!({"@type": "updateMessageInteractionInfo", "chat_id": 5, "message_id": 10, "interaction_info": value}));
+            assert_eq!(store.find_message(10).unwrap().can_get_added_reactions, !value.is_null());
+        }
+    }
+
+    #[test]
     fn pin_state_follows_updates() {
         let mut store = store();
         store.open_chat(5);
@@ -3629,6 +3719,49 @@ mod tests {
             {"@type": "chatMemberStatusMember"}}}));
         let manages = |key: i64| store.groups[&key].manage_video_chats;
         assert!(manages(-8) && !manages(-9) && manages(10) && !manages(11));
+    }
+
+    #[test]
+    fn sidebar_photo_uses_small_size_and_hides_spoilers_on_edit() {
+        let mut store = store();
+        let mut photo = json!({"@type": "messagePhoto", "caption": {"text": "a\nb"}, "photo": {"sizes": [
+            {"width": 80, "height": 60, "photo": {"id": 11}},
+            {"width": 800, "height": 600, "photo": {"id": 12}},
+        ]}});
+        store.apply_new_chat(&json!({"id": 5, "type": {"@type": "chatTypePrivate", "user_id": 5},
+            "last_message": {"chat_id": 5, "id": 10, "is_outgoing": true, "content": photo}}));
+        let chat = &store.chats[&5];
+        assert!(chat.preview_sender.is_empty());
+        assert_eq!(chat.preview.as_ref(), "a b");
+        let media = chat.preview_media.as_ref().unwrap();
+        assert_eq!((media.thumbnail, media.local_only), (11, 12));
+        assert_eq!(preview_text(&chat.last.as_ref().unwrap().content).as_ref(), "Photo, a b");
+        photo["has_spoiler"] = json!(true);
+        apply(&mut store, json!({"@type": "updateMessageContent", "chat_id": 5, "message_id": 10, "new_content": photo}));
+        assert!(store.chats[&5].preview_media.is_none());
+        photo["has_spoiler"] = json!(false);
+        photo["is_secret"] = json!(true);
+        apply(&mut store, json!({"@type": "updateMessageContent", "chat_id": 5, "message_id": 10, "new_content": photo}));
+        assert!(store.chats[&5].preview_media.is_none());
+    }
+
+    #[test]
+    fn sidebar_uses_only_thumbnails_for_downloads() {
+        let mut store = store();
+        let thumb = json!({"width": 64, "height": 64, "format": {"@type": "thumbnailFormatJpeg"}, "file": {"id": 15}});
+        for raw in [
+            json!({"@type": "messageVideo", "video": {"thumbnail": thumb}}),
+            json!({"@type": "messageAnimation", "animation": {"thumbnail": thumb}}),
+            json!({"@type": "messageVideoNote", "video_note": {"length": 64, "thumbnail": thumb}}),
+            json!({"@type": "messageSticker", "sticker": {"thumbnail": thumb}}),
+            json!({"@type": "messageDocument", "document": {"thumbnail": thumb}}),
+        ] {
+            let content = store.parse_content(&raw);
+            assert_eq!(store.sidebar_media(&raw, &content).unwrap().thumbnail, 15);
+        }
+        let raw = json!({"@type": "messagePhoto", "photo": {"sizes": [{"width": 80, "height": 60, "photo": {"id": 12}}]}});
+        let content = store.parse_content(&raw);
+        assert_eq!(store.sidebar_media(&raw, &content).unwrap().thumbnail, 0);
     }
 
     #[test]

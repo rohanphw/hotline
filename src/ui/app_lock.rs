@@ -112,6 +112,7 @@ impl Hotline {
         self.selection = None;
         self.open_when_ready.clear();
         self.menu = None;
+        self.receipts = Default::default();
         self.notice = None;
         self.stop_playback(cx);
         self.pause_for_lock(cx);
