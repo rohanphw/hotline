@@ -45,6 +45,10 @@ number, quit Hotline and replace the copy in Applications manually.
 - **Messages** — Reply, edit, forward to a chat or topic, vote in polls and
   comment on channel posts. Press ↑ in an empty composer to edit your last
   message. Hover over a timestamp for the full date and time.
+- **Quote a passage** — Drag over text in a message or caption and right-click
+  the highlight. Choose **Quote** to reply to that passage, **Reply** for the
+  entire message or **Copy Selected Text** (⌘C) to copy just the selection.
+  Check the quote above the composer before sending. Escape clears a selection.
 - **Attachments** — Drag files into a chat or use the paperclip. Review the
   destination, remove files or add a caption before sending. Right-click
   failed messages or uploads to retry when Telegram allows it.

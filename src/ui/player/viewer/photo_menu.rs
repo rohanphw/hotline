@@ -4,13 +4,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gpui::{ClipboardItem, Context, Image, ImageFormat, MouseButton, Pixels, Point, anchored, div, prelude::*, px};
+use gpui::{ClipboardItem, Context, Image, ImageFormat, MouseButton, Pixels, Point, Window, anchored, div, prelude::*, px};
 
 use super::{Hotline, subject};
 use crate::{
     store::{ChatKind, Content, Store},
     theme,
-    ui::{chat::menu_item, widgets::ic},
+    ui::{chat::menu_item, native_menu, widgets::ic},
 };
 
 fn clipboard_image(path: &Path, subject_only: bool) -> Result<Image, &'static str> {
@@ -91,11 +91,58 @@ impl Hotline {
         false
     }
 
+    fn photo_menu_items(&self, chat: i64, id: i64) -> impl Iterator<Item = (&'static str, &'static str, &'static str, &'static str)> {
+        let path = exportable_photo(&self.store, chat, id);
+        let sticker = path.as_ref().is_some_and(|p| self.can_send_photo_sticker(chat, id, p));
+        [
+            ("save-photo", "Save As…", "square.and.arrow.down", ic::DOWNLOAD, path.is_some()),
+            ("show-message", "Show Message", "bubble.left", ic::COMMENT, true),
+            ("copy-media", "Copy Media", "doc.on.doc", ic::COPY, path.is_some()),
+            ("copy-subject", "Copy Subject", "person.crop.rectangle", ic::USER, path.is_some() && subject::available()),
+            ("send-sticker", "Send as Sticker", "paperplane", ic::SEND, sticker),
+        ].into_iter().filter_map(|(key, title, symbol, icon, visible)| visible.then_some((key, title, symbol, icon)))
+    }
+
+    pub(super) fn open_photo_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = &self.player.view else { return };
+        let (chat, id) = (view.chat_id, view.message_id);
+        let items = self.photo_menu_items(chat, id).map(|(key, title, symbol, _)| {
+            let item = native_menu::Item::new(key, title, symbol);
+            if key == "copy-media" { item.shortcut("c") } else { item }
+        }).collect();
+        if !native_menu::popup(window, cx, items, move |this, key, window, cx| {
+            this.photo_menu_action(chat, id, key, window, cx);
+        }) && let Some(view) = self.player.view.as_mut() {
+            view.photo_menu = Some(position);
+            cx.notify();
+        }
+    }
+
+    fn photo_menu_action(&mut self, chat: i64, id: i64, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.player.view.as_ref().is_some_and(|v| (v.chat_id, v.message_id) == (chat, id)) {
+            return;
+        }
+        self.dismiss_photo_menu(cx);
+        if key == "show-message" {
+            self.close_media_viewer(window, cx);
+            self.jump_in_open(id, cx);
+            return;
+        }
+        let Some(path) = exportable_photo(&self.store, chat, id) else { return };
+        match key {
+            "save-photo" => self.save_photo_as(path, chat, id, cx),
+            "send-sticker" => {
+                self.close_media_viewer(window, cx);
+                self.send_photo_as_sticker(path, chat, id, window, cx);
+            }
+            "copy-media" | "copy-subject" => self.copy_photo(path, key == "copy-subject", cx),
+            _ => {}
+        }
+    }
+
     pub(super) fn render_photo_menu(&self, position: Point<Pixels>, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let view = self.player.view.as_ref()?;
         let (chat, id) = (view.chat_id, view.message_id);
-        let path = exportable_photo(&self.store, chat, id);
-        let sticker = path.as_ref().is_some_and(|p| self.can_send_photo_sticker(chat, id, p));
         let mut panel = div()
             .id("photo-menu")
             .occlude()
@@ -109,33 +156,10 @@ impl Hotline {
             .flex()
             .flex_col()
             .cursor_default();
-        for (key, icon, label, visible) in [
-            ("save-photo", ic::DOWNLOAD, "Save As…", path.is_some()),
-            ("show-message", ic::COMMENT, "Show Message", true),
-            ("copy-media", ic::COPY, "Copy Media", path.is_some()),
-            ("copy-subject", ic::USER, "Copy Subject", path.is_some() && subject::available()),
-            ("send-sticker", ic::SEND, "Send as Sticker", sticker),
-        ] {
-            if !visible {
-                continue;
-            }
-            panel = panel.child(menu_item(key, icon, label, false).on_click(cx.listener(move |this, _, window, cx| {
+        for (key, title, _, icon) in self.photo_menu_items(chat, id) {
+            panel = panel.child(menu_item(key, icon, title, false).on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
-                this.dismiss_photo_menu(cx);
-                if key == "show-message" {
-                    this.close_media_viewer(window, cx);
-                    this.jump_in_open(id, cx);
-                    return;
-                }
-                let Some(path) = exportable_photo(&this.store, chat, id) else { return };
-                match key {
-                    "save-photo" => this.save_photo_as(path, chat, id, cx),
-                    "send-sticker" => {
-                        this.close_media_viewer(window, cx);
-                        this.send_photo_as_sticker(path, chat, id, window, cx);
-                    }
-                    _ => this.copy_photo(path, key == "copy-subject", cx),
-                }
+                this.photo_menu_action(chat, id, key, window, cx);
             })));
         }
         Some(

@@ -494,7 +494,7 @@ impl Hotline {
     /// Send into the open conversation, as a reply if one is being written.
     fn picker_send(&mut self, mut request: Value, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(reply) = self.reply_to.take() {
-            request["reply_to"] = json!({"@type": "inputMessageReplyToMessage", "message_id": reply});
+            request["reply_to"] = super::reply_target(reply, self.reply_quote.take().as_ref());
         }
         self.convo_decorate_send(&mut request);
         self.request_logged(request, cx);

@@ -5,13 +5,51 @@ use gpui::{
     SharedString, Window, div, prelude::*, px, uniform_list,
 };
 
-use super::{Hotline, Menu, MenuTarget, auth::drag_strip, motion, widgets::*};
+use super::{Hotline, Menu, MenuTarget, auth::drag_strip, motion, native_menu, widgets::*};
 use crate::{
     store::{ChatKind, Connection, ListKey, Sending, Status},
     theme, util,
 };
 
 impl Hotline {
+    pub(super) fn chat_menu_items(&self, id: i64) -> Option<impl Iterator<Item = (&'static str, &'static str, &'static str, &'static str)>> {
+        let chat = self.store.chats.get(&id)?;
+        let pinned = chat.is_pinned(self.list_key);
+        let muted = self.store.is_muted(chat);
+        let unread = chat.unread > 0 || chat.marked_unread;
+        let archived = self.list_key == ListKey::Archive;
+        Some([
+            ("info", "View Info", "info.circle", ic::INFO),
+            ("pin", if pinned { "Unpin" } else { "Pin" }, if pinned { "pin.slash" } else { "pin" }, ic::PIN),
+            ("mute", if muted { "Unmute" } else { "Mute" }, if muted { "bell" } else { "bell.slash" }, ic::MUTE),
+            ("read", if unread { "Mark as Read" } else { "Mark as Unread" }, if unread { "envelope.open" } else { "envelope" }, ic::UNREAD),
+            ("archive", if archived { "Unarchive" } else { "Archive" }, if archived { "tray.and.arrow.up" } else { "archivebox" }, ic::ARCHIVE),
+        ].into_iter())
+    }
+
+    pub(super) fn open_chat_menu(&mut self, id: i64, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(items) = self.chat_menu_items(id) else { return };
+        let items = items.map(|(key, title, symbol, _)| native_menu::Item::new(key, title, symbol)).collect();
+        if !native_menu::popup(window, cx, items, move |this, key, window, cx| {
+            this.chat_menu_action(id, key, window, cx);
+        }) {
+            self.menu = Some(Menu { position: event.position, target: MenuTarget::Chat(id) });
+            cx.notify();
+        }
+    }
+
+    pub(super) fn chat_menu_action(&mut self, id: i64, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        match key {
+            "info" => self.open_info(id, window, cx),
+            "pin" => self.toggle_pin(id, cx),
+            "mute" => self.toggle_mute(id, cx),
+            "read" => self.toggle_read(id, cx),
+            "archive" => self.toggle_archive(id, cx),
+            _ => {}
+        }
+    }
+
     pub(super) fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // The shell owns the panel look: whatever fills the list slot (chats or
         // the settings menu) is drawn on the same floating card.
@@ -513,9 +551,8 @@ impl Hotline {
         .on_click(cx.listener(move |this, _, window, cx| this.select_chat(chat_id, window, cx)))
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                this.menu = Some(Menu { position: event.position, target: MenuTarget::Chat(chat_id) });
-                cx.notify();
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                this.open_chat_menu(chat_id, event, window, cx);
             }),
         )
         .into_any_element()

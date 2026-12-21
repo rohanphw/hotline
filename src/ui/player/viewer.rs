@@ -638,12 +638,9 @@ impl Hotline {
                     .justify_center()
                     .child(stage)
                     .when(!is_video, |stage| {
-                        stage.on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                        stage.on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            if let Some(view) = this.player.view.as_mut() {
-                                view.photo_menu = Some(event.position);
-                                cx.notify();
-                            }
+                            this.open_photo_menu(event.position, window, cx);
                         }))
                     })
                     // A click on a video plays or pauses it; on a photo it

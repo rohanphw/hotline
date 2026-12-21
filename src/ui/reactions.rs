@@ -70,7 +70,26 @@ impl Hotline {
             && self.store.find_message(id).is_some_and(|m| m.chat_id == chat)
     }
 
-    pub(super) fn load_reactions(&mut self, id: i64, cx: &mut Context<Self>) {
+    pub(super) fn quick_reactions(&self, chat: i64, id: i64) -> impl Future<Output = Option<Vec<(&'static str, SharedString)>>> + use<> {
+        let allowed = self.store.find_message(id).is_some_and(|m| m.sending == Sending::Sent)
+            && self.store.chats.get(&chat).is_some_and(|c| self.secret_allows(c.kind, secret::Feature::React));
+        let answer = allowed.then(|| self.store.td.request(available(chat, id)));
+        let premium = self.premium() || self.demo;
+        async move {
+            let Some(answer) = answer else { return Some(Vec::new()) };
+            let choices = Choices::parse(&answer.await.ok()?, premium);
+            let has_custom = choices.allow_custom || choices.items.iter().any(|k| matches!(k, Kind::Custom(_)));
+            let mut emoji = choices.items.into_iter().filter_map(|kind| match kind {
+                Kind::Emoji(text) => Some(text),
+                _ => None,
+            });
+            let quick: Vec<_> = ["r0", "r1", "r2", "r3", "r4", "r5"].into_iter().zip(&mut emoji).collect();
+            // A custom-only picker needs the existing animated grid.
+            if quick.is_empty() && has_custom { None } else { Some(quick) }
+        }
+    }
+
+    pub(super) fn load_reactions(&mut self, id: i64, expanded: bool, cx: &mut Context<Self>) {
         self.reactions = Choices::default();
         let Some(message) = self.store.find_message(id).filter(|m| m.sending == Sending::Sent) else { return };
         let chat = message.chat_id;
@@ -87,6 +106,7 @@ impl Hotline {
                 }
                 let mut choices = Choices::parse(&answer, this.premium() || this.demo);
                 choices.target = Some((chat, id));
+                choices.expanded = expanded;
                 for kind in &choices.items {
                     if let Kind::Custom(id) = kind {
                         this.store.want_emoji_id(*id);
