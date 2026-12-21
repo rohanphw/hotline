@@ -1598,6 +1598,14 @@ mod tests {
     }
 
     #[test]
+    fn finder_files_take_priority_over_their_text_paths() {
+        let mut item = ClipboardItem::new_string("/tmp/example.pdf".into());
+        let paths = gpui::ExternalPaths(vec![std::path::PathBuf::from("/tmp/example.pdf")].into());
+        item.entries.insert(0, ClipboardEntry::ExternalPaths(paths));
+        assert!(has_files(&item));
+    }
+
+    #[test]
     fn pasted_text_stays_text_and_bare_images_are_files() {
         assert!(!has_files(&ClipboardItem::new_string("hello".into())));
         let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]);
