@@ -1,7 +1,7 @@
 //! Embedded icon set (24px grid, 2px rounded strokes). Rendered as masks and
 //! tinted with the element's text color.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, io::Cursor, sync::LazyLock};
 
 use gpui::{AssetSource, SharedString};
 
@@ -104,10 +104,30 @@ fn icon(name: &str) -> Option<&'static str> {
     })
 }
 
+static LOGO: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let mut logo = image::load_from_memory(include_bytes!("../assets/logo.png"))
+        .expect("embedded logo PNG")
+        .into_rgba8();
+    // Undo the black matte so antialiased edges blend into the window.
+    for pixel in logo.pixels_mut() {
+        let [r, g, b, _] = pixel.0;
+        let alpha = r.max(g).max(b);
+        if alpha <= 4 {
+            pixel.0 = [0; 4];
+        } else {
+            let unpremultiply = |c: u8| (u16::from(c) * 255 / u16::from(alpha)) as u8;
+            pixel.0 = [unpremultiply(r), unpremultiply(g), unpremultiply(b), alpha];
+        }
+    }
+    let mut png = Cursor::new(Vec::new());
+    logo.write_to(&mut png, image::ImageFormat::Png).expect("encode transparent logo");
+    png.into_inner()
+});
+
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
         if path == "images/logo.png" {
-            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/logo.png"))));
+            return Ok(Some(Cow::Borrowed(LOGO.as_slice())));
         }
         let name = path.strip_prefix("icons/").and_then(|p| p.strip_suffix(".svg"));
         Ok(name.and_then(icon).map(|svg| Cow::Borrowed(svg.as_bytes())))
@@ -116,4 +136,18 @@ impl AssetSource for Assets {
     fn list(&self, _path: &str) -> anyhow::Result<Vec<SharedString>> {
         Ok(Vec::new())
     }
+}
+
+#[test]
+fn in_app_logo_has_transparent_background_and_clean_edges() {
+    let bytes = Assets.load("images/logo.png").unwrap().unwrap();
+    let logo = image::load_from_memory(&bytes).unwrap().into_rgba8();
+    for x in [0, logo.width() - 1] {
+        for y in [0, logo.height() - 1] {
+            assert_eq!(logo.get_pixel(x, y)[3], 0);
+        }
+    }
+    assert!(logo.pixels().any(|p| p.0 == [255; 4]));
+    assert!(logo.pixels().any(|p| matches!(p.0, [255, 255, 255, 32..=223])));
+    assert!(logo.pixels().any(|p| matches!(p.0, [255, 0..=64, 0..=64, 128..=255])));
 }

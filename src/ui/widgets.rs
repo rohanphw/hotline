@@ -145,10 +145,9 @@ pub fn name_badges(premium: bool, verified: bool, size: f32) -> impl IntoIterato
     verified.into_iter().chain(premium)
 }
 
-/// Circular icon button with a hover background.
-/// The app's logo as a rounded tile.
+/// The app's logo on the sign-in and empty chat screens.
 pub fn logo(size: f32) -> gpui::Img {
-    gpui::img("images/logo.png").size(px(size)).flex_none().rounded(px((size * 0.3).round())).border_1().border_color(theme::EDGE)
+    gpui::img("images/logo.png").size(px(size)).flex_none()
 }
 
 /// GPUI turns Enter and Space into clicks on a focused button.
