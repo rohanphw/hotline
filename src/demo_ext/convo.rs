@@ -48,9 +48,25 @@ fn failure(message: &str) -> Value {
 }
 
 pub(super) fn matches_query(message: &Value, query: &str) -> bool {
-    query.is_empty() || ["text", "caption"].iter().any(|field| {
-        message["content"][*field]["text"].as_str().is_some_and(|s| s.to_lowercase().contains(query))
-    })
+    if query.is_empty() {
+        return true;
+    }
+    let query = query.to_lowercase();
+    let content = &message["content"];
+    let fields = [
+        content["text"]["text"].as_str(),
+        content["caption"]["text"].as_str(),
+        content["document"]["file_name"].as_str(),
+        content["audio"]["title"].as_str(),
+        content["audio"]["performer"].as_str(),
+        content["audio"]["file_name"].as_str(),
+        content["video"]["file_name"].as_str(),
+        content["link_preview"]["title"].as_str(),
+        content["link_preview"]["url"].as_str(),
+        content["voice_note"]["speech_recognition_result"]["text"].as_str(),
+        content["poll"]["question"]["text"].as_str(),
+    ];
+    fields.into_iter().flatten().any(|text| text.to_lowercase().contains(&query))
 }
 
 fn text(body: &str) -> Value {
@@ -370,21 +386,11 @@ pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
             (json!({"@type": "chatAdministrators", "administrators": administrators}), vec![])
         }
 
-        // -- pinned messages and mentions ---------------------------------
+        // -- pinned messages, mentions, and shared media ------------------
         "searchChatMessages" => {
-            let query = request["query"].as_str().unwrap_or_default().to_lowercase();
-            let flag = match request["filter"]["@type"].as_str().unwrap_or("") {
-                "searchMessagesFilterPinned" => "is_pinned",
-                "searchMessagesFilterUnreadMention" => "contains_unread_mention",
-                "" if !query.is_empty() => "",
-                _ => return None,
-            };
-            let found: Vec<Value> = with_history(|history| {
-                messages_of(history, chat_id)
-                    .map(|messages| messages.iter().rev().filter(|m| (flag.is_empty() || m[flag] == true) && matches_query(m, &query)).cloned().collect())
-                    .unwrap_or_default()
-            });
-            (json!({"@type": "foundChatMessages", "total_count": found.len(), "messages": found, "next_from_message_id": 0}), vec![])
+            let messages = with_history(|history| messages_of(history, chat_id).cloned().unwrap_or_default());
+            let Some(found) = super::search::search_chat(&messages, request) else { return None };
+            (found, vec![])
         }
         "pinChatMessage" | "unpinChatMessage" => {
             let pin = request["@type"] == "pinChatMessage";

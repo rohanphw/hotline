@@ -5,7 +5,7 @@
 use crate::theme::px;
 use gpui::{
     AnyElement, Context, Div, ElementId, Focusable, FontWeight, MouseButton, MouseDownEvent, Rgba, SharedString, Stateful, Window,
-    div, prelude::*,
+    anchored, deferred, div, prelude::*,
 };
 
 use super::{BottomBar, Gone, logic};
@@ -415,17 +415,23 @@ impl Hotline {
 
     pub(in crate::ui) fn render_find_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let results = self.convo.find_results.as_ref()?;
-        let label = if results.loading {
-            "Searching…".to_owned()
-        } else if results.failed {
-            "Enter to retry".to_owned()
-        } else if results.query.is_empty() {
-            String::new()
-        } else if results.ids.is_empty() {
-            "No matches".to_owned()
-        } else {
-            format!("{} of {}", results.current + 1, results.total)
+        let active = super::find::searching(&results.query, results.sender, results.content);
+        let day_text = results.day.map(|(start, _)| util::day_label(start as i64)).unwrap_or_default();
+        let label = match super::find::find_status(results.loading, results.failed, active, results.day_empty, results.ids.is_empty(), results.current, results.total) {
+            super::find::FindStatus::Searching => "Searching…".to_owned(),
+            super::find::FindStatus::Retry => "Enter to retry".to_owned(),
+            super::find::FindStatus::NoMessages => "No messages".to_owned(),
+            super::find::FindStatus::NoMatches => "No matches".to_owned(),
+            super::find::FindStatus::Count { shown, total } => {
+                let more = results.day.is_some() && results.next != 0;
+                if more { format!("{shown} of {total}+") } else { format!("{shown} of {total}") }
+            }
+            super::find::FindStatus::Idle => day_text.clone(),
         };
+        let sender_name = results.sender_name.clone();
+        let content = results.content;
+        let has_day = results.day.is_some();
+        let panel = self.convo.find_panel;
         let arrow = |older: bool, cx: &mut Context<Self>| {
             let (name, path) = if older {
                 ("find-older", "icons/chevron-up.svg")
@@ -446,23 +452,126 @@ impl Hotline {
                     .child(icon(path, 15., theme::TEXT_FAINT)).into_any_element()
             }
         };
+        let filtered = !sender_name.is_empty() || content != super::find::ContentFilter::Any || has_day;
+        let chip = |id: &'static str, text: SharedString, clear: fn(&mut Hotline, &mut Context<Hotline>)| {
+            div().id(id).h(px(22.)).min_w_0().max_w(px(160.)).flex_1().px(px(8.)).rounded_full()
+                .flex().items_center().gap(px(4.))
+                .bg(theme::ACCENT_SOFT).text_color(theme::ACCENT).text_size(px(12.)).cursor_pointer()
+                .hover(|s| s.opacity(0.8))
+                .child(div().min_w_0().flex_1().truncate().child(text))
+                .child(icon(ic::CLOSE, 10., theme::ACCENT))
+                .on_click(cx.listener(move |this, _, _, cx| clear(this, cx)))
+                .into_any_element()
+        };
+        let tool = |id: &'static str, path: &'static str, on: bool, panel: super::FindPanel| {
+            div().id(id).size(px(26.)).flex_none().rounded_full().flex().items_center().justify_center().cursor_pointer()
+                .when(on, |b| b.bg(theme::ACCENT_SOFT))
+                .hover(|s| s.bg(theme::hexa(0xffffff, 0.08)))
+                .child(icon(path, 14., if on { theme::ACCENT } else { theme::TEXT_DIM }))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.toggle_find_panel(panel, event.position, window, cx);
+                }))
+                .into_any_element()
+        };
+        let count = if has_day && !active && !results.day_empty && !results.loading && !results.failed { String::new() } else { label };
         let field = div()
             .flex().items_center().flex_1().min_w_0().h(px(32.))
             .rounded_full().bg(theme::FIELD).pl(px(12.)).pr(px(10.)).gap(px(8.))
             .child(icon(ic::SEARCH, 15., theme::TEXT_DIM))
             .child(div().flex_1().min_w_0().child(self.convo.find_input.clone()))
-            .child(div().flex_none().text_color(theme::TEXT_DIM).text_size(px(12.)).child(label))
+            .when(!count.is_empty(), |row| {
+                row.child(div().flex_none().text_color(theme::TEXT_DIM).text_size(px(12.)).child(count))
+            })
             .capture_action(cx.listener(|this, _: &crate::input::Newline, _, cx| {
                 cx.stop_propagation();
                 this.step_find(false, cx);
             }));
-        Some(div().flex().items_center().flex_none().h(px(super::FIND_HEIGHT)).px(px(12.)).pb(px(6.)).gap(px(3.))
-            .child(field)
-            .child(arrow(true, cx))
-            .child(arrow(false, cx))
-            .child(icon_button("find-close", ic::CLOSE, 28.)
-                .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))))
+        let filters = filtered.then(|| {
+            div().flex().items_center().w_full().min_w_0().h(px(super::FIND_FILTERS)).px(px(12.)).pb(px(4.)).gap(px(4.)).overflow_hidden()
+                .when(!sender_name.is_empty(), |row| row.child(chip("find-sender-chip", sender_name.clone(), Hotline::clear_find_sender)))
+                .when(content != super::find::ContentFilter::Any, |row| {
+                    row.child(chip("find-content-chip", content.label().into(), Hotline::clear_find_content))
+                })
+                .when(has_day, |row| row.child(chip("find-day-chip", day_text.into(), Hotline::clear_find_day)))
+        });
+        Some(div().flex().flex_col().flex_none().w_full()
+            .child(div().flex().items_center().flex_none().h(px(super::FIND_HEIGHT)).px(px(12.)).pb(px(6.)).gap(px(3.))
+                .child(field)
+                .child(tool("find-sender", ic::USER, results.sender.is_some() || panel == super::FindPanel::Sender, super::FindPanel::Sender))
+                .child(tool("find-content", ic::IMAGE, content != super::find::ContentFilter::Any || panel == super::FindPanel::Content, super::FindPanel::Content))
+                .child(tool("find-date", ic::CLOCK, has_day || panel == super::FindPanel::Date, super::FindPanel::Date))
+                .child(arrow(true, cx))
+                .child(arrow(false, cx))
+                .child(icon_button("find-close", ic::CLOSE, 28.)
+                    .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx)))))
+            .children(filters)
+            .children(self.render_find_panel(cx))
             .into_any_element())
+    }
+
+    fn render_find_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.convo.find_panel == super::FindPanel::Closed {
+            return None;
+        }
+        let card = div().occlude()
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.close_find(window, cx)))
+            .rounded(px(theme::RADIUS_MENU)).bg(theme::RAISED).border_1().border_color(theme::EDGE).shadow_lg().p(px(4.));
+        let body = match self.convo.find_panel {
+            super::FindPanel::Closed => return None,
+            super::FindPanel::Sender => {
+                let rows = self.convo.find_senders.iter().enumerate().map(|(ix, person)| {
+                    let name = person.name.clone();
+                    div().id(("find-person", ix)).h(px(36.)).px(px(8.)).gap(px(8.)).rounded(px(theme::RADIUS_MENU_ITEM))
+                        .flex().items_center().cursor_pointer()
+                        .hover(|s| s.bg(theme::hexa(0xffffff, 0.09)))
+                        .child(avatar(&self.store, person.photo, person.accent, &name, 24.))
+                        .child(div().min_w_0().truncate().text_size(px(13.)).child(name))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.pick_find_sender(ix, window, cx);
+                        }))
+                        .into_any_element()
+                });
+                card.w(px(240.)).flex().flex_col().child(
+                    div().id("find-anyone").h(px(32.)).px(px(8.)).rounded(px(theme::RADIUS_MENU_ITEM)).flex().items_center()
+                        .text_size(px(13.)).text_color(theme::TEXT_DIM).cursor_pointer()
+                        .hover(|s| s.bg(theme::hexa(0xffffff, 0.09)))
+                        .child("Anyone")
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.clear_find_sender(cx);
+                            window.focus(&this.convo.find_input.focus_handle(cx), cx);
+                        })),
+                ).child(div().px(px(4.)).pb(px(4.)).child(self.convo.find_sender_input.clone()))
+                .child(div().id("find-people").max_h(px(240.)).overflow_y_scroll().flex().flex_col().children(rows))
+                .into_any_element()
+            }
+            super::FindPanel::Content => {
+                let rows = super::find::ContentFilter::ALL.into_iter().enumerate().map(|(ix, filter)| {
+                    let on = self.convo.find_results.as_ref().is_some_and(|r| r.content == filter);
+                    div().id(("find-kind", ix)).h(px(32.)).px(px(8.)).rounded(px(theme::RADIUS_MENU_ITEM))
+                        .flex().items_center().justify_between().cursor_pointer().text_size(px(13.))
+                        .when(on, |row| row.text_color(theme::ACCENT))
+                        .hover(|s| s.bg(theme::hexa(0xffffff, 0.09)))
+                        .child(filter.label())
+                        .when(on, |row| row.child(icon(ic::CHECK, 14., theme::ACCENT)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_find_content(filter, cx)))
+                        .into_any_element()
+                });
+                card.w(px(168.)).flex().flex_col().children(rows).into_any_element()
+            }
+            super::FindPanel::Date => card.child(self.convo.find_calendar.render(
+                |this, calendar, cx| {
+                    this.convo.find_calendar = calendar;
+                    cx.notify();
+                },
+                |this, start, end, cx| this.jump_find_day(start, end, cx),
+                cx,
+            )).into_any_element(),
+        };
+        let at = self.convo.find_popup_at;
+        Some(deferred(anchored().position(at).snap_to_window_with_margin(px(8.)).child(body)).with_priority(1).into_any_element())
     }
 
     /// Dialogs drawn over the whole window.

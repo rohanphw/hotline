@@ -8,19 +8,15 @@ pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
     match request["@type"].as_str()? {
         "searchChatMessages" if request["filter"]["@type"] == "searchMessagesFilterAudio" => {
             let chat_id = request["chat_id"].as_i64().unwrap_or(0);
-            let limit = request["limit"].as_u64().unwrap_or(100) as usize;
-            // Newest first, as Telegram answers.
-            let found: Vec<Value> = LENT_HISTORY.with_borrow(|history| {
-                history
-                    .iter()
-                    .filter(|(id, _)| *id == chat_id)
-                    .flat_map(|(_, messages)| messages.iter().rev())
-                    .filter(|m| m["content"]["@type"] == "messageAudio")
-                    .take(limit)
-                    .cloned()
-                    .collect()
+            // Newest first, paged the same way as other chat searches.
+            let found = LENT_HISTORY.with_borrow(|history| {
+                let messages = history.iter().find(|(id, _)| *id == chat_id).map(|(_, messages)| messages.clone()).unwrap_or_default();
+                super::search::search_chat(&messages, request)
             });
-            Some((json!({"@type": "foundChatMessages", "total_count": found.len(), "messages": found, "next_from_message_id": 0}), vec![]))
+            let found = found.unwrap_or_else(|| {
+                json!({"@type": "foundChatMessages", "total_count": 0, "messages": [], "next_from_message_id": 0})
+            });
+            Some((found, vec![]))
         }
         _ => None,
     }

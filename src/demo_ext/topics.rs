@@ -322,18 +322,8 @@ pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
                 }
             }
             "searchChatMessages" => {
-                let query = request["query"].as_str().unwrap_or_default().to_lowercase();
-                let pinned_only = request["filter"]["@type"] == "searchMessagesFilterPinned";
-                let in_topic = (request["topic_id"]["@type"] == "messageTopicForum").then(|| int(&request["topic_id"]["forum_topic_id"]));
-                let found: Vec<Value> = messages
-                    .iter()
-                    .rev()
-                    .filter(|m| in_topic.is_none_or(|topic| topic_of(m) == topic))
-                    .filter(|m| super::convo::matches_query(m, &query))
-                    .filter(|m| !pinned_only || flag(&m["is_pinned"]))
-                    .cloned()
-                    .collect();
-                (json!({"@type": "foundChatMessages", "total_count": found.len(), "messages": found, "next_from_message_id": 0}), vec![])
+                let Some(found) = super::search::search_chat(messages, request) else { return None };
+                (found, vec![])
             }
             "pinChatMessage" | "unpinChatMessage" => {
                 let message_id = int(&request["message_id"]);

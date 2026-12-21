@@ -1,53 +1,25 @@
-# Hotline 0.3.5
+# Hotline 0.3.6
 
-Find a message without leaving the conversation, paste screenshots into an
-album, and edit an earlier message without losing the reply you were writing.
+Search messages across chats, jump to a day in a conversation, and browse shared media from a profile. This update also fixes a crash when closing the window with **⌘W**.
 
-## Search and pinned messages
+## Find a message
 
-- Press **⌘F** or click the magnifying glass to search the current chat or
-  forum topic. A compact bar below the header shows the match count, and
-  matching text is highlighted in messages and captions.
-- Press **Enter** for older results and **Shift+Enter** for newer ones.
-  **Escape** closes search. You can keep scrolling and writing while it’s open.
-- The redesigned chat header groups chat details, pinned messages and actions.
-  When there’s more than one pin, click the list-and-pin button to browse all
-  pins and jump to a message.
+- Press **⌘K** and type a phrase to find messages across conversations. Chat and username results stay available in the same sidebar. Scroll for older matches and select a result to open the original message.
+- Press **⌘F** in a chat or forum topic to narrow the search by sender, date or media type. Combine filters with a keyword, or choose a day without typing anything to jump straight to that date.
+- Press **Enter** for older matches and **Shift+Enter** for newer ones. Remove individual filters without clearing the rest of your search.
 
-## Albums and attachments
+## Browse shared media
 
-- Paste a screenshot or copied Finder files with **⌘V**. Paste again in the
-  caption field to add more attachments while keeping your text.
-- Group photos and videos into albums of up to ten items, send them separately,
-  or choose **Send as files** to share the originals.
-- Supported videos, GIFs and audio now arrive as playable media. PDFs, JSON
-  and other documents stay files. If Telegram rejects part of a batch, the
-  preview keeps the rejected items so you can retry them separately.
-- Albums appear as a single grid. Standalone photos and videos lose the blue
-  outline. Pinch or double-click a photo to zoom, pan while enlarged, and
-  swipe between album items when the photo is fitted to the window.
+Open a profile and choose **Shared media** to browse photos, videos, files, links, music and voice messages. Scroll beyond the messages already loaded in the chat, or use the calendar to find items from a particular day. Select an item to see it in the original conversation.
 
-## Writing, polls and notifications
+## Close and reopen safely
 
-- Edit or remove a media caption. Finishing or cancelling an edit restores
-  your draft and reply. If an edit fails, the attempted changes stay in the
-  composer.
-- Use **⌘Z** to undo and **⇧⌘Z** to redo typing.
-- Vote in single- and multiple-choice polls, and retract a vote when the
-  poll allows it.
-- Muting or unmuting a chat preserves its custom notification sound,
-  preview and mention settings.
+Fixed a crash in 0.3.5 when using **⌘W** or **Window → Close Window**. Hotline keeps running in the background. Click the Dock icon to reopen the window. Your existing App Lock settings still apply.
 
-## Display preferences
+## Install 0.3.6
 
-Use **⌘+** and **⌘−** to resize the interface, or **⌘0** to reset it.
-For AM/PM timestamps, turn on **Settings → General → Use 12-hour time**.
-Both preferences survive a restart.
+Requires macOS 12 or later on Apple silicon. Choose **Update** when prompted or go to **Settings → General → Check for updates**.
 
-## Install 0.3.5
+If you tested the 0.3.6 preview, quit Hotline with **⌘Q**, open the new DMG and drag Hotline into Applications to replace the preview. The updater skips builds with the same version number.
 
-Requires macOS 12 or later on Apple silicon. Choose **Update** when Hotline
-prompts you, or use **Settings → General → Check for updates**. To install
-manually, quit Hotline, open `Hotline-0.3.5.dmg` and drag Hotline into Applications.
-
-[Full changelog from 0.3.4](https://github.com/rohanphw/hotline/compare/v0.3.4...v0.3.5)
+[Full changelog from 0.3.5](https://github.com/rohanphw/hotline/compare/v0.3.5...v0.3.6)
