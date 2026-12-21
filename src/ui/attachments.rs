@@ -135,6 +135,15 @@ pub(super) struct Preview {
 }
 
 impl Preview {
+    fn append_files(&mut self, files: Vec<File>, mut temp: Temp) {
+        if self.sending {
+            return;
+        }
+        self.files.extend(files);
+        self.temp.0.append(&mut temp.0);
+    }
+
+
     pub(super) fn matches(&self, store: &Store, reply: Option<i64>, quote: Option<&Value>) -> bool {
         store.auth == Auth::Ready
             && self.reply == reply
@@ -284,13 +293,18 @@ impl Hotline {
             })
     }
 
-    /// Cmd+V in the composer with files or an image on the clipboard.
+    /// Files pasted in the caption join the existing selection.
     pub(super) fn paste_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.app_lock.locked || !self.composer.focus_handle(cx).is_focused(window) {
+        let appending = self.attachments.is_some() && self.caption.focus_handle(cx).is_focused(window);
+        if self.app_lock.locked || (!appending && !self.composer.focus_handle(cx).is_focused(window)) {
             return;
         }
         let Some(item) = cx.read_from_clipboard() else { return };
-        if self.navigation_blocked() || !self.accepts_files() {
+        if appending {
+            if self.attachments.as_ref().is_some_and(|p| p.sending) {
+                return;
+            }
+        } else if self.navigation_blocked() || !self.accepts_files() {
             // No attachments here (editing a message, say): paste as before.
             if let Some(text) = item.text() {
                 self.composer.update(cx, |input, cx| input.paste_text(&text, window, cx));
@@ -311,7 +325,7 @@ impl Hotline {
             }
         }
         if !paths.is_empty() {
-            return self.preview_files(paths, Temp::default(), cx);
+            return self.preview_files(paths, Temp::default(), appending, cx);
         }
         if images.is_empty() {
             return self.show_notice("This kind of image can't be pasted.", cx);
@@ -319,25 +333,34 @@ impl Hotline {
         let directory = self.recorder.directory.join("pasted");
         sweep_pasted(&directory, 7);
         match save_images(&directory, &images) {
-            Ok(temp) => self.preview_files(temp.0.clone(), temp, cx),
+            Ok(temp) => self.preview_files(temp.0.clone(), temp, appending, cx),
             Err(_) => self.show_notice("Could not prepare the pasted image.", cx),
         }
     }
 
     pub(super) fn preview_attachments(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self.preview_files(paths, Temp::default(), cx);
+        self.preview_files(paths, Temp::default(), false, cx);
     }
 
     /// `temp` lists the files among `paths` that were written for this
     /// selection; they go with it unless it is sent.
-    fn preview_files(&mut self, paths: Vec<PathBuf>, temp: Temp, cx: &mut Context<Self>) {
-        if paths.is_empty() || self.navigation_blocked() || !self.accepts_files() {
+    fn preview_files(&mut self, paths: Vec<PathBuf>, temp: Temp, appending: bool, cx: &mut Context<Self>) {
+        if paths.is_empty() || (!appending && self.navigation_blocked()) || !self.accepts_files() {
             return;
         }
         let Some(files) = paths.into_iter().map(File::read).collect::<Option<Vec<_>>>() else {
             self.show_notice("Select regular files that are available on this Mac.", cx);
             return;
         };
+        if appending {
+            if let Some(preview) = &mut self.attachments
+                && preview.matches(&self.store, self.reply_to, self.reply_quote.as_ref())
+            {
+                preview.append_files(files, temp);
+                cx.notify();
+            }
+            return;
+        }
         let Some(open) = &self.store.open else { return };
         self.attachments = Some(Preview {
             id: next_id(),
@@ -894,6 +917,27 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0]["input_message_content"]["@type"], "inputMessageDocument");
         assert_eq!(remaining[0]["input_message_content"]["caption"], caption);
+    }
+
+    #[test]
+    fn caption_paste_keeps_destination_and_temporary_files_until_cancel() {
+        let (_store, mut preview) = selection();
+        let original = preview.files.len();
+        let quote = preview.quote.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let extra = save_images(dir.path(), &[("png", b"image")]).unwrap();
+        let path = extra.0[0].clone();
+        preview.append_files(vec![File::read(path.clone()).unwrap()], extra);
+        assert!(path.exists());
+        assert_eq!(preview.files.len(), original + 1);
+        assert_eq!((preview.chat, preview.topic, preview.reply), (-100, Some(7), Some(41)));
+        assert_eq!(preview.quote, quote);
+        assert!(preview.album && !preview.as_files);
+        preview.sending = true;
+        preview.append_files(vec![File::read(path.clone()).unwrap()], Temp::default());
+        assert_eq!(preview.files.len(), original + 1);
+        drop(preview);
+        assert!(!path.exists());
     }
 
     #[test]

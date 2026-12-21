@@ -585,7 +585,7 @@ impl Hotline {
         let search = input(cx, "Search");
         let composer = cx.new(|cx| TextInput::new(cx, "Message").multiline(10).markdown().files());
 
-        let caption = cx.new(|cx| TextInput::new(cx, "Add a caption").multiline(3));
+        let caption = cx.new(|cx| TextInput::new(cx, "Add a caption").multiline(3).files());
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe_in(&caption, window, |this, _, event, _, cx| match event {
             InputEvent::Submit => this.confirm_attachments(cx),
