@@ -1,15 +1,16 @@
 //! Drawing for the info panel.
 
-use std::{ops::Range, time::Duration};
+use std::{ops::Range, path::PathBuf, time::Duration};
 
 use crate::theme::px;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, FontWeight, Rgba,
-    SharedString, Stateful, Window, div, ease_out_quint, prelude::*, uniform_list,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, FontWeight, ObjectFit, Rgba,
+    SharedString, Stateful, Window, div, ease_out_quint, img, prelude::*, uniform_list,
 };
 
 use super::{
     Confirm, MemberAction, PREVIEW, Screen, TAG_LIMIT,
+    gallery,
     model::{self, Filter, GroupKind, Member, MemberId, Role},
 };
 use crate::{
@@ -294,6 +295,11 @@ fn role_line(role: &Role, kind: GroupKind) -> (&'static str, String) {
 impl Hotline {
     /// Contents of the info panel (the shell draws the rounded panel).
     pub(in crate::ui) fn render_info_panel(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(Screen::Gallery(chat_id)) = self.info.screen() {
+            if let Some(topic) = self.gallery_topic(chat_id) {
+                self.retarget_gallery(topic, cx);
+            }
+        }
         let Some(screen) = self.info.screen() else {
             return div().size_full().child(drag_strip().h(px(48.))).into_any_element();
         };
@@ -308,6 +314,7 @@ impl Hotline {
             Screen::Add(_) => "Add Members",
             Screen::Promote { .. } => "Admin Rights",
             Screen::Restrict { .. } => "Restrictions",
+            Screen::Gallery(_) => "Shared Media",
         };
         let deep = self.info.stack.len() > 1;
         let strip = drag_strip()
@@ -333,6 +340,7 @@ impl Hotline {
 
         let body = match screen {
             Screen::Members(chat_id) => self.members_screen(chat_id, cx),
+            Screen::Gallery(chat_id) => self.gallery_screen(chat_id, cx),
             _ => {
                 let mut sections = match screen {
                     Screen::Chat(chat_id) => self.chat_page(chat_id, cx),
@@ -340,7 +348,7 @@ impl Hotline {
                     Screen::Add(chat_id) => self.add_page(chat_id, cx),
                     Screen::Promote { user_id, .. } => self.rights_page(user_id, cx),
                     Screen::Restrict { user_id, .. } => self.restrict_page(user_id, cx),
-                    Screen::Members(_) => Vec::new(),
+                    Screen::Members(_) | Screen::Gallery(_) => Vec::new(),
                 };
                 // Stories kept on the profile, under the header and actions.
                 let profile = match screen {
@@ -767,6 +775,7 @@ impl Hotline {
         if !details.is_empty() {
             out.push(section(None, details, 45., None));
         }
+        out.push(self.shared_media_row(chat_id, cx));
 
         // Members
         let Some(group) = group else { return out };
@@ -1073,6 +1082,9 @@ impl Hotline {
         }
         if !details.is_empty() {
             out.push(section(None, details, 45., None));
+        }
+        if let Some(id) = chat_id {
+            out.push(self.shared_media_row(id, cx));
         }
 
         // Their place in the group they were opened from
@@ -1606,5 +1618,284 @@ impl Hotline {
             out.push(section(Some(label.into()), rows, 64., Some(note.into())));
         }
         out
+    }
+
+    fn shared_media_row(&self, chat_id: i64, cx: &mut Context<Self>) -> AnyElement {
+        section(
+            None,
+            vec![self.nav_row(
+                "info-media",
+                ic::IMAGE,
+                theme::ACCENT,
+                "Shared media",
+                None,
+                cx.listener(move |this, _, _, cx| this.open_shared_media(chat_id, cx)),
+            )],
+            46.,
+            None,
+        )
+    }
+
+    fn gallery_screen(&mut self, chat_id: i64, cx: &mut Context<Self>) -> AnyElement {
+        let snapshot = self.info.gallery.as_ref().filter(|session| session.chat_id == chat_id).map(|session| {
+            (
+                session.kind,
+                session.error.clone(),
+                session.loading || session.pending_range,
+                session.done,
+                session.range_empty,
+                session.range,
+                session.items.len(),
+            )
+        });
+        let Some((kind, failed, loading, done, range_empty, range, count)) = snapshot else {
+            return div().flex_1().child(quiet_row("Loading…")).into_any_element();
+        };
+        let grid = kind.grid();
+        let cols = if grid { gallery::GRID } else { 1 };
+        let rows = count.div_ceil(cols);
+        let show_calendar = self.info.gallery_calendar_open;
+
+        let chips = div().w_full().flex().flex_wrap().gap(px(6.)).children(gallery::KINDS.into_iter().enumerate().map(
+            |(ix, filter)| {
+                let selected = filter == kind;
+                div()
+                    .id(("gallery-kind", ix))
+                    .h(px(28.))
+                    .px(px(12.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .whitespace_nowrap()
+                    .map(|chip| {
+                        if selected {
+                            chip.bg(theme::ACCENT).text_color(gpui::white())
+                        } else {
+                            chip.bg(theme::FIELD)
+                                .text_color(theme::TEXT_DIM)
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme::RAISED).text_color(theme::TEXT))
+                                .on_click(cx.listener(move |this, _, _, cx| this.set_gallery_kind(filter, cx)))
+                        }
+                    })
+                    .child(filter.label())
+            },
+        ));
+
+        let date_chip = range.map(|(start, _)| {
+            div()
+                .id("gallery-clear-date")
+                .h(px(28.))
+                .px(px(10.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .bg(theme::ACCENT_SOFT)
+                .text_color(theme::ACCENT)
+                .text_size(px(12.5))
+                .cursor_pointer()
+                .child(util::day_label(start))
+                .child(icon(ic::CLOSE, 12., theme::ACCENT))
+                .on_click(cx.listener(|this, _, _, cx| this.gallery_clear_date(cx)))
+        });
+
+        let calendar = show_calendar.then(|| {
+            self.info.gallery_calendar.clone().render(
+                |this, calendar, cx| this.gallery_month_changed(calendar, cx),
+                |this, start, end, cx| this.gallery_select_date(start, end, cx),
+                cx,
+            )
+        });
+
+        let list: AnyElement = if count == 0 {
+            let text: SharedString = if let Some(error) = failed.clone() {
+                error
+            } else if loading {
+                "Loading…".into()
+            } else if range_empty {
+                "Nothing on this date".into()
+            } else {
+                kind.empty().into()
+            };
+            let waiting = loading && failed.is_none();
+            let label = div().text_size(px(13.)).text_color(if failed.is_some() { theme::DANGER } else { theme::TEXT_FAINT }).child(text);
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(12.))
+                .pt(px(48.))
+                .px(px(24.))
+                .child(if waiting { motion::pulse(label, "gallery-loading") } else { label.into_any_element() })
+                .when(failed.is_some(), |state| {
+                    state.child(pill("gallery-retry", "Try again", Pill::Neutral, true, cx.listener(|this, _, _, cx| {
+                        this.gallery_retry(cx);
+                    })))
+                })
+                .when(range_empty, |state| {
+                    state.child(pill("gallery-any-date", "All dates", Pill::Neutral, true, cx.listener(|this, _, _, cx| {
+                        this.gallery_clear_date(cx);
+                    })))
+                })
+                .into_any_element()
+        } else {
+            let row_h = if grid { 112. } else { 56. };
+            uniform_list("info-gallery", rows, cx.processor(move |this, range: Range<usize>, _window, cx| {
+                if range.end + 6 >= rows && !done {
+                    this.load_gallery_more(cx);
+                }
+                range
+                    .map(|row| {
+                        if grid {
+                            let tiles = (0..cols).filter_map(|col| {
+                                let ix = row * cols + col;
+                                let item = this.info.gallery.as_ref()?.items.get(ix).cloned()?;
+                                Some(this.gallery_tile(chat_id, ix, &item, kind == gallery::MediaKind::Videos, cx))
+                            });
+                            div().w_full().h(px(row_h)).flex().gap(px(3.)).children(tiles).into_any_element()
+                        } else {
+                            let item = this.info.gallery.as_ref().and_then(|session| session.items.get(row).cloned());
+                            match item {
+                                Some(item) => this.gallery_row(chat_id, row, kind, &item, cx),
+                                None => div().h(px(row_h)).into_any_element(),
+                            }
+                        }
+                    })
+                    .collect()
+            }))
+            .track_scroll(&self.info.gallery_scroll)
+            .flex_1()
+            .w_full()
+            .into_any_element()
+        };
+
+        let column = div()
+            .w_full()
+            .max_w(px(CONTENT_WIDTH))
+            .h_full()
+            .flex()
+            .flex_col()
+            .px(px(8.))
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(chips)
+                    .children(date_chip)
+                    .child(
+                        div()
+                            .id("gallery-calendar")
+                            .size(px(28.))
+                            .flex_none()
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .bg(if show_calendar || range.is_some() { theme::ACCENT_SOFT } else { theme::FIELD })
+                            .child(icon(ic::CLOCK, 15., if show_calendar || range.is_some() { theme::ACCENT } else { theme::TEXT_DIM }))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_gallery_calendar(cx))),
+                    ),
+            )
+            .children(calendar)
+            .when(failed.is_some() && count > 0, |column| {
+                column.child(
+                    div()
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().flex_1().text_size(px(12.5)).text_color(theme::DANGER).child(failed.clone().unwrap_or_default()))
+                        .child(pill("gallery-more-retry", "Try again", Pill::Neutral, true, cx.listener(|this, _, _, cx| {
+                            this.gallery_retry(cx);
+                        }))),
+                )
+            })
+            .child(list);
+        div()
+            .flex_1()
+            .min_h_0()
+            .pb(px(10.))
+            .flex()
+            .justify_center()
+            .child(motion::appear(column, ("info-page", self.info.epoch), motion::MEDIUM, 8.))
+            .into_any_element()
+    }
+
+    fn gallery_tile(&self, chat_id: i64, index: usize, item: &gallery::MediaItem, video: bool, cx: &mut Context<Self>) -> AnyElement {
+        let message_id = item.message_id;
+        let duration = item.duration;
+        div()
+            .id(("gallery-tile", index))
+            .flex_1()
+            .h_full()
+            .rounded(px(8.))
+            .overflow_hidden()
+            .relative()
+            .cursor_pointer()
+            .child(self.gallery_thumb(item, video, true))
+            .when(video, |tile| {
+                tile.child(div().absolute().top(px(6.)).left(px(6.)).child(icon(ic::PLAY, 14., gpui::white())))
+            })
+            .when(duration > 0, |tile| {
+                tile.child(
+                    div()
+                        .absolute()
+                        .bottom(px(4.))
+                        .right(px(4.))
+                        .px(px(4.))
+                        .rounded(px(4.))
+                        .bg(theme::hexa(0x000000, 0.55))
+                        .text_size(px(10.))
+                        .text_color(gpui::white())
+                        .child(util::duration(duration)),
+                )
+            })
+            .on_click(cx.listener(move |this, _, window, cx| this.open_gallery_message(chat_id, message_id, window, cx)))
+            .into_any_element()
+    }
+
+    fn gallery_row(
+        &self,
+        chat_id: i64,
+        index: usize,
+        kind: gallery::MediaKind,
+        item: &gallery::MediaItem,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let message_id = item.message_id;
+        let (title, detail) = gallery::row_text(kind, item);
+        let thumb = (item.thumb != 0 || item.mini.is_some()).then(|| self.gallery_thumb(item, false, false));
+        clickable(row().id(("gallery-row", index)))
+            .child(thumb.unwrap_or_else(|| icon(kind.glyph(), 18., theme::TEXT_DIM).into_any_element()))
+            .child(titled(title, Some(detail)))
+            .on_click(cx.listener(move |this, _, window, cx| this.open_gallery_message(chat_id, message_id, window, cx)))
+            .into_any_element()
+    }
+
+    /// Square thumbnail for the grid, or a small cover beside a row.
+    fn gallery_thumb(&self, item: &gallery::MediaItem, video: bool, fill: bool) -> AnyElement {
+        let side = if fill { None } else { Some(36.) };
+        let mut frame = div().rounded(px(8.)).overflow_hidden().bg(theme::FIELD).flex().items_center().justify_center();
+        frame = match side {
+            Some(side) => frame.size(px(side)).flex_none(),
+            None => frame.size_full(),
+        };
+        if let Some(path) = self.store.file_path(item.thumb) {
+            frame
+                .child(img(PathBuf::from(path.as_ref())).size_full().object_fit(ObjectFit::Cover))
+                .into_any_element()
+        } else if let Some(mini) = item.mini.clone() {
+            frame.child(img(mini).size_full().object_fit(ObjectFit::Cover)).into_any_element()
+        } else {
+            frame.child(icon(if video { ic::VIDEO } else { ic::IMAGE }, if fill { 18. } else { 16. }, theme::TEXT_FAINT)).into_any_element()
+        }
     }
 }

@@ -212,10 +212,12 @@ impl Hotline {
 
     fn render_chat_column(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let searching = self.results.is_some();
-        let count = match &self.results {
+        let chat_count = match &self.results {
             Some(results) => results.len(),
             None => self.store.chat_list(self.list_key).len(),
         };
+        let message_count = if searching { self.global.hits.len() } else { 0 };
+        let count = chat_count + message_count;
         let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
         let has_query = !self.search.read(cx).is_empty();
 
@@ -261,10 +263,12 @@ impl Hotline {
 
         let search = div().px(px(12.)).pb(px(10.)).flex_none()
             .capture_action(cx.listener(|this, _: &crate::input::Down, window, cx| {
+                this.global.cursor = None;
                 this.focus_chats(window, cx);
                 cx.stop_propagation();
             }))
             .capture_action(cx.listener(|this, _: &crate::input::Up, window, cx| {
+                this.global.cursor = None;
                 this.focus_chats(window, cx);
                 cx.stop_propagation();
             }))
@@ -309,24 +313,39 @@ impl Hotline {
                 }),
         );
 
-        let selected = if self.keyboard.list.is_focused(window) { self.selected_row() } else { None };
+        let list_focused = self.keyboard.list.is_focused(window);
+        let message_ix = if searching && list_focused { self.global.cursor } else { None };
+        let selected = if list_focused && message_ix.is_none() { self.selected_row() } else { None };
+        let search_failed = searching && self.global.failed;
         let list: AnyElement = if count == 0 {
             let loading = !searching && self.loading_lists.contains(&self.list_key);
             let message = if searching {
-                "No chats found"
+                if self.global.failed {
+                    "Couldn't search messages"
+                } else if self.global.loading {
+                    "Searching…"
+                } else {
+                    "No chats found"
+                }
             } else if loading {
                 "Loading chats…"
             } else {
                 "No chats here yet"
             };
             let label = div().text_color(theme::TEXT_FAINT).child(message);
+            let pulsing = loading || (searching && self.global.loading);
             div()
                 .flex_1()
                 .flex()
                 .items_center()
                 .justify_center()
                 .pb(px(60.))
-                .child(if loading { motion::pulse(label, "chats-loading") } else { label.into_any_element() })
+                .id("global-search-retry")
+                .when(search_failed, |view| {
+                    view.cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.global_retry(cx)))
+                })
+                .child(if pulsing { motion::pulse(label, "chats-loading") } else { label.into_any_element() })
                 .into_any_element()
         } else {
             uniform_list(
@@ -338,20 +357,40 @@ impl Hotline {
                         let key = this.list_key;
                         this.load_more_chats(key, cx);
                     }
-                    let ids: Vec<i64> = match &this.results {
-                        Some(results) => results.get(range.clone()).map(|s| s.to_vec()).unwrap_or_default(),
-                        None => {
-                            let key = this.list_key;
-                            this.store.chat_list(key).get(range.clone()).map(|s| s.to_vec()).unwrap_or_default()
-                        }
-                    };
-                    ids.into_iter().map(|id| this.render_chat_row(id, selected == Some(id), cx)).collect::<Vec<_>>()
+                    // The next message page only when the tail is actually on screen.
+                    if this.results.is_some() && message_count > 0 && range.end + 2 >= count {
+                        this.global_load(cx);
+                    }
+                    range
+                        .map(|i| {
+                            if i < chat_count {
+                                let id = if this.results.is_some() {
+                                    this.results.as_ref().and_then(|ids| ids.get(i)).copied()
+                                } else {
+                                    let key = this.list_key;
+                                    this.store.chat_list(key).get(i).copied()
+                                };
+                                match id {
+                                    Some(id) => this.render_chat_row(id, selected == Some(id), cx),
+                                    None => div().id(("chat-missing", i)).h(px(theme::ROW_HEIGHT)).into_any_element(),
+                                }
+                            } else {
+                                let ix = i - chat_count;
+                                match this.global.hits.get(ix).cloned() {
+                                    Some(hit) => this.render_global_hit(&hit, ix, message_ix == Some(ix), cx),
+                                    None => div().id(("global-missing", i)).h(px(theme::ROW_HEIGHT)).into_any_element(),
+                                }
+                            }
+                        })
+                        .collect()
                 }),
             )
             .track_scroll(&self.chats_scroll)
             .flex_1()
             .into_any_element()
         };
+        let note = self.global.status().filter(|_| count > 0);
+        let retry = self.global.failed && note.is_some();
 
         // Transparent: the shell draws the panel. The bottom padding keeps the
         // list's square clip clear of the panel's rounded corners.
@@ -369,6 +408,23 @@ impl Hotline {
                 .track_focus(&self.keyboard.list)
                 .when(count == 0, |list| list.focus_visible(|s| s.border_1().border_color(theme::ACCENT)))
                 .child(list))
+            .when_some(note, |column, note| {
+                column.child(
+                    div()
+                        .id("global-search-note")
+                        .px(px(18.))
+                        .pb(px(8.))
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(theme::TEXT_FAINT)
+                        .when(retry, |line| {
+                            line.cursor_pointer()
+                                .hover(|style| style.text_color(theme::TEXT))
+                                .on_click(cx.listener(|this, _, _, cx| this.global_retry(cx)))
+                        })
+                        .child(note),
+                )
+            })
             .into_any_element()
     }
 
@@ -574,7 +630,10 @@ impl Hotline {
                 .child(picture)
                 .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.)).child(top).child(bottom)),
         )
-        .on_click(cx.listener(move |this, _, window, cx| this.select_chat(chat_id, window, cx)))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.global.cursor = None;
+            this.select_chat(chat_id, window, cx);
+        }))
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -582,5 +641,105 @@ impl Hotline {
             }),
         )
         .into_any_element()
+    }
+
+    fn global_sender(&self, hit: &super::global_search::Hit) -> SharedString {
+        if hit.sender_user != 0 {
+            if hit.sender_user == self.store.me {
+                return "You".into();
+            }
+            return self.store.users.get(&hit.sender_user).map(|user| user.name.clone()).unwrap_or_default();
+        }
+        if hit.sender_chat != 0 && hit.sender_chat != hit.chat_id {
+            return self.store.chats.get(&hit.sender_chat).map(|chat| chat.title.clone()).unwrap_or_default();
+        }
+        SharedString::default()
+    }
+
+    /// One message from global search, the same height as a chat row so the
+    /// virtual list can keep both in one scroll.
+    fn render_global_hit(&self, hit: &super::global_search::Hit, index: usize, selected: bool, cx: &mut Context<Self>) -> AnyElement {
+        let saved = hit.chat_id == self.store.me;
+        let (photo, accent, chat_title, private) = match self.store.chats.get(&hit.chat_id) {
+            Some(chat) => (chat.photo, chat.accent, chat.title.clone(), chat.user_id().is_some()),
+            None => (None, 0, SharedString::from("Chat"), false),
+        };
+        let title: SharedString = if saved { "Saved Messages".into() } else { chat_title };
+        let place: SharedString = if hit.topic != 0 {
+            format!("{title} · {}", self.topic_name(hit.chat_id, hit.topic)).into()
+        } else {
+            title.clone()
+        };
+        let sender = self.global_sender(hit);
+        let body: SharedString = if hit.text.is_empty() {
+            if !sender.is_empty() { sender } else { "Message".into() }
+        } else if !private && !sender.is_empty() {
+            format!("{sender}: {}", hit.text).into()
+        } else {
+            hit.text.clone().into()
+        };
+        let picture = if saved {
+            saved_avatar(54.)
+        } else {
+            avatar(&self.store, photo, accent, &title, 54.)
+        };
+        let time = SharedString::from(util::list_time(hit.date));
+        div()
+            .id(("global-hit", index))
+            .h(px(theme::ROW_HEIGHT))
+            .w_full()
+            .px(px(8.))
+            .py(px(1.))
+            .child(
+                div()
+                    .size_full()
+                    .relative()
+                    .px(px(9.))
+                    .gap(px(12.))
+                    .rounded(px(theme::RADIUS_ROW))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::HOVER))
+                    .when(selected, |inner| {
+                        inner.child(div().absolute().inset_0().rounded(px(theme::RADIUS_ROW)).border_2().border_color(theme::ACCENT))
+                    })
+                    .child(picture)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(15.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(place),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(div().flex_none().text_size(px(12.)).text_color(theme::TEXT_DIM).child(time)),
+                            )
+                            .child(
+                                div()
+                                    .h(px(18.))
+                                    .truncate()
+                                    .text_size(px(13.5))
+                                    .line_height(px(18.))
+                                    .text_color(theme::TEXT)
+                                    .child(body),
+                            ),
+                    ),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| this.open_global_hit(index, window, cx)))
+            .into_any_element()
     }
 }

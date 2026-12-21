@@ -3,6 +3,7 @@
 //! threads and delete options. Rendering of the dialogs lives in `overlay`.
 
 pub(crate) mod logic;
+mod find;
 mod overlay;
 
 use std::{collections::HashMap, ops::Range, time::Duration};
@@ -15,12 +16,27 @@ use logic::TgLink;
 pub(super) use logic::{BottomBar, Gone};
 pub(super) use overlay::dialog_row;
 pub(super) const FIND_HEIGHT: f32 = 42.;
+const FIND_FILTERS: f32 = 26.;
+
+/// Toast offset for the find bar. The filter chips add a row only while one is set.
+pub(super) fn find_bar_height(filtered: bool) -> f32 {
+    FIND_HEIGHT + if filtered { FIND_FILTERS } else { 0. }
+}
 
 use super::Hotline;
 use crate::{
     input::{InputEvent, TextInput},
     store::{Chat, ChatKind, ListKey, Membership, Message, Origin, Sender, Sending, Thread, preview_text},
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum FindPanel {
+    #[default]
+    Closed,
+    Sender,
+    Content,
+    Date,
+}
 
 #[derive(Default)]
 struct SearchResults {
@@ -31,6 +47,19 @@ struct SearchResults {
     next: i64,
     loading: bool,
     failed: bool,
+    sender: Option<find::FindSender>,
+    sender_name: SharedString,
+    content: find::ContentFilter,
+    /// Inclusive local Unix seconds for the day to jump to or keep.
+    day: Option<(i32, i32)>,
+    day_empty: bool,
+}
+
+struct FindPerson {
+    sender: Option<find::FindSender>,
+    name: SharedString,
+    photo: Option<i32>,
+    accent: i32,
 }
 
 /// A message summary for the pinned bar and pin list.
@@ -141,6 +170,12 @@ pub struct State {
     find_input: Entity<TextInput>,
     find_results: Option<SearchResults>,
     find_seq: u64,
+    find_panel: FindPanel,
+    find_popup_at: gpui::Point<gpui::Pixels>,
+    find_calendar: super::calendar::Calendar,
+    find_sender_input: Entity<TextInput>,
+    find_sender_seq: u64,
+    find_senders: Vec<FindPerson>,
     pub(super) pins_scroll: ScrollHandle,
     /// (Chat, topic) -> newest pinned message when the user hid the bar.
     pinned_hidden: HashMap<logic::PinPlace, i64>,
@@ -202,6 +237,23 @@ impl State {
                 }
             }
         });
+        let find_sender_input = cx.new(|cx| TextInput::new(cx, "Search people"));
+        let sender_sub = cx.subscribe_in(&find_sender_input, window, |this, _, event, window, cx| {
+            if this.convo.find_panel != FindPanel::Sender {
+                return;
+            }
+            match event {
+                InputEvent::Changed => this.refresh_find_senders(cx),
+                InputEvent::Submit => this.pick_find_sender(this.convo.find_senders.iter().position(|p| p.sender.is_some()).unwrap_or(0), window, cx),
+                InputEvent::Escape => {
+                    this.convo.find_panel = FindPanel::Closed;
+                    this.convo.find_sender_seq += 1;
+                    window.focus(&this.convo.find_input.focus_handle(cx), cx);
+                    cx.notify();
+                }
+                InputEvent::UpWhenEmpty => {}
+            }
+        });
         let forward_search = cx.new(|cx| TextInput::new(cx, "Search chats"));
         let subscription = cx.subscribe_in(&forward_search, window, |this, _, event, window, cx| match event {
             InputEvent::Changed => this.forward_search_changed(cx),
@@ -228,6 +280,12 @@ impl State {
             find_input,
             find_results: None,
             find_seq: 0,
+            find_panel: FindPanel::Closed,
+            find_popup_at: gpui::point(crate::theme::px(0.), crate::theme::px(0.)),
+            find_calendar: super::calendar::Calendar::default(),
+            find_sender_input,
+            find_sender_seq: 0,
+            find_senders: Vec::new(),
             pins_scroll: ScrollHandle::new(),
             pinned_hidden: HashMap::new(),
             admins: HashMap::new(),
@@ -254,7 +312,7 @@ impl State {
             deleting_chat: None,
             opened_seq: 0,
             pinned_reload: None,
-            _subscriptions: vec![subscription, find_sub],
+            _subscriptions: vec![subscription, find_sub, sender_sub],
         }
     }
 
@@ -267,6 +325,10 @@ impl State {
         self.forget_pinned_pages();
         self.pins_open = false;
         self.find_results = None;
+        self.find_seq += 1;
+        self.find_panel = FindPanel::Closed;
+        self.find_sender_seq += 1;
+        self.find_senders.clear();
         self.pinned_hidden.clear();
         self.admins.clear();
         self.pending_jump = None;
@@ -348,18 +410,22 @@ impl Hotline {
                 }
             }
             "updateDeleteMessages" => {
-                if int(&update["chat_id"]) == self.convo.chat_id
-                    && !update["from_cache"].as_bool().unwrap_or(false)
-                    && !self.convo.pinned.is_empty()
-                {
+                if int(&update["chat_id"]) == self.convo.chat_id && !update["from_cache"].as_bool().unwrap_or(false) {
                     let deleted: Vec<i64> = update["message_ids"].as_array().into_iter().flatten().map(int).collect();
-                    let before = self.convo.pinned.len();
-                    self.convo.pinned.retain(|p| !deleted.contains(&p.id));
-                    if self.convo.pinned.len() != before {
-                        let gone = before - self.convo.pinned.len();
-                        self.convo.pinned_total = self.convo.pinned_total.saturating_sub(gone);
-                        self.convo.pinned_ix = self.convo.pinned_ix.min(self.convo.pinned.len().saturating_sub(1));
-                        cx.notify();
+                    if !self.convo.pinned.is_empty() {
+                        let before = self.convo.pinned.len();
+                        self.convo.pinned.retain(|p| !deleted.contains(&p.id));
+                        if self.convo.pinned.len() != before {
+                            let gone = before - self.convo.pinned.len();
+                            self.convo.pinned_total = self.convo.pinned_total.saturating_sub(gone);
+                            self.convo.pinned_ix = self.convo.pinned_ix.min(self.convo.pinned.len().saturating_sub(1));
+                            cx.notify();
+                        }
+                    }
+                    match self.find_sources_deleted(&deleted, cx) {
+                        Some(find::DeletedFind::Moved(id)) => self.jump_in_open(id, cx),
+                        Some(find::DeletedFind::Empty) => self.show_notice("That message is no longer available.", cx),
+                        _ => {}
                     }
                 }
             }
@@ -441,6 +507,10 @@ impl Hotline {
         convo.forget_pinned_pages();
         convo.pins_open = false;
         convo.find_results = None;
+        convo.find_seq += 1;
+        convo.find_panel = FindPanel::Closed;
+        convo.find_sender_seq += 1;
+        convo.find_senders.clear();
         convo.admins.clear();
         convo.mention = None;
         convo.mention_seq += 1;
@@ -733,6 +803,7 @@ impl Hotline {
             return;
         }
         let input = self.convo.find_input.clone();
+        self.convo.find_panel = FindPanel::Closed;
         if self.convo.find_results.is_none() {
             self.convo.find_seq += 1;
             input.update(cx, |field, cx| field.clear(cx));
@@ -747,9 +818,21 @@ impl Hotline {
             self.convo.find_seq += 1;
             self.convo.jump_seq += 1;
         }
+        self.convo.find_panel = FindPanel::Closed;
+        self.convo.find_sender_seq += 1;
+        self.convo.find_senders.clear();
     }
 
     pub(super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.convo.find_panel != FindPanel::Closed {
+            self.convo.find_panel = FindPanel::Closed;
+            self.convo.find_sender_seq += 1;
+            if !self.convo.find_input.focus_handle(cx).is_focused(window) {
+                window.focus(&self.convo.find_input.focus_handle(cx), cx);
+            }
+            cx.notify();
+            return;
+        }
         self.clear_find();
         if self.convo.find_input.focus_handle(cx).is_focused(window) {
             self.focus_composer(window, cx);
@@ -785,57 +868,445 @@ impl Hotline {
         cx.notify();
     }
 
+    fn find_ticket(&self, seq: u64, from: i64) -> Option<find::FindTicket> {
+        if self.convo.find_seq != seq {
+            return None;
+        }
+        let results = self.convo.find_results.as_ref()?;
+        Some(find::FindTicket {
+            seq,
+            chat: self.convo.chat_id,
+            topic: self.shown_topic().unwrap_or(0),
+            query: results.query.clone(),
+            sender: results.sender,
+            content: results.content,
+            day: results.day,
+            from,
+        })
+    }
+
     fn find_messages(&mut self, from: i64, cx: &mut Context<Self>) {
-        let query = self.convo.find_input.read(cx).text().trim().to_owned();
+        let typed = self.convo.find_input.read(cx).text().trim().to_owned();
         let Some(results) = &mut self.convo.find_results else { return };
         if from == 0 {
-            *results = SearchResults { query: query.clone(), ..Default::default() };
+            results.query = typed;
+            results.ids.clear();
+            results.current = 0;
+            results.total = 0;
+            results.next = 0;
+            results.failed = false;
+            results.day_empty = false;
             self.convo.jump_seq += 1;
         }
         self.convo.find_seq += 1;
         let seq = self.convo.find_seq;
-        results.loading = !query.is_empty();
+        let day = results.day;
+        let active = find::searching(&results.query, results.sender, results.content);
+        results.loading = active || (from == 0 && day.is_some());
         results.failed = false;
         cx.notify();
-        if query.is_empty() {
+        if from == 0 && day.is_some() {
+            self.request_find_day(seq, cx);
             return;
         }
-        let request = logic::history_search(self.convo.chat_id, self.shown_topic(), &query, from);
+        if !active {
+            if let Some(results) = &mut self.convo.find_results {
+                results.loading = false;
+            }
+            return;
+        }
+        self.request_find_page(seq, from, cx);
+    }
+
+    fn request_find_day(&mut self, seq: u64, cx: &mut Context<Self>) {
+        let Some(ticket) = self.find_ticket(seq, 0) else { return };
+        let Some((start, end)) = ticket.day else { return };
+        let request = find::message_by_date(ticket.chat, end);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(220)).await;
+            let Ok(Some(response)) = this.update(cx, |this, _| {
+                this.find_ticket(seq, 0).filter(|live| find::find_reply_applies(&ticket, live)).map(|_| this.store.td.request(request))
+            }) else { return };
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                let Some(live) = this.find_ticket(seq, 0) else { return };
+                if !find::find_reply_applies(&ticket, &live) {
+                    return;
+                }
+                let active = find::searching(&live.query, live.sender, live.content);
+                let topic = live.topic;
+                enum AfterDay { Search(i64), Topic(i64), Jump(i64), Empty, Failed }
+                let after = match result {
+                    Err(error) if find::date_missing(error.code) => AfterDay::Empty,
+                    Err(_) => AfterDay::Failed,
+                    Ok(message) => match find::message_on_day(int(&message["id"]), int(&message["date"]), start, end) {
+                        find::DayHit::Found(id) if active => AfterDay::Search(id),
+                        find::DayHit::Found(id) if topic != 0 => AfterDay::Topic(id),
+                        find::DayHit::Found(id) => AfterDay::Jump(id),
+                        find::DayHit::None => AfterDay::Empty,
+                    },
+                };
+                {
+                    let Some(results) = &mut this.convo.find_results else { return };
+                    match after {
+                        AfterDay::Search(_) | AfterDay::Topic(_) => results.loading = true,
+                        AfterDay::Jump(_) => {
+                            results.loading = false;
+                            results.day_empty = false;
+                        }
+                        AfterDay::Empty => {
+                            results.loading = false;
+                            results.day_empty = true;
+                            results.ids.clear();
+                            results.total = 0;
+                            results.next = 0;
+                        }
+                        AfterDay::Failed => {
+                            results.loading = false;
+                            results.failed = true;
+                        }
+                    }
+                }
+                match after {
+                    AfterDay::Search(id) => this.request_find_page(seq, id, cx),
+                    AfterDay::Topic(id) => this.request_topic_day(seq, id, start, end, cx),
+                    AfterDay::Jump(id) => this.jump_in_open(id, cx),
+                    AfterDay::Empty if !active => this.show_notice("Nothing on that day.", cx),
+                    AfterDay::Empty | AfterDay::Failed => {}
+                }
+                cx.notify();
+            }).ok();
+        }).detach();
+    }
+
+    /// Day jump inside a topic: history from the chat-wide anchor, not an empty search.
+    fn request_topic_day(&mut self, seq: u64, from: i64, start: i32, end: i32, cx: &mut Context<Self>) {
+        let Some(ticket) = self.find_ticket(seq, from) else { return };
+        if ticket.topic == 0 {
+            return;
+        }
+        let request = find::topic_day_page(ticket.chat, ticket.topic, from);
+        cx.spawn(async move |this, cx| {
+            let Ok(Some(response)) = this.update(cx, |this, _| {
+                this.find_ticket(seq, from).filter(|live| find::find_reply_applies(&ticket, live)).map(|_| this.store.td.request(request))
+            }) else { return };
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                let Some(live) = this.find_ticket(seq, from) else { return };
+                if !find::find_reply_applies(&ticket, &live) {
+                    return;
+                }
+                let hit = match result {
+                    Ok(page) => {
+                        let messages: Vec<(i64, i64)> = page["messages"].as_array().into_iter().flatten()
+                            .map(|message| (int(&message["id"]), int(&message["date"]))).collect();
+                        find::newest_on_day(&messages, start, end)
+                    }
+                    Err(error) if find::date_missing(error.code) => find::DayHit::None,
+                    Err(_) => {
+                        if let Some(results) = &mut this.convo.find_results {
+                            results.loading = false;
+                            results.failed = true;
+                        }
+                        cx.notify();
+                        return;
+                    }
+                };
+                if let Some(results) = &mut this.convo.find_results {
+                    results.loading = false;
+                    results.day_empty = matches!(hit, find::DayHit::None);
+                    if results.day_empty {
+                        results.ids.clear();
+                        results.total = 0;
+                        results.next = 0;
+                    }
+                }
+                match hit {
+                    find::DayHit::Found(id) => this.jump_in_open(id, cx),
+                    find::DayHit::None => this.show_notice("Nothing on that day.", cx),
+                }
+                cx.notify();
+            }).ok();
+        }).detach();
+    }
+
+    fn request_find_page(&mut self, seq: u64, from: i64, cx: &mut Context<Self>) {
+        let Some(ticket) = self.find_ticket(seq, from) else { return };
+        let topic = (ticket.topic != 0).then_some(ticket.topic);
+        let request = find::filtered_search(ticket.chat, topic, &ticket.query, ticket.sender, ticket.content, from);
         cx.spawn(async move |this, cx| {
             if from == 0 {
                 cx.background_executor().timer(Duration::from_millis(220)).await;
             }
             let Ok(Some(response)) = this.update(cx, |this, _| {
-                (this.convo.find_seq == seq && this.convo.find_results.is_some())
+                this.find_ticket(seq, from).filter(|live| find::find_reply_applies(&ticket, live)).map(|_| this.store.td.request(request))
+            }) else { return };
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                let Some(live) = this.find_ticket(seq, from) else { return };
+                if !find::find_reply_applies(&ticket, &live) {
+                    return;
+                }
+                this.apply_find_page(seq, from, result, cx);
+            }).ok();
+        }).detach();
+    }
+
+    fn apply_find_page(&mut self, seq: u64, from: i64, result: Result<Value, crate::td::TdError>, cx: &mut Context<Self>) {
+        enum Next { Follow(i64), Reveal(i64), Stay }
+        let next = {
+            let Some(results) = &mut self.convo.find_results else { return };
+            results.loading = false;
+            match result {
+                Ok(found) => {
+                    let page: Vec<(i64, i64)> = found["messages"].as_array().into_iter().flatten()
+                        .map(|message| (int(&message["id"]), int(&message["date"]))).collect();
+                    let mut hits = find::FindHits {
+                        ids: std::mem::take(&mut results.ids),
+                        current: results.current,
+                        total: results.total,
+                        next: results.next,
+                    };
+                    find::push_find_page(&mut hits, &page, int(&found["next_from_message_id"]), int(&found["total_count"]), results.day, from);
+                    results.ids = hits.ids;
+                    results.current = hits.current;
+                    results.total = hits.total;
+                    results.next = hits.next;
+                    results.failed = false;
+                    if results.ids.is_empty() && results.next != 0 {
+                        let next = results.next;
+                        results.loading = true;
+                        Next::Follow(next)
+                    } else if let Some(&id) = results.ids.get(results.current) {
+                        Next::Reveal(id)
+                    } else {
+                        Next::Stay
+                    }
+                }
+                Err(_) => {
+                    results.failed = true;
+                    Next::Stay
+                }
+            }
+        };
+        match next {
+            Next::Follow(next) => self.request_find_page(seq, next, cx),
+            Next::Reveal(id) => self.jump_in_open(id, cx),
+            Next::Stay => {}
+        }
+        cx.notify();
+    }
+
+    fn find_sources_deleted(&mut self, deleted: &[i64], cx: &mut Context<Self>) -> Option<find::DeletedFind> {
+        let results = self.convo.find_results.as_mut()?;
+        if deleted.is_empty() || results.ids.is_empty() {
+            return None;
+        }
+        let mut hits = find::FindHits {
+            ids: std::mem::take(&mut results.ids),
+            current: results.current,
+            total: results.total,
+            next: results.next,
+        };
+        let outcome = find::drop_deleted_hits(&mut hits, deleted);
+        results.ids = hits.ids;
+        results.current = hits.current;
+        results.total = hits.total;
+        results.next = hits.next;
+        if !matches!(outcome, find::DeletedFind::Unchanged) {
+            cx.notify();
+        }
+        Some(outcome)
+    }
+
+    fn find_source_missing(&mut self, message_id: i64, cx: &mut Context<Self>) {
+        match self.find_sources_deleted(&[message_id], cx) {
+            Some(find::DeletedFind::Moved(id)) => self.jump_in_open(id, cx),
+            _ => self.show_notice("That message is no longer available.", cx),
+        }
+    }
+
+    pub(super) fn jump_find_day(&mut self, start: i32, end: i32, cx: &mut Context<Self>) {
+        let Some(results) = &mut self.convo.find_results else { return };
+        let (start, end) = if start <= end { (start, end) } else { (end, start) };
+        results.day = Some((start, end));
+        let local = crate::util::local(start as i64);
+        self.convo.find_calendar.year = local.year;
+        self.convo.find_calendar.month = local.month as u8;
+        self.convo.find_calendar.selected = Some(local.day as u8);
+        self.convo.find_panel = FindPanel::Closed;
+        self.find_messages(0, cx);
+    }
+
+    pub(super) fn set_find_content(&mut self, content: find::ContentFilter, cx: &mut Context<Self>) {
+        let Some(results) = &mut self.convo.find_results else { return };
+        results.content = content;
+        self.convo.find_panel = FindPanel::Closed;
+        self.find_messages(0, cx);
+    }
+
+    pub(super) fn clear_find_content(&mut self, cx: &mut Context<Self>) {
+        self.set_find_content(find::ContentFilter::Any, cx);
+    }
+
+    pub(super) fn clear_find_sender(&mut self, cx: &mut Context<Self>) {
+        let Some(results) = &mut self.convo.find_results else { return };
+        results.sender = None;
+        results.sender_name = SharedString::default();
+        self.convo.find_panel = FindPanel::Closed;
+        self.find_messages(0, cx);
+    }
+
+    pub(super) fn clear_find_day(&mut self, cx: &mut Context<Self>) {
+        let Some(results) = &mut self.convo.find_results else { return };
+        results.day = None;
+        results.day_empty = false;
+        self.convo.find_calendar.selected = None;
+        self.find_messages(0, cx);
+    }
+
+    pub(super) fn find_has_filters(&self) -> bool {
+        self.convo.find_results.as_ref().is_some_and(|results| {
+            results.sender.is_some() || results.content != find::ContentFilter::Any || results.day.is_some()
+        })
+    }
+
+    fn toggle_find_panel(&mut self, panel: FindPanel, at: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.convo.find_panel == panel {
+            self.convo.find_panel = FindPanel::Closed;
+            self.convo.find_sender_seq += 1;
+            window.focus(&self.convo.find_input.focus_handle(cx), cx);
+            cx.notify();
+            return;
+        }
+        self.convo.find_popup_at = at;
+        self.convo.find_panel = panel;
+        if panel == FindPanel::Sender {
+            self.convo.find_sender_input.update(cx, |field, cx| field.clear(cx));
+            window.focus(&self.convo.find_sender_input.focus_handle(cx), cx);
+            self.refresh_find_senders(cx);
+        } else {
+            self.convo.find_sender_seq += 1;
+            window.focus(&self.convo.find_input.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    fn find_person(&self, sender: find::FindSender, you: bool) -> Option<FindPerson> {
+        match sender {
+            find::FindSender::User(id) => {
+                let user = self.store.users.get(&id);
+                if !you && user.is_none_or(|user| user.is_deleted) {
+                    return None;
+                }
+                Some(FindPerson {
+                    sender: Some(sender),
+                    name: if you { "You".into() } else { user.map(|user| user.name.clone()).unwrap_or_default() },
+                    photo: user.and_then(|user| user.photo),
+                    accent: user.map(|user| user.accent).unwrap_or(0),
+                })
+            }
+            find::FindSender::Chat(id) => {
+                let chat = self.store.chats.get(&id)?;
+                Some(FindPerson { sender: Some(sender), name: chat.title.clone(), photo: chat.photo, accent: chat.accent })
+            }
+        }
+    }
+
+    fn local_find_senders(&self, query: &str) -> Vec<FindPerson> {
+        let mut rows = Vec::new();
+        let me = self.store.users.get(&self.store.me);
+        let me_name = me.map(|u| u.name.as_ref()).unwrap_or("");
+        let me_user = me.map(|u| u.username.as_ref()).unwrap_or("");
+        if find::text_matches(query, &["you", me_name, me_user]) {
+            if let Some(person) = self.find_person(find::FindSender::User(self.store.me), true) {
+                rows.push(person);
+            }
+        }
+        let Some(chat) = self.store.chats.get(&self.convo.chat_id) else { return rows };
+        if let Some(user_id) = chat.user_id() {
+            if let Some(user) = self.store.users.get(&user_id) {
+                if find::text_matches(query, &[user.name.as_ref(), user.first_name.as_ref(), user.username.as_ref()]) {
+                    if let Some(person) = self.find_person(find::FindSender::User(user_id), false) {
+                        rows.push(person);
+                    }
+                }
+            }
+        }
+        if chat.is_channel() && find::text_matches(query, &[chat.title.as_ref()]) {
+            if let Some(person) = self.find_person(find::FindSender::Chat(chat.id), false) {
+                rows.push(person);
+            }
+        }
+        rows
+    }
+
+    fn refresh_find_senders(&mut self, cx: &mut Context<Self>) {
+        if self.convo.find_panel != FindPanel::Sender {
+            return;
+        }
+        let query = self.convo.find_sender_input.read(cx).text().trim().to_string();
+        let private = self.store.chats.get(&self.convo.chat_id).is_some_and(|c| c.user_id().is_some());
+        if private {
+            self.convo.find_sender_seq += 1;
+            self.convo.find_senders = self.local_find_senders(&query);
+            cx.notify();
+            return;
+        }
+        self.convo.find_sender_seq += 1;
+        let seq = self.convo.find_sender_seq;
+        let chat_id = self.convo.chat_id;
+        let request = json!({
+            "@type": "searchChatMembers", "chat_id": chat_id, "query": query, "limit": 20,
+            "filter": {"@type": "chatMembersFilterMembers"},
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(180)).await;
+            let Ok(Some(response)) = this.update(cx, |this, _| {
+                (this.convo.find_sender_seq == seq && this.convo.find_panel == FindPanel::Sender)
                     .then(|| this.store.td.request(request))
             }) else { return };
             let result = response.await;
             this.update(cx, |this, cx| {
-                if this.convo.find_seq != seq || this.convo.find_results.is_none() {
+                if this.convo.find_sender_seq != seq || this.convo.find_panel != FindPanel::Sender || this.convo.chat_id != chat_id {
                     return;
                 }
-                let Some(results) = &mut this.convo.find_results else { return };
-                results.loading = false;
-                match result {
-                    Ok(found) => {
-                        let before = results.ids.len();
-                        let ids = found["messages"].as_array().into_iter().flatten()
-                            .map(|message| int(&message["id"])).filter(|id| *id != 0);
-                        logic::merge_pinned(&mut results.ids, ids, |id| *id);
-                        results.next = if before == results.ids.len() { 0 } else { int(&found["next_from_message_id"]) };
-                        results.total = if results.next == 0 { results.ids.len() } else {
-                            logic::pinned_total(int(&found["total_count"]), results.ids.len())
-                        };
-                        results.current = if before < results.ids.len() { before } else { 0 };
-                        if let Some(&id) = results.ids.get(results.current) {
-                            this.jump_in_open(id, cx);
-                        }
+                let query = this.convo.find_sender_input.read(cx).text().trim().to_string();
+                let mut rows = this.local_find_senders(&query);
+                let members = result.ok().and_then(|found| found["members"].as_array().cloned()).unwrap_or_default();
+                for member in &members {
+                    let sender = match member["member_id"]["@type"].as_str() {
+                        Some("messageSenderUser") => find::FindSender::User(int(&member["member_id"]["user_id"])),
+                        Some("messageSenderChat") => find::FindSender::Chat(int(&member["member_id"]["chat_id"])),
+                        _ => continue,
+                    };
+                    if rows.iter().any(|row| row.sender == Some(sender)) {
+                        continue;
                     }
-                    Err(_) => results.failed = true,
+                    let you = matches!(sender, find::FindSender::User(id) if id == this.store.me);
+                    if let Some(person) = this.find_person(sender, you) {
+                        rows.push(person);
+                    }
                 }
+                this.convo.find_senders = rows;
                 cx.notify();
             }).ok();
         }).detach();
+        cx.notify();
+    }
+
+    fn pick_find_sender(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(person) = self.convo.find_senders.get(ix) else { return };
+        let sender = person.sender;
+        let name = person.name.clone();
+        if let Some(results) = &mut self.convo.find_results {
+            results.sender = sender;
+            results.sender_name = if sender.is_some() { name } else { SharedString::default() };
+        }
+        self.convo.find_panel = FindPanel::Closed;
+        self.convo.find_sender_seq += 1;
+        window.focus(&self.convo.find_input.focus_handle(cx), cx);
+        self.find_messages(0, cx);
     }
 
     /// A page of the pinned messages on screen, from `from` towards older
@@ -1092,7 +1563,7 @@ impl Hotline {
                         if attempt == 0 && partial {
                             return false;
                         }
-                        this.show_notice("That message is no longer available.", cx);
+                        this.find_source_missing(message_id, cx);
                         return true;
                     }
                     this.store.replace_window(chat_id, &page);

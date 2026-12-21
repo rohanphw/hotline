@@ -1,5 +1,6 @@
 //! Root view: owns all state, pumps TDLib updates, and routes user intent.
 
+mod calendar;
 mod app_lock;
 mod attachments;
 mod auth;
@@ -10,6 +11,7 @@ mod group_call;
 mod convo;
 mod create;
 mod frame_log;
+mod global_search;
 mod info;
 mod inline;
 pub mod lifecycle;
@@ -504,6 +506,8 @@ pub struct Hotline {
     list_key: ListKey,
     results: Option<Vec<i64>>,
     search_seq: u64,
+    /// Paginated message hits for the sidebar query. Chat ids stay in `results`.
+    global: global_search::State,
     chats_scroll: UniformListScrollHandle,
     loading_lists: HashSet<ListKey>,
     exhausted_lists: HashSet<ListKey>,
@@ -728,6 +732,7 @@ impl Hotline {
             list_key: ListKey::Main,
             results: None,
             search_seq: 0,
+            global: global_search::State::default(),
             chats_scroll: UniformListScrollHandle::new(),
             loading_lists: HashSet::new(),
             exhausted_lists: HashSet::new(),
@@ -805,6 +810,7 @@ impl Hotline {
         }
         // Feature areas keep their own state; each sees every update.
         for update in &batch {
+            repaint |= self.global.apply_delete(update);
             self.info_update(update, cx);
             self.manage_update(update, cx);
             self.create_update(update, cx);
@@ -949,6 +955,7 @@ impl Hotline {
                     self.bots = bots::Bots::default();
                     self.cancel_attachments(cx);
                     self.results = None;
+                    self.global.reset("");
                     self.loading_lists.clear();
                     self.exhausted_lists.clear();
                     Self::pump(updates, cx);
@@ -1302,6 +1309,8 @@ impl Hotline {
         self.keyboard.cursor = None;
         self.search_seq += 1;
         let seq = self.search_seq;
+        // Drop message hits immediately so a slow page cannot survive a new query.
+        self.global.reset(&query);
         if query.is_empty() {
             self.results = None;
             cx.notify();
@@ -1315,23 +1324,19 @@ impl Hotline {
             json!({"@type": "searchChatsOnServer", "query": query, "limit": 30}),
             json!({"@type": "searchPublicChats", "query": query}),
         ];
-        self.results.get_or_insert_with(Vec::new);
-        let mut first = true;
+        // Empty immediately. Later pages only append, so a late local reply
+        // cannot wipe username hits that already arrived.
+        self.results = Some(Vec::new());
         for request in requests {
             let response = self.store.td.request(request);
-            let replace = first;
-            first = false;
             cx.spawn(async move |this, cx| {
                 let Ok(value) = response.await else { return };
                 this.update(cx, |this, cx| {
                     if this.search_seq != seq {
                         return;
                     }
+                    let Some(results) = this.results.as_mut() else { return };
                     let ids = value["chat_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64);
-                    let results = this.results.get_or_insert_with(Vec::new);
-                    if replace {
-                        results.clear();
-                    }
                     for id in ids {
                         if !results.contains(&id) {
                             results.push(id);
@@ -1343,23 +1348,41 @@ impl Hotline {
             })
             .detach();
         }
+        self.global_load(cx);
+        cx.notify();
     }
 
     fn clear_search(&mut self, cx: &mut Context<Self>) {
         self.keyboard.cursor = None;
         self.search_seq += 1;
         self.results = None;
+        self.global.reset("");
         self.search.update(cx, |input, cx| input.clear(cx));
     }
 
     fn open_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A message highlight wins. Otherwise Enter still opens the selected
+        // chat or username, or the first message when no chat matched.
+        if let Some(ix) = self.global.cursor {
+            if ix < self.global.hits.len() {
+                self.open_global_hit(ix, window, cx);
+                return;
+            }
+            self.global.cursor = None;
+        }
         if let Some(chat_id) = self.selected_row() {
+            self.global.cursor = None;
             self.select_chat(chat_id, window, cx);
+            return;
+        }
+        if self.results.is_some() && !self.global.hits.is_empty() {
+            self.open_global_hit(0, window, cx);
         }
     }
 
     fn step_chat(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         if self.navigation_blocked() { return; }
+        self.global.cursor = None;
         let open = self.store.open.as_ref().map(|o| o.chat_id);
         let chats = self.visible_chats();
         if chats.is_empty() {
@@ -1383,6 +1406,7 @@ impl Hotline {
         self.settings.open = false;
         self.menu = None;
         if self.store.open.as_ref().is_some_and(|o| o.chat_id == chat_id && o.thread.is_none()) {
+            self.uncover_open_chat(window, cx);
             self.focus_composer(window, cx);
             cx.notify();
             return;
@@ -2326,8 +2350,15 @@ impl Render for Hotline {
             }))
             // Files and images pasted into the composer, which passes them on.
             .on_action(cx.listener(|this, _: &crate::input::Paste, window, cx| this.paste_files(window, cx)))
-            .on_key_down(cx.listener(Self::navigate))
-            .on_action(cx.listener(|this, _: &FocusChats, window, cx| this.focus_chats(window, cx)))
+            .on_key_down(cx.listener(|this, event, window, cx| {
+                if !this.global_search_key(event, window, cx) {
+                    this.navigate(event, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusChats, window, cx| {
+                this.global.cursor = None;
+                this.focus_chats(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| this.focus_composer(window, cx)))
             .on_action(cx.listener(|this, _: &NextFolder, window, cx| this.step_folder(false, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousFolder, window, cx| this.step_folder(true, window, cx)))

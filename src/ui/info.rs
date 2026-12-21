@@ -3,6 +3,7 @@
 //! This file holds the state and the actions; `view` draws it and `model`
 //! holds the pure logic (statuses, rights, what is allowed, request building).
 
+mod gallery;
 mod model;
 mod view;
 
@@ -21,6 +22,7 @@ use crate::{
     store::{ChatKind, Status},
     td::TdError,
     theme, util,
+    ui::calendar::Calendar,
 };
 
 /// Members fetched per request.
@@ -46,6 +48,8 @@ enum Screen {
     Add(i64),
     Promote { chat_id: i64, user_id: i64 },
     Restrict { chat_id: i64, user_id: i64 },
+    /// Photos, videos, files, links, music and voice from one chat.
+    Gallery(i64),
 }
 
 /// A destructive action waiting for its second click.
@@ -215,6 +219,9 @@ pub struct State {
     picker: Picker,
     rights_edit: Option<RightsEdit>,
     restrict_edit: Option<RestrictEdit>,
+    gallery: Option<gallery::Session>,
+    gallery_calendar: Calendar,
+    gallery_calendar_open: bool,
 
     /// Users known to be contacts (from `updateUser`).
     contacts: HashSet<i64>,
@@ -232,6 +239,7 @@ pub struct State {
     picker_search: Entity<TextInput>,
     tag_input: Entity<TextInput>,
     members_scroll: UniformListScrollHandle,
+    gallery_scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -240,6 +248,8 @@ impl State {
         let member_search = cx.new(|cx| TextInput::new(cx, "Search"));
         let picker_search = cx.new(|cx| TextInput::new(cx, "Search people"));
         let tag_input = cx.new(|cx| TextInput::new(cx, "Custom title"));
+    let mut gallery_calendar = Calendar::default();
+    gallery_calendar.id = "gallery".into();
 
         let subscriptions = vec![
             cx.subscribe_in(&member_search, window, |this, input, event, _, cx| match event {
@@ -293,6 +303,9 @@ impl State {
             picker: Picker::default(),
             rights_edit: None,
             restrict_edit: None,
+            gallery: None,
+            gallery_calendar,
+            gallery_calendar_open: false,
             contacts: HashSet::new(),
             online: HashMap::new(),
             confirm: None,
@@ -304,6 +317,7 @@ impl State {
             picker_search,
             tag_input,
             members_scroll: UniformListScrollHandle::new(),
+            gallery_scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -327,6 +341,9 @@ impl State {
         self.picker = Picker::default();
         self.rights_edit = None;
         self.restrict_edit = None;
+        self.gallery = None;
+        self.gallery_calendar_open = false;
+        self.gallery_calendar.selected = None;
         self.confirm = None;
         self.toggled = None;
     }
@@ -353,7 +370,9 @@ impl State {
     fn sync_open(&mut self) {
         let chat = self.stack.iter().rev().find_map(|screen| match *screen {
             Screen::Chat(id) | Screen::Members(id) | Screen::Add(id) => Some(id),
-            Screen::Promote { chat_id, .. } | Screen::Restrict { chat_id, .. } => Some(chat_id),
+            Screen::Promote { chat_id, .. } | Screen::Restrict { chat_id, .. } | Screen::Gallery(chat_id) => {
+                Some(chat_id)
+            }
             Screen::User { chat, via, .. } => chat.or(via),
         });
         self.open = Some(chat.unwrap_or(self.root));
@@ -435,6 +454,7 @@ impl Hotline {
                 self.load_info_profile(user_id, chat, via, cx);
             }
             Some(Screen::Add(_)) if fresh => self.load_picker(cx),
+            Some(Screen::Gallery(chat_id)) => self.enter_gallery(chat_id, fresh, cx),
             _ => {}
         }
         cx.notify();
@@ -1539,6 +1559,190 @@ impl Hotline {
         .detach();
     }
 
+    // -- shared media ---------------------------------------------------------------
+
+    /// Topic of `chat_id` when that conversation is on screen.
+    /// `None` means another chat is open, so the gallery keeps its scope.
+    fn gallery_topic(&self, chat_id: i64) -> Option<Option<i32>> {
+        let open = self.store.open.as_ref()?;
+        if open.chat_id != chat_id {
+            return None;
+        }
+        if open.topic_list {
+            return Some(None);
+        }
+        Some(match open.thread.as_ref().map(|thread| thread.topic).unwrap_or(0) {
+            0 => None,
+            topic => Some(topic),
+        })
+    }
+
+    fn open_shared_media(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        if self.store.chats.contains_key(&chat_id) {
+            self.info_push(Screen::Gallery(chat_id), cx);
+        }
+    }
+
+    fn enter_gallery(&mut self, chat_id: i64, fresh: bool, cx: &mut Context<Self>) {
+        let topic = self.gallery_topic(chat_id);
+        let replace = fresh || self.info.gallery.as_ref().is_none_or(|session| session.chat_id != chat_id);
+        if replace {
+            let mut session = gallery::Session::new(chat_id, topic.unwrap_or(None));
+            let launch = session.open();
+            self.info.gallery = Some(session);
+            self.info.gallery_calendar_open = false;
+            self.info.gallery_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+            self.launch_gallery(launch, cx);
+        } else if let Some(topic) = topic {
+            self.retarget_gallery(topic, cx);
+        }
+    }
+
+    fn retarget_gallery(&mut self, topic: Option<i32>, cx: &mut Context<Self>) {
+        let Some(session) = self.info.gallery.as_mut() else { return };
+        let Some(launch) = session.change_topic(topic) else { return };
+        self.info.gallery_calendar_open = false;
+        self.info.gallery_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+        self.launch_gallery(Some(launch), cx);
+    }
+
+    fn set_gallery_kind(&mut self, kind: gallery::MediaKind, cx: &mut Context<Self>) {
+        let Some(session) = self.info.gallery.as_mut() else { return };
+        let Some(launch) = session.change_kind(kind) else { return };
+        self.info.gallery_calendar_open = false;
+        self.info.gallery_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+        self.launch_gallery(Some(launch), cx);
+        cx.notify();
+    }
+
+    fn toggle_gallery_calendar(&mut self, cx: &mut Context<Self>) {
+        self.info.gallery_calendar_open = !self.info.gallery_calendar_open;
+        cx.notify();
+    }
+
+    fn gallery_month_changed(&mut self, mut calendar: Calendar, cx: &mut Context<Self>) {
+        calendar.id = self.info.gallery_calendar.id.clone();
+        self.info.gallery_calendar = calendar;
+        cx.notify();
+    }
+
+    fn gallery_select_date(&mut self, start: i32, end: i32, cx: &mut Context<Self>) {
+        let day = util::local(i64::from(start));
+        if self.info.gallery_calendar.year == day.year && u32::from(self.info.gallery_calendar.month) == day.month {
+            self.info.gallery_calendar.selected = Some(day.day as u8);
+        }
+        self.info.gallery_calendar_open = false;
+        let Some(session) = self.info.gallery.as_mut() else { return };
+        let Some(launch) = session.choose_range(start, end) else {
+            cx.notify();
+            return;
+        };
+        self.info.gallery_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+        self.launch_gallery(Some(launch), cx);
+        cx.notify();
+    }
+
+    fn gallery_clear_date(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.info.gallery.as_mut() else { return };
+        let Some(launch) = session.clear_range() else { return };
+        self.info.gallery_calendar.selected = None;
+        self.info.gallery_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+        self.launch_gallery(Some(launch), cx);
+        cx.notify();
+    }
+
+    fn gallery_retry(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.info.gallery.as_mut() else { return };
+        let Some(launch) = session.retry() else { return };
+        self.launch_gallery(Some(launch), cx);
+        cx.notify();
+    }
+
+    fn load_gallery_more(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.info.gallery.as_mut() else { return };
+        let Some(from) = session.more() else { return };
+        let token = session.search_token;
+        self.request_gallery_search(from, token, cx);
+    }
+
+    /// Open the message the gallery row came from, in its own topic.
+    fn open_gallery_message(&mut self, chat_id: i64, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if message_id == 0 {
+            return;
+        }
+        if window.viewport_size().width < crate::theme::px(theme::THREE_COLUMN_MIN) {
+            self.close_info(cx);
+        }
+        self.jump_to_message(chat_id, message_id, cx);
+    }
+
+    fn launch_gallery(&mut self, follow: Option<gallery::Follow>, cx: &mut Context<Self>) {
+        let Some(session) = self.info.gallery.as_ref() else { return };
+        let token = session.search_token;
+        match follow {
+            Some(gallery::Follow::Search(from)) => self.request_gallery_search(from, token, cx),
+            Some(gallery::Follow::Date(end)) => self.request_gallery_date(end, token, cx),
+            None => {}
+        }
+    }
+
+    fn request_gallery_search(&mut self, from: i64, token: u64, cx: &mut Context<Self>) {
+        let Some(session) = self.info.gallery.as_ref() else { return };
+        if session.search_token != token {
+            return;
+        }
+        let kind = session.kind;
+        let request = gallery::search_request(session.chat_id, session.topic, kind, from);
+        self.info_request(request, cx, move |this, result, cx| {
+            let launch = match result {
+                Ok(value) => {
+                    this.note_gallery_files(&value, kind);
+                    let found = gallery::parse_found(&value, kind);
+                    match this.info.gallery.as_mut() {
+                        Some(session) => session.ingest_search(token, from, found),
+                        None => None,
+                    }
+                }
+                Err(error) => {
+                    let message = model::friendly_error(&error);
+                    if let Some(session) = this.info.gallery.as_mut() {
+                        session.fail_search(token, message);
+                    }
+                    None
+                }
+            };
+            this.launch_gallery(launch, cx);
+        });
+    }
+
+    fn request_gallery_date(&mut self, end: i32, token: u64, cx: &mut Context<Self>) {
+        let Some(session) = self.info.gallery.as_ref() else { return };
+        if session.search_token != token {
+            return;
+        }
+        let request = gallery::message_by_date(session.chat_id, end);
+        self.info_request(request, cx, move |this, result, cx| {
+            let reply = match result {
+                Ok(value) => gallery::DateReply::Message {
+                    id: model::int(&value["id"]),
+                    date: model::int(&value["date"]),
+                },
+                Err(error) if gallery::date_missing(error.code) => gallery::DateReply::Missing,
+                Err(error) => gallery::DateReply::Failed(model::friendly_error(&error).into()),
+            };
+            let follow = this.info.gallery.as_mut().and_then(|session| session.ingest_date(token, reply));
+            this.launch_gallery(follow, cx);
+        });
+    }
+
+    fn note_gallery_files(&mut self, page: &Value, kind: gallery::MediaKind) {
+        for message in page["messages"].as_array().into_iter().flatten() {
+            gallery::each_file(message, kind, |file| {
+                self.store.register_file(file);
+            });
+        }
+    }
+
     // -- updates ------------------------------------------------------------------
 
     /// Sees every TDLib update, after the store has applied it.
@@ -1623,6 +1827,21 @@ impl Hotline {
                     None => false,
                 }
             }
+            "updateDeleteMessages" => {
+                if update["from_cache"] == true {
+                    false
+                } else {
+                    let chat_id = model::int(&update["chat_id"]);
+                    let ids: Vec<i64> = update["message_ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(model::int)
+                        .filter(|id| *id != 0)
+                        .collect();
+                    self.info.gallery.as_mut().is_some_and(|session| session.chat_id == chat_id && session.forget(&ids))
+                }
+            }
             "updateChatPermissions" => {
                 let chat_id = model::int(&update["chat_id"]);
                 match info.group.as_mut().filter(|g| g.chat_id == chat_id) {
@@ -1638,6 +1857,12 @@ impl Hotline {
         };
         if changed {
             cx.notify();
+        }
+        let continue_gallery = self.info.gallery.as_ref().is_some_and(|session| {
+            session.items.is_empty() && !session.done && !session.loading && session.error.is_none() && !session.pending_range
+        });
+        if continue_gallery {
+            self.load_gallery_more(cx);
         }
     }
 }

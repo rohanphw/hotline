@@ -255,7 +255,7 @@ impl Hotline {
                 .children(open_chat);
             // Below the header, and below the pinned bar when there is one.
             let top = if self.shown_pin().is_some() && !pin_inline { 116. } else { 70. } + if self.player.bar_visible() { super::player::BAR_HEIGHT } else { 0. };
-            let top = top + if self.find_open() { super::convo::FIND_HEIGHT } else { 0. };
+            let top = top + if self.find_open() { super::convo::find_bar_height(self.find_has_filters()) } else { 0. };
             div().absolute().top(px(top)).left_0().w_full().px(px(16.)).flex().justify_center().child(motion::appear(
                 toast,
                 ElementId::NamedInteger("notice-in".into(), self.notice_seq),

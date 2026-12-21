@@ -11,6 +11,7 @@ mod manage;
 mod media;
 mod recorder;
 mod secret;
+mod search;
 mod stories;
 mod topics;
 pub mod stickers;
@@ -38,6 +39,10 @@ pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
         return Some(answer);
     }
     if let Some(answer) = stickers::handle(request) {
+        return Some(answer);
+    }
+    // Global message search and date jumps read every chat's history.
+    if let Some(answer) = search::handle(request) {
         return Some(answer);
     }
     let kind = request["@type"].as_str().unwrap_or("");

@@ -9,7 +9,7 @@
 
 use std::cell::Cell;
 
-use gpui::{Action, App, Window, WindowHandle, actions};
+use gpui::{Action, AnyWindowHandle, App, Window, WindowHandle, actions};
 
 use super::Hotline;
 
@@ -57,7 +57,9 @@ pub fn install(window: WindowHandle<Hotline>, cx: &mut App) {
         })
         .ok();
     cx.on_action(move |_: &CloseWindow, cx| {
-        cx.defer(move |cx| { window.update(cx, |_, window, cx| hide(window, cx)).ok(); });
+        // hide acquires the root view for App Lock. A typed window update
+        // would already hold that view and panic on the second borrow.
+        cx.defer(move |cx| { AnyWindowHandle::from(window).update(cx, |_, window, cx| hide(window, cx)).ok(); });
     });
     cx.on_action(move |_: &ShowWindow, cx| cx.defer(move |cx| show(window, cx)));
     cx.on_action(move |_: &super::ResetZoom, cx| {
