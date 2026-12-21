@@ -274,14 +274,26 @@ fn best_match(samples: &VecDeque<i16>, base: usize, channels: usize, tail: usize
         let at = (frame - base) * channels;
         (0..channels).map(|c| samples[at + c] as f32).sum()
     };
+    // The candidates overlap heavily. Mix each frame once so the search
+    // fits in the audio callback, without allocating on the audio thread.
+    let mut reference = [0.; OVERLAP / 2];
+    for (i, sample) in reference.iter_mut().enumerate() {
+        *sample = mid(tail + 2 * i);
+    }
+    let mut window = [0.; 2 * SEARCH + OVERLAP];
+    for (i, sample) in window[..to - from + OVERLAP].iter_mut().enumerate() {
+        *sample = mid(from + i);
+    }
     let mut best = (f32::MIN, around);
     for start in from..=to {
         let (mut dot, mut energy) = (0f32, 1f32);
         // Every other frame is plenty to judge alignment.
-        for i in (0..OVERLAP).step_by(2) {
-            let (a, b) = (mid(tail + i), mid(start + i));
-            dot += a * b;
+        let mut i = 0;
+        while i < reference.len() {
+            let b = window[start - from + 2 * i];
+            dot += reference[i] * b;
             energy += b * b;
+            i += 1;
         }
         let score = dot / energy.sqrt();
         if score > best.0 {
@@ -794,6 +806,26 @@ mod tests {
             let jump = out.windows(2).fold(0f32, |m, w| m.max((w[1] - w[0]).abs()));
             assert!(jump < 0.05, "{jump}");
         }
+    }
+
+    #[test]
+    fn double_speed_render_keeps_up_with_the_device() {
+        let mut player = loaded(sine(440., 2.));
+        render(&player, 0.1, RATE);
+        player.set_speed(2.);
+        // The device requests one block at a time. A slow refill can miss
+        // its deadline even if the average throughput is high enough.
+        let mut block = [0.; 512];
+        let deadline = std::time::Duration::from_secs_f64(block.len() as f64 / RATE as f64);
+        let mut missed = 0;
+        for _ in 0..50 {
+            let start = std::time::Instant::now();
+            player.shared.render(&mut block, 1, RATE);
+            if start.elapsed() > deadline {
+                missed += 1;
+            }
+        }
+        assert!(missed < 5, "missed {missed} of 50 audio deadlines");
     }
 
     #[test]
