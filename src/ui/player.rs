@@ -22,10 +22,11 @@ use std::{
     time::Duration,
 };
 
+use crate::theme::px;
 use gpui::{
     AnyElement, Bounds, Context, CursorStyle, DispatchPhase, ElementId, FontWeight, HitboxBehavior, Hsla, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels, RenderImage, Rgba, SharedString,
-    canvas, div, fill, img, point, prelude::*, px, size,
+    canvas, div, fill, img, point, prelude::*, size,
 };
 use serde_json::json;
 
@@ -876,8 +877,8 @@ impl Hotline {
             move |bounds, hitbox, window, _| {
                 const BAR: f32 = 2.5;
                 const GAP: f32 = 1.5;
-                let width: f32 = bounds.size.width.into();
-                let height: f32 = bounds.size.height.into();
+                let width: f32 = f32::from(bounds.size.width) / crate::theme::scale();
+                let height: f32 = f32::from(bounds.size.height) / crate::theme::scale();
                 let count = (((width + GAP) / (BAR + GAP)).floor() as usize).max(1);
                 let bars = decode::resample_waveform(&levels, count);
                 for (ix, level) in bars.iter().enumerate() {
@@ -890,7 +891,7 @@ impl Hotline {
                 window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
                 let at = move |position: gpui::Point<Pixels>| -> f32 {
                     let (x, left): (f32, f32) = (position.x.into(), bounds.origin.x.into());
-                    playback::seek_target(x, left, width, 1.) as f32
+                    playback::seek_target(x, left, f32::from(bounds.size.width), 1.) as f32
                 };
                 let view = this.clone();
                 window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
@@ -1156,8 +1157,8 @@ fn ring(fraction: f32, thickness: f32, color: impl Into<Hsla>, inset: f32) -> gp
             if fraction <= 0. {
                 return;
             }
-            let width: f32 = bounds.size.width.into();
-            let height: f32 = bounds.size.height.into();
+            let width: f32 = f32::from(bounds.size.width) / crate::theme::scale();
+            let height: f32 = f32::from(bounds.size.height) / crate::theme::scale();
             let radius = width.min(height) / 2. - inset - thickness / 2.;
             if radius <= 0. {
                 return;

@@ -121,3 +121,35 @@ pub fn accent_gradient() -> Background {
         linear_color_stop(hex(0x1f6bea), 1.),
     )
 }
+
+// Interface dimensions are logical points. Native event positions and already
+// measured bounds are in window pixels and must not be scaled a second time.
+thread_local! {
+    static UI_PERCENT: std::cell::Cell<u16> = const { std::cell::Cell::new(100) };
+}
+
+pub fn zoom_percent(value: i64) -> u16 {
+    value.clamp(80, 150) as u16
+}
+
+pub fn set_zoom(percent: u16) {
+    UI_PERCENT.set(zoom_percent(percent.into()));
+}
+
+pub fn scale() -> f32 {
+    f32::from(UI_PERCENT.get()) / 100.
+}
+
+pub fn px(points: f32) -> gpui::Pixels {
+    gpui::px(points * scale())
+}
+
+#[test]
+fn zoom_scales_interface_points_within_limits() {
+    set_zoom(10);
+    assert_eq!(px(20.), gpui::px(16.));
+    set_zoom(200);
+    assert_eq!(px(20.), gpui::px(30.));
+    set_zoom(100);
+    assert_eq!(px(20.), gpui::px(20.));
+}

@@ -2,9 +2,10 @@
 //! media viewer: a progress bar that can be dragged, and a few glyphs the
 //! icon set doesn't have.
 
+use crate::theme::px;
 use gpui::{
     Bounds, Canvas, Context, CursorStyle, DispatchPhase, Hitbox, HitboxBehavior, Hsla, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Styled, canvas, fill, point, px, size,
+    MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, Styled, canvas, fill, point, size,
 };
 
 use super::{Hotline, Seek};
@@ -26,8 +27,8 @@ pub(super) fn seek_bar(
     canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |bounds, hitbox, window, _| {
-            let width: f32 = bounds.size.width.into();
-            let height: f32 = bounds.size.height.into();
+            let width: f32 = f32::from(bounds.size.width) / crate::theme::scale();
+            let height: f32 = f32::from(bounds.size.height) / crate::theme::scale();
             const TRACK: f32 = 3.;
             let top = bounds.origin.y + px((height - TRACK) / 2.);
             let bar = |from: f32, to: f32, color: Hsla| {
@@ -55,7 +56,7 @@ pub(super) fn seek_bar(
             window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
             let at = move |position: Point<Pixels>| -> f32 {
                 let (x, left): (f32, f32) = (position.x.into(), bounds.origin.x.into());
-                playback::seek_target(x, left, width, 1.) as f32
+                playback::seek_target(x, left, f32::from(bounds.size.width), 1.) as f32
             };
             let view = this.clone();
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
@@ -96,7 +97,7 @@ pub(super) fn glyph(kind: Glyph, side: f32, color: impl Into<Hsla>) -> gpui::Div
     let drawing = canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let side: f32 = bounds.size.width.min(bounds.size.height).into();
+            let side: f32 = f32::from(bounds.size.width.min(bounds.size.height)) / crate::theme::scale();
             let at = |x: f32, y: f32| bounds.origin + point(px(x * side), px(y * side));
             let paint = |path: PathBuilder, window: &mut gpui::Window| {
                 if let Ok(path) = path.build() {

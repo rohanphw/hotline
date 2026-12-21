@@ -60,6 +60,11 @@ pub fn install(window: WindowHandle<Hotline>, cx: &mut App) {
         cx.defer(move |cx| { window.update(cx, |_, window, cx| hide(window, cx)).ok(); });
     });
     cx.on_action(move |_: &ShowWindow, cx| cx.defer(move |cx| show(window, cx)));
+    cx.on_action(move |_: &super::ResetZoom, cx| {
+        if CLOSED.get() {
+            cx.defer(move |cx| show(window, cx));
+        }
+    });
     // With no key window AppKit routes menu commands to the application.
     // Dispatch directly into the restored window so activation needn't finish first.
     fn route<A: Action>(window: WindowHandle<Hotline>, cx: &mut App) {

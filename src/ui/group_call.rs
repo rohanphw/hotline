@@ -2,9 +2,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::theme::px;
 use gpui::{
     AnyElement, Context, Entity, Focusable, FontWeight, MouseButton, ObjectFit, SharedString, Subscription, Window, deferred,
-    div, prelude::*, px, surface,
+    div, prelude::*, surface,
 };
 use serde_json::{Value, json};
 
@@ -877,8 +878,8 @@ impl Hotline {
         let rows = shown.div_ceil(columns).max(1);
         let viewport = window.viewport_size();
         let gap = 10.;
-        let area_w = (f32::from(viewport.width) - 48.).max(200.);
-        let area_h = (f32::from(viewport.height) - 52. - 150.).max(160.);
+        let area_w = (f32::from(viewport.width) / crate::theme::scale() - 48.).max(200.);
+        let area_h = (f32::from(viewport.height) / crate::theme::scale() - 52. - 150.).max(160.);
         let tile_w = ((area_w - gap * (columns as f32 - 1.)) / columns as f32).min(if shown == 1 { 520. } else { 440. });
         let tile_h = ((area_h - gap * (rows as f32 - 1.)) / rows as f32).min(tile_w * 0.72);
 

@@ -2,10 +2,11 @@
 
 use std::{ops::Range, path::PathBuf};
 
+use crate::theme::px;
 use gpui::{
     AnyElement, App, Div, ElementId, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveText,
     Rgba, SharedString, Stateful, StrikethroughStyle, StyledText, Svg, UnderlineStyle, div, img,
-    prelude::*, px, svg,
+    prelude::*, svg,
 };
 
 use crate::{

@@ -64,7 +64,7 @@ use crate::{
 
 actions!(
     hotline,
-    [Quit, LockApp, FocusSearch, NextChat, PreviousChat, Dismiss, HideApp, Minimize, LogOut, OpenSettings, CheckForUpdates, NewChat, ChatInfo, FocusChats, FocusComposer, NextFolder, PreviousFolder, ChatMenu]
+    [ZoomIn, ZoomOut, ResetZoom, Quit, LockApp, FocusSearch, NextChat, PreviousChat, Dismiss, HideApp, Minimize, LogOut, OpenSettings, CheckForUpdates, NewChat, ChatInfo, FocusChats, FocusComposer, NextFolder, PreviousFolder, ChatMenu]
 );
 
 pub fn bind_keys(cx: &mut App) {
@@ -90,7 +90,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-tab", PreviousChat, None),
         KeyBinding::new("escape", Dismiss, None),
         KeyBinding::new("cmd-w", lifecycle::CloseWindow, None),
-        KeyBinding::new("cmd-0", lifecycle::ShowWindow, None),
+        KeyBinding::new("cmd-=", ZoomIn, None),
+        KeyBinding::new("cmd-+", ZoomIn, None),
+        KeyBinding::new("cmd-shift-=", ZoomIn, None),
+        KeyBinding::new("cmd--", ZoomOut, None),
+        KeyBinding::new("cmd-0", ResetZoom, None),
     ]);
 }
 
@@ -640,6 +644,7 @@ impl Hotline {
         let prefs = Prefs::load();
         motion::set_reduced(prefs.reduce_motion);
         util::set_twelve_hour(prefs.twelve_hour);
+        theme::set_zoom(prefs.zoom_percent);
         motion::set_window_active(window.is_window_active());
         stickers::set_loop(prefs.loop_stickers);
         stickers::install(cx);
@@ -1055,6 +1060,21 @@ impl Hotline {
         .detach();
     }
 
+    fn change_zoom(&mut self, step: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let percent = if step == 0 { 100 } else { theme::zoom_percent(i64::from(self.prefs.zoom_percent) + step) };
+        if percent == self.prefs.zoom_percent {
+            return;
+        }
+        self.prefs.zoom_percent = percent;
+        self.prefs.save();
+        theme::set_zoom(percent);
+        if let Some(open) = &self.store.open {
+            open.list.remeasure();
+        }
+        window.refresh();
+        cx.notify();
+    }
+
     // -- trackpad swipes ----------------------------------------------------
 
     /// Feed a scroll event to the swipe recognizer. A deliberate two-finger
@@ -1064,7 +1084,7 @@ impl Hotline {
         let gpui::ScrollDelta::Pixels(delta) = event.delta else { return };
         let started = event.touch_phase == gpui::TouchPhase::Started;
         if let Some(back) = self.swipe.feed(f32::from(delta.x), f32::from(delta.y), started, Instant::now()) {
-            let over_sidebar = f32::from(event.position.x) < theme::GAP * 3. + theme::RAIL_WIDTH + theme::SIDEBAR_WIDTH;
+            let over_sidebar = event.position.x < theme::px(theme::GAP * 3. + theme::RAIL_WIDTH + theme::SIDEBAR_WIDTH);
             self.swiped(back, over_sidebar, window, cx);
         }
     }
@@ -1125,7 +1145,7 @@ impl Hotline {
         let ready = self.store.auth == Auth::Ready;
         // In a narrow window the side panel covers the conversation, and
         // with it the conversation's own notice.
-        let roomy = window.viewport_size().width >= gpui::px(theme::THREE_COLUMN_MIN);
+        let roomy = window.viewport_size().width >= crate::theme::px(theme::THREE_COLUMN_MIN);
         let covered = !roomy && (self.info.open.is_some() || self.manage.open.is_some());
         if ready && self.settings.open || ready && self.store.open.is_some() && !covered {
             return None;
@@ -1136,23 +1156,23 @@ impl Hotline {
     fn notice_overlay(&self) -> Option<gpui::AnyElement> {
         let text = self.notice.clone()?;
         let toast = div()
-            .max_w(gpui::px(460.))
-            .px(gpui::px(16.))
-            .py(gpui::px(8.))
-            .rounded(gpui::px(theme::RADIUS_TOAST))
+            .max_w(crate::theme::px(460.))
+            .px(crate::theme::px(16.))
+            .py(crate::theme::px(8.))
+            .rounded(crate::theme::px(theme::RADIUS_TOAST))
             .bg(theme::RAISED)
             .border_1()
             .border_color(theme::EDGE)
             .shadow_lg()
-            .text_size(gpui::px(13.))
+            .text_size(crate::theme::px(13.))
             .child(text);
         Some(
             div()
                 .absolute()
-                .top(gpui::px(70.))
+                .top(crate::theme::px(70.))
                 .left_0()
                 .w_full()
-                .px(gpui::px(16.))
+                .px(crate::theme::px(16.))
                 .flex()
                 .justify_center()
                 .child(motion::appear(
@@ -2233,8 +2253,8 @@ impl Render for Hotline {
             .size_full()
             .bg(theme::BG)
             .text_color(theme::TEXT)
-            .text_size(gpui::px(14.))
-            .line_height(gpui::px(20.))
+            .text_size(crate::theme::px(14.))
+            .line_height(crate::theme::px(20.))
             .font_family(".SystemUIFont")
             .track_focus(&self.focus)
             .when(self.app_lock.enabled, |root| root
@@ -2269,6 +2289,9 @@ impl Render for Hotline {
             .on_action(cx.listener(|this, _: &NextFolder, window, cx| this.step_folder(false, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousFolder, window, cx| this.step_folder(true, window, cx)))
             .on_action(cx.listener(|this, _: &ChatMenu, window, cx| this.chat_menu(window, cx)))
+            .on_action(cx.listener(|this, _: &ZoomIn, w, cx| this.change_zoom(10, w, cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, w, cx| this.change_zoom(-10, w, cx)))
+            .on_action(cx.listener(|this, _: &ResetZoom, w, cx| this.change_zoom(0, w, cx)))
             .on_action(cx.listener(|_, _: &Quit, _, cx| {
                 cx.quit();
             }))
@@ -2309,12 +2332,12 @@ impl Render for Hotline {
                     // Floating rounded panels on the black canvas. Each column is
                     // its own cached view (see `region`), so a hover or animation
                     // in one column doesn't redraw the others.
-                    let gap = gpui::px(theme::GAP);
+                    let gap = crate::theme::px(theme::GAP);
                     // Chat info and group management share one side panel.
                     let side = !self.settings.open && (self.manage.open.is_some() || self.info.open.is_some());
                     // In a wide window the side panel is a third column;
                     // otherwise it takes the conversation's place.
-                    let roomy = window.viewport_size().width >= gpui::px(theme::THREE_COLUMN_MIN);
+                    let roomy = window.viewport_size().width >= crate::theme::px(theme::THREE_COLUMN_MIN);
                     let root = root
                         .flex()
                         .p(gap)
@@ -2370,7 +2393,7 @@ impl Render for Hotline {
         // Keep a narrow drag target above full-window overlays without
         // intercepting their controls or the traffic lights.
         let root = root.when(ready && self.navigation_blocked(), |root| {
-            let strip = div().id("overlay-drag").absolute().top_0().left_0().w_full().h(gpui::px(theme::GAP))
+            let strip = div().id("overlay-drag").absolute().top_0().left_0().w_full().h(crate::theme::px(theme::GAP))
                 .child(auth::drag_strip().h_full().occlude());
             root.child(gpui::deferred(strip).with_priority(4))
         });

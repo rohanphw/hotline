@@ -20,9 +20,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::theme::px;
 use gpui::{
     Animation, AnimationExt, AnyElement, Div, ElementId, IntoElement, ParentElement, Rgba, Styled, div,
-    ease_out_quint, px,
+    ease_out_quint,
 };
 
 pub const FAST: u64 = 140;

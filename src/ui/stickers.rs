@@ -22,10 +22,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::theme::px;
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Context, Corners, Div, ElementId, EntityId, Hitbox, HitboxBehavior, Hsla, MouseMoveEvent,
     ObjectFit, Pixels, RenderImage, SharedString, Stateful, TextLayout, WeakEntity, Window, canvas, div, img, point, prelude::*,
-    px, size,
+    size,
 };
 use serde_json::json;
 
@@ -217,7 +218,7 @@ fn failed(source: &Source, w: f32, h: f32) -> bool {
 
 /// Fit a picture of `w` x `h` in `bounds`, centered.
 fn contain(bounds: Bounds<Pixels>, w: f32, h: f32) -> Bounds<Pixels> {
-    let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let (bw, bh) = (f32::from(bounds.size.width) / crate::theme::scale(), f32::from(bounds.size.height) / crate::theme::scale());
     if w <= 0. || h <= 0. {
         return bounds;
     }

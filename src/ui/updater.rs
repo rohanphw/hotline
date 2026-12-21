@@ -2,8 +2,9 @@
 
 use std::time::{Duration, SystemTime};
 
+use crate::theme::px;
 use gpui::{
-    Animation, AnimationExt, AnyElement, Context, Div, FontWeight, Rgba, SharedString, div, prelude::*, px, relative,
+    Animation, AnimationExt, AnyElement, Context, Div, FontWeight, Rgba, SharedString, div, prelude::*, relative,
 };
 
 use super::{

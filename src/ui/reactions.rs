@@ -2,7 +2,8 @@
 //! the glyph drawn for a custom emoji or a paid Star.
 use super::*;
 use crate::store::{ReactionKind as Kind, Sending};
-use gpui::{AnyElement, Div, ObjectFit, img, px};
+use crate::theme::px;
+use gpui::{AnyElement, Div, ObjectFit, img};
 use std::sync::{Arc, LazyLock};
 use widgets::{ic, icon_button, tab_button};
 

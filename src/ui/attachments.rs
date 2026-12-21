@@ -1,7 +1,8 @@
 //! File selection and drops share a confirmation step. Keep the chat draft
 //! untouched until the user accepts the selection.
 use super::*;
-use gpui::{AnyElement, FontWeight, ObjectFit, img, px};
+use crate::theme::px;
+use gpui::{AnyElement, FontWeight, ObjectFit, img};
 use widgets::{ic, icon, icon_button, primary_button, tab_button};
 
 #[derive(PartialEq)]
@@ -467,7 +468,7 @@ impl Hotline {
         } else {
             format!("Send {count} attachments")
         };
-        let height = (f32::from(window.viewport_size().height) - 260.).clamp(120., 400.);
+        let height = (f32::from(window.viewport_size().height) / crate::theme::scale() - 260.).clamp(120., 400.);
         let mut list = div()
             .id("file-preview-list")
             .flex()

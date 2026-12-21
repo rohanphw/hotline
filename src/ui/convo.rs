@@ -7,7 +7,8 @@ mod overlay;
 
 use std::{collections::HashMap, ops::Range, time::Duration};
 
-use gpui::{AnyWindowHandle, App, AppContext, Context, Entity, Focusable, ListOffset, ScrollHandle, SharedString, Subscription, Window, px};
+use crate::theme::px;
+use gpui::{AnyWindowHandle, App, AppContext, Context, Entity, Focusable, ListOffset, ScrollHandle, SharedString, Subscription, Window};
 use serde_json::{Value, json};
 
 use logic::TgLink;

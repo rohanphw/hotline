@@ -2,9 +2,10 @@
 
 use std::time::Duration;
 
+use crate::theme::px;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, ClickEvent, Context, Div, ElementId, FontWeight, MouseButton, Rgba,
-    SharedString, Stateful, Window, div, ease_out_quint, prelude::*, px,
+    SharedString, Stateful, Window, div, ease_out_quint, prelude::*,
 };
 
 use super::{

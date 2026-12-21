@@ -1,6 +1,7 @@
 //! Privacy sub-pages: blocked users and two-step verification.
 
-use gpui::{AnyElement, Context, Entity, Focusable, FontWeight, SharedString, Subscription, Window, div, prelude::*, px};
+use crate::theme::px;
+use gpui::{AnyElement, Context, Entity, Focusable, FontWeight, SharedString, Subscription, Window, div, prelude::*};
 use serde_json::{Value, json};
 
 use super::{

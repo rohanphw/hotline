@@ -1,7 +1,8 @@
 //! Chat folders: the list (reorder, delete) and the editor (name, chat
 //! types, always-included and never-included chats).
 
-use gpui::{AnyElement, Context, Entity, Focusable, SharedString, Subscription, Window, div, prelude::*, px};
+use crate::theme::px;
+use gpui::{AnyElement, Context, Entity, Focusable, SharedString, Subscription, Window, div, prelude::*};
 use serde_json::{Value, json};
 
 use super::{

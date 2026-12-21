@@ -2,9 +2,10 @@
 //! the composer, the mention list, and the dialogs over the window (forward
 //! picker, invite preview, delete options).
 
+use crate::theme::px;
 use gpui::{
     AnyElement, Context, Div, ElementId, Focusable, FontWeight, MouseButton, MouseDownEvent, Rgba, SharedString, Stateful, Window,
-    div, prelude::*, px,
+    div, prelude::*,
 };
 
 use super::{BottomBar, Gone};

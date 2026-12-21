@@ -3,10 +3,11 @@
 
 use std::{cell::Cell, path::PathBuf};
 
+use crate::theme::px;
 use gpui::{
     AnyElement, App, Focusable, Context, Div, DragMoveEvent, ElementId, ExternalPaths, FontStyle, FontWeight,
     HighlightStyle, Hsla, InteractiveText, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, Rgba, SharedString,
-    Stateful, StrikethroughStyle, StyledText, UnderlineStyle, Window, anchored, deferred, div, img, list, prelude::*, px,
+    Stateful, StrikethroughStyle, StyledText, UnderlineStyle, Window, anchored, deferred, div, img, list, prelude::*,
 };
 
 use super::{Hotline, Menu, MenuTarget, auth::drag_strip, convo, motion, stickers, widgets::*};

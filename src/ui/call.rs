@@ -6,9 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::theme::px;
 use gpui::{
     AnyElement, Context, Div, FontWeight, ObjectFit, Rgba, SharedString, Stateful, SystemNotification,
-    Window, deferred, div, prelude::*, px, surface,
+    Window, deferred, div, prelude::*, surface,
 };
 use serde_json::json;
 

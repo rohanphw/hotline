@@ -10,9 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::theme::px;
 use gpui::{
     AnyElement, Context, Entity, Focusable, FontWeight, ObjectFit, SharedString, Subscription, Window, div, img,
-    prelude::*, px,
+    prelude::*,
 };
 use serde_json::{Value, json};
 

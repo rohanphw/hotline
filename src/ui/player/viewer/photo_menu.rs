@@ -4,7 +4,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gpui::{ClipboardItem, Context, Image, ImageFormat, MouseButton, Pixels, Point, Window, anchored, div, prelude::*, px};
+use crate::theme::px;
+use gpui::{ClipboardItem, Context, Image, ImageFormat, MouseButton, Pixels, Point, Window, anchored, div, prelude::*};
 
 use super::{Hotline, subject};
 use crate::{

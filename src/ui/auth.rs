@@ -3,9 +3,10 @@
 //! resend), login e-mail, two-step password (with e-mail recovery) and
 //! registering a brand-new account.
 
+use crate::theme::px;
 use gpui::{
     AnyElement, Focusable, Context, Div, Entity, FontWeight, SharedString, Stateful, Window, canvas, div,
-    fill, point, prelude::*, px, size,
+    fill, point, prelude::*, size,
 };
 use serde_json::json;
 

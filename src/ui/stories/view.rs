@@ -3,10 +3,11 @@
 
 use std::{path::PathBuf, time::Instant};
 
+use crate::theme::px;
 use gpui::{
     AnyElement, Background, Context, Div, ElementId, Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseUpEvent, ObjectFit, SharedString, Stateful, Window, deferred, div, img, linear_color_stop, linear_gradient,
-    prelude::*, px, relative,
+    prelude::*, relative,
 };
 
 use super::{Check, Hotline, Media, Posting, Sheet, model, model::StoryList};
@@ -231,7 +232,7 @@ impl Hotline {
             viewer.typing = typing;
         }
         let viewport = window.viewport_size();
-        let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
+        let (vw, vh) = (f32::from(viewport.width) / crate::theme::scale(), f32::from(viewport.height) / crate::theme::scale());
         let card_h = (vh - 48.).clamp(320., CARD_MAX_H);
         let card_w = (card_h * 9. / 16.).min(vw - 140.).max(220.);
         let card_left = (vw - card_w) / 2.;
@@ -393,7 +394,7 @@ impl Hotline {
                     } else if viewer.typing {
                         window.focus(&this.stories.focus, cx);
                     } else if tap {
-                        let x = f32::from(event.position.x) - card_left;
+                        let x = f32::from(event.position.x) / crate::theme::scale() - card_left;
                         this.step_story(x > card_w / 3., cx);
                     }
                     cx.notify();

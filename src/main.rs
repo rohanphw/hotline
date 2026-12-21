@@ -80,6 +80,11 @@ fn main() {
                 MenuItem::action("Paste", input::Paste),
                 MenuItem::action("Select All", input::SelectAll),
             ]),
+            Menu::new("View").items([
+                MenuItem::action("Zoom In", ui::ZoomIn),
+                MenuItem::action("Zoom Out", ui::ZoomOut),
+                MenuItem::action("Actual Size", ui::ResetZoom),
+            ]),
             Menu::new("Go").items([
                 MenuItem::action("New Chat…", ui::NewChat),
                 MenuItem::action("Chat Info", ui::ChatInfo),
