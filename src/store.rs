@@ -706,7 +706,7 @@ pub struct Message {
     pub mention: bool,
     /// Author's name on a signed channel post.
     pub signature: SharedString,
-    #[allow(dead_code)]
+    /// Album the message was sent in (`media_album_id`), or 0.
     pub album: i64,
     pub pinned: bool,
     /// The sender's tag in this group ("admin", a custom title), if any.
