@@ -130,4 +130,3 @@ fn order_out(window: &Window) {
         }
     }
 }
-

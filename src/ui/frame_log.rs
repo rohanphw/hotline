@@ -129,4 +129,3 @@ impl Element for Probe {
 fn ms(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.
 }
-

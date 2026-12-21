@@ -81,6 +81,21 @@ impl Recorded {
         }
     }
 
+    fn send_request(&self, chat_id: i64, thread: Option<(i64, i32)>, reply: Option<i64>) -> (Value, &'static str) {
+        let (content, uploading) = match self {
+            Recorded::Voice(note) => (voice_content(note), "chatActionUploadingVoiceNote"),
+            Recorded::Video(note) => (video_content(note), "chatActionUploadingVideoNote"),
+        };
+        let mut request = json!({"@type": "sendMessage", "chat_id": chat_id, "input_message_content": content});
+        if let Some(reply) = reply {
+            request["reply_to"] = json!({"@type": "inputMessageReplyToMessage", "message_id": reply});
+        }
+        if let Some((thread_id, topic)) = thread {
+            super::convo::logic::decorate_thread_send(&mut request, thread_id, topic);
+        }
+        (request, uploading)
+    }
+
     fn delete(&self) {
         match self {
             Recorded::Voice(note) => {
@@ -271,6 +286,14 @@ impl Hotline {
         let recording = self.recorder.active.is_some();
         self.recorder_cancel(cx);
         recording
+    }
+
+    /// A switch away and back can happen between recorder ticks.
+    pub(super) fn recorder_cancel_if_moved(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = &self.recorder.active else { return };
+        if !recording_destination(&self.store, active.chat_id, active.thread) {
+            self.recorder_cancel(cx);
+        }
     }
 
     /// Throw the recording away. Nothing is sent and the file is deleted.
@@ -690,19 +713,10 @@ impl Hotline {
             recorded.delete();
             return self.show_notice("That was too short to send.", cx);
         }
-        let (content, uploading) = match &recorded {
-            Recorded::Voice(note) => (voice_content(note), "chatActionUploadingVoiceNote"),
-            Recorded::Video(note) => (video_content(note), "chatActionUploadingVideoNote"),
-        };
-        let mut request = json!({"@type": "sendMessage", "chat_id": chat_id, "input_message_content": content});
+        let (request, uploading) = recorded.send_request(chat_id, thread, reply);
         if self.reply_to == reply {
             self.reply_to = None;
         }
-        if let Some(reply) = reply {
-            request["reply_to"] = json!({"@type": "inputMessageReplyToMessage", "message_id": reply});
-        }
-        // In a comment thread the message belongs to that thread.
-        self.convo_decorate_send(&mut request);
         self.recorder_chat_action(chat_id, thread, json!({"@type": uploading, "progress": 0}));
         let response = self.store.td.request(request);
         cx.spawn(async move |this, cx| {
@@ -985,6 +999,36 @@ impl Hotline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_sends_use_the_captured_thread_and_reply() {
+        let voice = Recorded::Voice(VoiceNote { path: "/tmp/a.ogg".into(), millis: 7_600, waveform: vec![] });
+        let video = Recorded::Video(VideoNote { path: "/tmp/a.mp4".into(), thumbnail: None, millis: 12_300 });
+        for (note, kind) in [(voice, "inputMessageVoiceNote"), (video, "inputMessageVideoNote")] {
+            for (thread, reply, expected_reply) in [
+                ((7, 7), None, None),
+                ((7, 7), Some(42), Some(42)),
+                ((7, 0), None, Some(7)),
+                ((7, 0), Some(42), Some(42)),
+            ] {
+                let (request, _) = note.send_request(-100, Some(thread), reply);
+                assert_eq!(request["@type"], "sendMessage");
+                assert_eq!(request["chat_id"], -100);
+                assert_eq!(request["input_message_content"]["@type"], kind);
+                let topic = if thread.1 == 0 {
+                    json!({"@type": "messageTopicThread", "message_thread_id": 7})
+                } else {
+                    json!({"@type": "messageTopicForum", "forum_topic_id": 7})
+                };
+                assert_eq!(request["topic_id"], topic);
+                if let Some(id) = expected_reply {
+                    assert_eq!(request["reply_to"], json!({"@type": "inputMessageReplyToMessage", "message_id": id}));
+                } else {
+                    assert!(request.get("reply_to").is_none());
+                }
+            }
+        }
+    }
 
     #[test]
     fn voice_message_content() {

@@ -1128,11 +1128,7 @@ impl Hotline {
     /// screen.
     pub(super) fn convo_decorate_send(&self, request: &mut Value) {
         let Some(thread) = self.store.open.as_ref().and_then(|o| o.thread.as_ref()) else { return };
-        request["topic_id"] = logic::thread_topic(thread.thread_id, thread.topic);
-        // A comment answers its post; a topic message stands on its own.
-        if thread.topic == 0 && !request["reply_to"].is_object() {
-            request["reply_to"] = json!({"@type": "inputMessageReplyToMessage", "message_id": thread.thread_id});
-        }
+        logic::decorate_thread_send(request, thread.thread_id, thread.topic);
     }
 
     // -- profiles and links -------------------------------------------------
@@ -1774,6 +1770,7 @@ impl Hotline {
         self.menu = None;
         let placeholder = if thread.topic != 0 { "Message" } else { "Comment" };
         self.store.open_thread(group_id, thread);
+        self.recorder_cancel_if_moved(cx);
         // The post itself heads the thread.
         if let Some(info) = info {
             self.store.set_thread_root(group_id, info);

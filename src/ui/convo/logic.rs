@@ -122,6 +122,14 @@ pub fn thread_topic(thread_id: i64, topic: i32) -> Value {
     }
 }
 
+pub fn decorate_thread_send(request: &mut Value, thread_id: i64, topic: i32) {
+    request["topic_id"] = thread_topic(thread_id, topic);
+    // A comment answers its post; a topic message stands on its own.
+    if topic == 0 && !request["reply_to"].is_object() {
+        request["reply_to"] = json!({"@type": "inputMessageReplyToMessage", "message_id": thread_id});
+    }
+}
+
 /// A page of a thread's history, from `from` (0: the newest) with the usual
 /// `offset` and `limit` of the history requests.
 pub fn thread_history(chat_id: i64, thread_id: i64, topic: i32, from: i64, offset: i32, limit: i32) -> Value {
