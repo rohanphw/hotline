@@ -706,6 +706,12 @@ impl Hotline {
                                     .on_click(cx.listener(move |this, _, _, cx| this.share_story_send(forum, Some(topic), cx)))
                                     .into_any_element()
                             }))
+                            .chain(self.topics_pick_more(forum).then(|| {
+                                sheet_row("story-share-more-topics")
+                                    .child("Load more topics")
+                                    .on_click(cx.listener(move |this, _, _, cx| this.topics_load_more(forum, cx)))
+                                    .into_any_element()
+                            }))
                             .chain(loading.then(|| {
                                 div().px(px(14.)).py(px(6.)).text_size(px(13.)).text_color(theme::TEXT_FAINT).child("Loading topics…").into_any_element()
                             }))

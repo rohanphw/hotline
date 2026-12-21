@@ -569,6 +569,17 @@ impl Hotline {
                         .into_any_element()
                 })
                 .collect();
+            if self.topics_pick_more(forum) {
+                rows.push(
+                    div()
+                        .id("forward-more-topics")
+                        .p(px(12.))
+                        .cursor_pointer()
+                        .child("Load more topics")
+                        .on_click(cx.listener(move |this, _, _, cx| this.topics_load_more(forum, cx)))
+                        .into_any_element(),
+                );
+            }
         }
 
         let body: AnyElement = if rows.is_empty() {

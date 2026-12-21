@@ -903,6 +903,13 @@ impl Hotline {
                     return;
                 }
                 let page = result.unwrap_or(Value::Null);
+                if !page["messages"].is_array() {
+                    if let Some(open) = this.store.open.as_mut() {
+                        open.loading_newer = false;
+                    }
+                    cx.notify();
+                    return;
+                }
                 let added = this.store.merge_page(chat_id, &page);
                 this.fetch_custom_emoji(cx);
                 let newest = this.store.chats.get(&chat_id).and_then(|c| c.last.as_ref()).map(|m| m.id);

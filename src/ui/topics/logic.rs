@@ -93,7 +93,7 @@ pub fn apply_info(topic: &mut Topic, info: &Value) {
 }
 
 /// The notification setting that matters here: muted, unmuted, or as the group.
-fn parse_muted(settings: &Value) -> Option<bool> {
+pub(super) fn parse_muted(settings: &Value) -> Option<bool> {
     if !settings.is_object() || flag(&settings["use_default_mute_for"]) {
         None
     } else {
@@ -627,6 +627,22 @@ mod tests {
         assert_eq!(picker_order(&list, member, "gen"), vec![GENERAL]);
         // Nothing loaded yet: General is there anyway.
         assert_eq!(picker_order(&[], member, ""), vec![GENERAL]);
+    }
+
+    #[test]
+    fn picker_matches_later_pages_without_resetting_the_filter() {
+        let member = rights(Role::Member, true);
+        let mut list: Vec<_> = (2..42).map(|id| topic(id, false, 1)).collect();
+        assert!(picker_order(&list, member, "t42").is_empty());
+        upsert(&mut list, topic(42, false, 1));
+        assert_eq!(picker_order(&list, member, "t42"), vec![42]);
+    }
+
+    #[test]
+    fn topic_notifications_can_override_mute_in_either_direction() {
+        assert_eq!(parse_muted(&json!({"use_default_mute_for": true, "mute_for": 0})), None);
+        assert_eq!(parse_muted(&json!({"use_default_mute_for": false, "mute_for": 0})), Some(false));
+        assert_eq!(parse_muted(&json!({"use_default_mute_for": false, "mute_for": 100})), Some(true));
     }
 
     #[test]

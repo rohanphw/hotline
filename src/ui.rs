@@ -30,7 +30,7 @@ pub(crate) use convo::logic as convo_logic;
 pub(crate) use topics::logic as topics_logic;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -294,7 +294,7 @@ pub struct Hotline {
     // Notifications
     window_active: bool,
     /// Chats with a system notification on screen, to retract once read.
-    notified: HashSet<i64>,
+    notified: HashMap<(i64, i32), i64>,
     dock_badge: i32,
 
     /// Two-finger horizontal swipe in progress on the trackpad.
@@ -403,7 +403,7 @@ impl Hotline {
             if this.window_active {
                 this.store.mark_open_chat_read();
                 if let Some(chat_id) = this.store.open.as_ref().map(|o| o.chat_id) {
-                    this.retract_notification(chat_id, cx);
+                    this.retract_notification(chat_id, this.shown_topic().unwrap_or(0), cx);
                 }
             }
             // Repaint either way: going to the background drops any
@@ -480,7 +480,7 @@ impl Hotline {
             typing_timer: false,
             open_when_ready: HashSet::new(),
             window_active: window.is_window_active(),
-            notified: HashSet::new(),
+            notified: HashMap::new(),
             dock_badge: 0,
             swipe: Swipe::default(),
             info,
@@ -571,16 +571,18 @@ impl Hotline {
             self.call_signaling(call_id, data);
         }
         self.fetch_custom_emoji(cx);
-        for (chat_id, title, body) in changes.notify.drain(..) {
-            // No banner for the conversation the user is looking at right now.
+        for (chat_id, topic, message_id, mention, body) in changes.notify.drain(..) {
+            let Some(chat) = self.store.chats.get(&chat_id) else { continue };
+            let topic = if topic == 0 && self.is_forum(chat_id) { topics::logic::GENERAL } else { topic };
             let watching = self.window_active
                 && self.at_bottom
                 && !self.settings.open
-                && self.store.open.as_ref().is_some_and(|o| o.chat_id == chat_id);
-            if watching {
+                && self.store.open.as_ref().is_some_and(|o| o.watching(chat_id, topic));
+            if watching || (!mention && self.notification_muted(chat, topic)) {
                 continue;
             }
-            // One banner per chat: a newer message replaces the older one.
+            let title = chat.title.clone();
+            // One banner per conversation, including each individual topic.
             // The Dock icon also bounces once, which works even if banners
             // are switched off in System Settings.
             if !self.window_active && self.prefs.dock_bounce {
@@ -589,9 +591,9 @@ impl Hotline {
             if !self.prefs.banners {
                 continue;
             }
-            self.notified.insert(chat_id);
+            self.notified.insert((chat_id, topic), message_id);
             cx.show_system_notification(SystemNotification {
-                tag: notification_tag(chat_id).into(),
+                tag: notification_tag(chat_id, topic).into(),
                 title,
                 body,
                 actions: Vec::new(),
@@ -599,14 +601,18 @@ impl Hotline {
         }
         // Retract banners for chats that were read here or on another device.
         if !self.notified.is_empty() {
-            let read: Vec<i64> = self
-                .notified
-                .iter()
-                .copied()
-                .filter(|id| self.store.chats.get(id).is_none_or(|c| c.unread == 0))
-                .collect();
-            for chat_id in read {
-                self.retract_notification(chat_id, cx);
+            let read: Vec<_> = self.notified.iter().filter_map(|(&(chat_id, topic), &message_id)| {
+                let read = self.store.chats.get(&chat_id).is_none_or(|chat| {
+                    if topic == 0 {
+                        chat.unread == 0
+                    } else {
+                        self.topic(chat_id, topic).is_some_and(|t| t.last_read_inbox >= message_id)
+                    }
+                });
+                read.then_some((chat_id, topic))
+            }).collect();
+            for (chat_id, topic) in read {
+                self.retract_notification(chat_id, topic, cx);
             }
         }
         self.refresh_dock_badge();
@@ -932,9 +938,9 @@ impl Hotline {
         )
     }
 
-    fn retract_notification(&mut self, chat_id: i64, cx: &mut Context<Self>) {
-        if self.notified.remove(&chat_id) {
-            cx.dismiss_system_notification(&notification_tag(chat_id)).detach();
+    fn retract_notification(&mut self, chat_id: i64, topic: i32, cx: &mut Context<Self>) {
+        if self.notified.remove(&(chat_id, topic)).is_some() {
+            cx.dismiss_system_notification(&notification_tag(chat_id, topic)).detach();
         }
     }
 
@@ -944,15 +950,18 @@ impl Hotline {
             self.open_call_from_notification(window, cx);
             return;
         }
-        let Some(chat_id) = tag.strip_prefix("chat-").and_then(|id| id.parse::<i64>().ok()) else {
+        let Some((chat_id, topic)) = notification_destination(tag) else {
             return;
         };
         window.activate_window();
         self.viewer = None;
         self.clear_search(cx);
-        self.select_chat(chat_id, window, cx);
+        if topic == 0 {
+            self.select_chat(chat_id, window, cx);
+        } else {
+            self.open_topic(chat_id, topic, window, cx);
+        }
         self.scroll_to_bottom(cx);
-        self.topics_from_notification(chat_id, window, cx);
     }
 
     // -- chat lists ---------------------------------------------------------
@@ -1097,7 +1106,7 @@ impl Hotline {
         self.topics_chat_opened(chat_id);
         self.convo_chat_opened(chat_id, cx);
         self.recorder_chat_opened(chat_id, cx);
-        self.retract_notification(chat_id, cx);
+        self.retract_notification(chat_id, 0, cx);
         self.reply_to = None;
         self.editing = None;
         self.at_bottom = true;
@@ -1630,8 +1639,22 @@ fn attachment_content(path: &std::path::Path, caption: String) -> Value {
     }
 }
 
-fn notification_tag(chat_id: i64) -> String {
-    format!("chat-{chat_id}")
+fn notification_tag(chat_id: i64, topic: i32) -> String {
+    if topic == 0 { format!("chat-{chat_id}") } else { format!("chat-{chat_id}:{topic}") }
+}
+
+fn notification_destination(tag: &str) -> Option<(i64, i32)> {
+    let id = tag.strip_prefix("chat-")?;
+    let (chat, topic) = id.split_once(':').unwrap_or((id, "0"));
+    Some((chat.parse().ok()?, topic.parse().ok()?))
+}
+
+#[test]
+fn notification_tags_keep_their_own_topic() {
+    for target in [(5, 0), (-100, 1), (-100, 8)] {
+        assert_eq!(notification_destination(&notification_tag(target.0, target.1)), Some(target));
+    }
+    assert_eq!(notification_destination("chat--100:bad"), None);
 }
 
 /// Show the unread count on the Dock icon (empty when zero).

@@ -754,6 +754,10 @@ impl OpenChat {
         }
     }
 
+    pub fn watching(&self, chat_id: i64, topic: i32) -> bool {
+        self.chat_id == chat_id && !self.topic_list && self.at_tail && self.thread.as_ref().map_or(0, |t| t.topic) == topic
+    }
+
     /// Whether a message that just arrived belongs in what is shown.
     fn accepts(&self, message: &Message) -> bool {
         self.chat_id == message.chat_id
@@ -858,7 +862,7 @@ pub struct Changes {
     /// A typing indicator was added and needs a timer to expire it.
     pub typing: bool,
     /// Incoming messages worth a system notification.
-    pub notify: Vec<(i64, SharedString, SharedString)>,
+    pub notify: Vec<(i64, i32, i64, bool, SharedString)>,
     /// The current call appeared or changed state.
     pub call: bool,
     /// Calls that arrived while another one is in progress; the UI declines them.
@@ -1372,21 +1376,15 @@ impl Store {
         }
     }
 
-    /// Merge a page of older history (any order) into the open chat. `epoch`
-    /// is the window the page was asked for. `None` means the answer is
-    /// stale: the messages on screen were replaced or reset (a jump elsewhere
-    /// in the chat) or another conversation was opened while the page was on
-    /// its way. Nothing is merged then, and `loading_older` is left alone
-    /// because it may belong to a newer request.
+    /// Stale answers leave the current request alone. A failed request
+    /// releases its loading flag but cannot establish the end of history.
     pub fn merge_history(&mut self, chat_id: i64, epoch: u64, page: &Value) -> Option<usize> {
         if !self.window_is(chat_id, epoch) {
             return None;
         }
-        let added = self.merge_page(chat_id, page);
-        if let Some(open) = self.open.as_mut() {
-            open.loading_older = false;
-        }
-        Some(added)
+        self.open.as_mut()?.loading_older = false;
+        page["messages"].as_array()?;
+        Some(self.merge_page(chat_id, page))
     }
 
     /// Merge messages into the open chat regardless of how they were asked for.
@@ -1941,10 +1939,7 @@ impl Store {
         }
     }
 
-    /// Queue a system notification for an incoming message, following
-    /// Telegram's rules: unmuted chats always notify, muted chats only when
-    /// the message mentions us. Whether the user is already looking at the
-    /// chat is decided by the UI, which knows if the window is active.
+    /// The UI applies chat and topic mute settings after the update batch.
     fn maybe_notify(&self, message: &Message, changes: &mut Changes) {
         if message.outgoing || message.is_service() || message.sending != Sending::Sent {
             return;
@@ -1954,11 +1949,11 @@ impl Store {
             return;
         }
         let Some(chat) = self.chats.get(&message.chat_id) else { return };
-        if chat.id == self.me || (self.is_muted(chat) && !message.mention) {
+        if chat.id == self.me {
             return;
         }
         let body = notification_body(chat.kind, &self.short_name(message.sender), &preview_text(&message.content));
-        changes.notify.push((chat.id, chat.title.clone(), body.into()));
+        changes.notify.push((chat.id, message.topic, message.id, message.mention, body.into()));
     }
 
     fn apply_user(&mut self, v: &Value) {
@@ -3044,6 +3039,26 @@ mod tests {
     }
 
     #[test]
+    fn failed_history_can_retry_in_chats_and_forum_topics() {
+        let mut store = store();
+        for topic in [0, 7] {
+            if topic == 0 {
+                store.open_chat(5);
+            } else {
+                store.open_thread(5, Thread::topic(topic, 0));
+            }
+            let open = store.open.as_mut().unwrap();
+            open.loading_older = true;
+            let epoch = open.epoch;
+            assert_eq!(store.merge_history(5, epoch, &Value::Null), None);
+            let open = store.open.as_mut().unwrap();
+            assert!(!open.loading_older && !open.reached_top);
+            open.loading_older = true;
+            assert_eq!(store.merge_history(5, epoch, &json!({"messages": []})), Some(0));
+        }
+    }
+
+    #[test]
     fn a_stale_history_page_neither_merges_nor_ends_a_newer_request() {
         let mut store = store();
         let old = json!({"messages": [incoming(850, 5, 0)["message"]]});
@@ -3097,6 +3112,20 @@ mod tests {
             update["message"]["topic_id"] = json!({"@type": "messageTopicForum", "forum_topic_id": topic});
         }
         update
+    }
+
+    #[test]
+    fn only_the_visible_topic_suppresses_notifications() {
+        let mut open = OpenChat::new(-100, None, 1);
+        open.topic_list = true;
+        assert!(!open.watching(-100, 1));
+        open.topic_list = false;
+        open.thread = Some(Thread::topic(7, 0));
+        assert!(open.watching(-100, 7));
+        assert!(!open.watching(-100, 8));
+        assert!(!open.watching(-200, 7));
+        open.at_tail = false;
+        assert!(!open.watching(-100, 7));
     }
 
     #[test]

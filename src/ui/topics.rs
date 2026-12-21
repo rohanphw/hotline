@@ -93,8 +93,8 @@ pub struct State {
     pub(super) name: Entity<TextInput>,
     pub(super) confirm: Option<Confirm>,
 
-    /// Chat -> topic of the newest message that may have raised a banner.
-    notified: HashMap<i64, i32>,
+    /// Explicit notification overrides can arrive before the topic list.
+    mute_overrides: HashMap<(i64, i32), bool>,
     /// Topics about to be fetched again.
     refreshing: HashSet<(i64, i32)>,
     /// Topics fetched once just for their name (chat list previews).
@@ -144,7 +144,7 @@ impl State {
             editor: None,
             name,
             confirm: None,
-            notified: HashMap::new(),
+            mute_overrides: HashMap::new(),
             refreshing: HashSet::new(),
             asked: HashSet::new(),
             jump_seq: 0,
@@ -165,7 +165,7 @@ impl State {
         self.menu = None;
         self.editor = None;
         self.confirm = None;
-        self.notified.clear();
+        self.mute_overrides.clear();
         self.refreshing.clear();
         self.asked.clear();
         self.jump_seq += 1;
@@ -215,7 +215,13 @@ impl Hotline {
 
     /// Whether a topic is muted, by its own setting or the group's.
     fn topic_muted(&self, chat: &Chat, topic: &Topic) -> bool {
-        topic.muted.unwrap_or_else(|| self.store.is_muted(chat))
+        self.notification_muted(chat, topic.id)
+    }
+
+    pub(super) fn notification_muted(&self, chat: &Chat, topic: i32) -> bool {
+        self.topics.mute_overrides.get(&(chat.id, topic)).copied()
+            .or_else(|| self.topic(chat.id, topic).and_then(|t| t.muted))
+            .unwrap_or_else(|| self.store.is_muted(chat))
     }
 
     /// The topics the list shows right now: the matches while searching.
@@ -231,7 +237,8 @@ impl Hotline {
     fn watching_topic(&self, chat_id: i64, topic: i32) -> bool {
         self.window_active
             && self.at_bottom
-            && self.store.open.as_ref().is_some_and(|o| o.chat_id == chat_id && o.thread.as_ref().is_some_and(|t| t.topic == topic))
+            && !self.settings.open
+            && self.store.open.as_ref().is_some_and(|o| o.watching(chat_id, topic))
     }
 
     /// A topic's newest message, as its row shows it.
@@ -356,7 +363,14 @@ impl Hotline {
             }
             "updateForumTopic" => {
                 let (chat_id, id) = (int(&update["chat_id"]), int(&update["forum_topic_id"]) as i32);
+                match logic::parse_muted(&update["notification_settings"]) {
+                    Some(muted) => self.topics.mute_overrides.insert((chat_id, id), muted),
+                    None => self.topics.mute_overrides.remove(&(chat_id, id)),
+                };
                 let read = int(&update["last_read_inbox_message_id"]);
+                if self.notified.get(&(chat_id, id)).is_some_and(|message| *message <= read) {
+                    self.retract_notification(chat_id, id, cx);
+                }
                 if let Some(thread) = self.store.open.as_mut().filter(|o| o.chat_id == chat_id).and_then(|o| o.thread.as_mut()) {
                     if thread.topic == id {
                         thread.last_read = read;
@@ -403,9 +417,6 @@ impl Hotline {
                 let topic = logic::topic_of(message).unwrap_or(GENERAL);
                 let incoming = !message["is_outgoing"].as_bool().unwrap_or(false);
                 let watching = self.watching_topic(chat_id, topic);
-                if incoming && !watching {
-                    self.topics.notified.insert(chat_id, topic);
-                }
                 if self.topic(chat_id, topic).is_some() {
                     let last = self.topic_last(chat_id, message);
                     let Some(forum) = self.topics.forums.get_mut(&chat_id) else { return };
@@ -554,8 +565,15 @@ impl Hotline {
         self.topics_take_page(chat_id, seq, true, response, cx);
     }
 
-    /// The list scrolled near its end: load the next page, if there is one.
-    fn topics_load_more(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+    /// Allow another page even when the current filter has no matches yet.
+    pub(super) fn topics_pick_more(&self, chat_id: i64) -> bool {
+        self.topics.forums.get(&chat_id).is_some_and(|f| !f.loading && (!f.loaded || f.next.is_some()))
+    }
+
+    pub(super) fn topics_load_more(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        if self.topics.forums.get(&chat_id).is_some_and(|f| !f.loaded && !f.loading) {
+            return self.topics_load_chat(chat_id, cx);
+        }
         let Some(forum) = self.topics.forums.get_mut(&chat_id) else { return };
         let Some(next) = forum.next.filter(|_| forum.loaded && !forum.loading) else { return };
         forum.loading = true;
@@ -583,8 +601,6 @@ impl Hotline {
                     Err(error) => {
                         if let Some(forum) = this.topics.forums.get_mut(&chat_id) {
                             forum.loading = false;
-                            forum.loaded = true;
-                            forum.next = None;
                         }
                         this.show_notice(error.to_string(), cx);
                         return;
@@ -668,7 +684,7 @@ impl Hotline {
         let (last_read, draft) =
             self.topic(chat_id, topic).map(|t| (t.last_read_inbox, t.draft.clone())).unwrap_or((0, SharedString::default()));
         self.show_thread(chat_id, Thread::topic(topic, last_read), None, draft, window, cx);
-        self.retract_notification(chat_id, cx);
+        self.retract_notification(chat_id, topic, cx);
         // Nothing known of it yet (opened from a link or a banner): fetch it.
         if self.topic(chat_id, topic).is_none() {
             self.topics_refresh_soon(chat_id, topic, cx);
@@ -693,15 +709,6 @@ impl Hotline {
         }
         self.close_thread(window, cx);
         true
-    }
-
-    /// The user clicked a banner about a forum: open the topic it was about.
-    pub(super) fn topics_from_notification(&mut self, chat_id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        let listed = self.store.open.as_ref().is_some_and(|o| o.chat_id == chat_id && o.topic_list);
-        if let Some(topic) = self.topics.notified.remove(&chat_id).filter(|_| listed) {
-            self.open_topic(chat_id, topic, window, cx);
-            self.scroll_to_bottom(cx);
-        }
     }
 
     /// Show a message of a forum: inside its topic, which is asked for first
@@ -770,15 +777,6 @@ impl Hotline {
     pub(super) fn topics_decorate_action(&self, request: &mut Value) {
         if let Some(topic) = self.shown_topic() {
             request["topic_id"] = super::convo::logic::thread_topic(0, topic);
-        }
-    }
-
-    /// Where a recording's "recording…" status goes, given the thread it
-    /// was started in (a topic's thread id is the topic id).
-    pub(super) fn topics_action_topic(&self, thread: i64) -> Value {
-        match self.shown_topic().filter(|topic| *topic as i64 == thread) {
-            Some(topic) => super::convo::logic::thread_topic(0, topic),
-            None => super::convo::logic::thread_topic(thread, 0),
         }
     }
 
