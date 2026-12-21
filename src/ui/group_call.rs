@@ -28,11 +28,34 @@ const SPEAKING_LEVEL: f32 = 0.02;
 /// Most tiles shown at once; the rest are summarized.
 const MAX_TILES: usize = 12;
 const SPEAKING: gpui::Rgba = theme::hex(0x30d158);
-/// Broadcasts from streaming software (RTMP) arrive as encoded video
-/// segments the call engine in this build cannot decode.
-const RTMP_NOTICE: &str = "Live streams from streaming software can't be watched in Hotline yet.";
+
+/// Fetch one complete segment behind the live edge. RTMP may put both
+/// tracks in channel zero. Listener audio can have a separate video channel.
+fn stream_window(streams: &Value) -> Option<(i64, i64, Option<i64>, Option<i64>)> {
+    let list = streams["streams"].as_array()?;
+    let audio = list.iter().find(|s| s["channel_id"] == 0);
+    let video = list.iter().find(|s| s["channel_id"].as_i64().is_some_and(|id| id > 0));
+    let first = audio.or(video)?;
+    let scale = first["scale"].as_i64().filter(|s| matches!(s, 0 | 1))?;
+    let duration = 1000 >> scale;
+    let end = first["time_offset"].as_i64()?.min(video.and_then(|s| s["time_offset"].as_i64()).unwrap_or(i64::MAX));
+    let video_id = video.and_then(|s| s["channel_id"].as_i64());
+    (end >= duration).then(|| (end / duration * duration - duration, scale, audio.map(|_| 0), video_id))
+}
+
+async fn segment(td: &crate::td::Td, call_id: i32, time: i64, scale: i64, channel: Option<i64>) -> Vec<u8> {
+    use base64::Engine as _;
+    let Some(channel) = channel else { return Vec::new() };
+    let result = td.request(json!({
+        "@type": "getGroupCallStreamSegment", "group_call_id": call_id,
+        "time_offset": time, "scale": scale, "channel_id": channel,
+        "video_quality": {"@type": "groupCallVideoQualityFull"}
+    })).await;
+    result.ok().and_then(|v| base64::engine::general_purpose::STANDARD.decode(v["data"].as_str()?).ok()).unwrap_or_default()
+}
 
 pub struct Active {
+    stream: Option<gpui::Task<()>>,
     chat_id: i64,
     call_id: i32,
     /// The media engine's side of the call; absent in demo mode.
@@ -196,12 +219,8 @@ impl Hotline {
             self.show_notice("Finish the current call first.", cx);
             return;
         }
-        if self.store.group_calls.get(&call_id).is_some_and(|call| call.rtmp) {
-            self.show_notice(RTMP_NOTICE, cx);
-            return;
-        }
-
         let mut active = Active {
+            stream: None,
             chat_id,
             call_id,
             session: None,
@@ -259,6 +278,53 @@ impl Hotline {
         cx.notify();
     }
 
+    fn watch_stream(td: std::sync::Arc<crate::td::Td>, call_id: i32, cx: &mut Context<Self>) -> gpui::Task<()> {
+        cx.spawn(async move |this, cx| {
+            use std::time::{Duration, Instant};
+            let mut next = None;
+            let mut deadline = Instant::now();
+            loop {
+                let streams = td.request(json!({"@type": "getGroupCallStreams", "group_call_id": call_id})).await;
+                let Some((edge, scale, audio, video)) = streams.ok().as_ref().and_then(stream_window) else {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    continue;
+                };
+                let duration = 1000 >> scale;
+                let earliest = (edge - duration).max(0);
+                let time = next.unwrap_or(earliest).max(earliest);
+                if time > edge {
+                    cx.background_executor().timer(Duration::from_millis(150)).await;
+                    continue;
+                }
+                let (mut sound, mut picture) = futures::join!(
+                    segment(&td, call_id, time, scale, audio),
+                    segment(&td, call_id, time, scale, video),
+                );
+                // A Telegram video part header means both tracks share the same container.
+                if sound.starts_with(&0xa12e810du32.to_le_bytes()) {
+                    picture = std::mem::take(&mut sound);
+                }
+                if sound.is_empty() && picture.is_empty() {
+                    cx.background_executor().timer(Duration::from_millis(300)).await;
+                    continue;
+                }
+                if this.update(cx, |this, cx| {
+                    let active = this.group_call.active.as_mut().filter(|a| a.call_id == call_id)?;
+                    active.session.as_ref()?.stream_part(time, duration as i32, &sound, &picture);
+                    active.connected = true;
+                    cx.notify();
+                    Some(())
+                }).ok().flatten().is_none() {
+                    return;
+                }
+                next = Some(time + duration);
+                deadline += Duration::from_millis(duration as u64);
+                deadline = deadline.max(Instant::now());
+                cx.background_executor().timer(deadline.saturating_duration_since(Instant::now())).await;
+            }
+        })
+    }
+
     /// Ask Telegram to let us into the call with the engine's join payload.
     fn send_group_join(&mut self, call_id: i32, audio_source: u32, payload: String, cx: &mut Context<Self>) {
         let Some(active) = self.group_call.active.as_mut().filter(|active| active.call_id == call_id) else { return };
@@ -287,8 +353,14 @@ impl Hotline {
                     Ok(answer) => {
                         let first = !std::mem::replace(&mut active.chimed, true);
                         active.joined = true;
+                        let payload = answer["text"].as_str().unwrap_or("");
+                        let streaming = this.store.group_calls.get(&call_id).is_some_and(|c| c.rtmp)
+                            || serde_json::from_str::<Value>(payload).is_ok_and(|v| v["stream"] == true);
                         match &active.session {
-                            Some(session) => session.set_join_response(answer["text"].as_str().unwrap_or("")),
+                            Some(_) if streaming => {
+                                active.stream = Some(Self::watch_stream(td.clone(), call_id, cx));
+                            }
+                            Some(session) => session.set_join_response(payload),
                             None => active.connected = true,
                         }
                         td.send(json!({"@type": "loadGroupCallParticipants", "group_call_id": call_id, "limit": 100}));
@@ -553,13 +625,8 @@ impl Hotline {
             self.show_notice("The video chat has ended.", cx);
             return;
         }
-        if call.is_some_and(|call| call.rtmp) {
-            // A broadcast from streaming software has no participants to connect to.
-            self.leave_group_call(cx);
-            self.show_notice(RTMP_NOTICE, cx);
-            return;
-        }
         if call.is_some_and(|call| call.need_rejoin) && active.joined {
+            active.stream = None;
             active.joined = false;
             active.connected = false;
             // The share's connection went with the call's; it has to be started again.
@@ -619,7 +686,7 @@ impl Hotline {
         match event {
             GroupEvent::JoinPayload { audio_source, json } => self.send_group_join(call_id, audio_source, json, cx),
             GroupEvent::Connected(connected) => {
-                active.connected = connected;
+                if active.stream.is_none() { active.connected = connected; }
                 cx.notify();
             }
             GroupEvent::ScreenPayload { audio_source, json } => {
@@ -690,10 +757,13 @@ impl Hotline {
         let title = call.map(|call| call.title.clone()).filter(|title| !title.is_empty()).unwrap_or(chat_title);
         let participants = self.store.group_participants.get(&active.call_id).map(Vec::as_slice).unwrap_or(&[]);
         let count = call.map_or(0, |call| call.participant_count).max(participants.len() as i32);
+        let live = active.stream.is_some() || call.is_some_and(|c| c.rtmp);
         let status: SharedString = if !active.joined {
             "Joining…".into()
         } else if !active.connected {
             "Connecting…".into()
+        } else if live {
+            "Live".into()
         } else if count == 1 {
             "1 participant".into()
         } else {
@@ -739,14 +809,14 @@ impl Hotline {
                             })),
                     )
                 })
-                .child(
+                .when(!live, |bar| bar.child(
                     icon_button("group-bar-mute", if muted { ic::MIC_OFF } else { ic::MIC }, 30.)
                         .when(!muted, |b| b.bg(theme::hexa(0xffffff, 0.14)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.toggle_group_mute(cx);
                         })),
-                )
+                ))
                 .child(
                     div()
                         .id("group-bar-leave")
@@ -945,12 +1015,19 @@ impl Hotline {
                 grid.child(div().text_size(px(12.5)).text_color(theme::TEXT_FAINT).child(format!("and {more} more")))
             });
 
+        let grid = if live {
+            div().flex_1().w_full().relative().flex().items_center().justify_center()
+                .map(|grid| match active.session.as_ref().and_then(|s| s.frame("hotline-live")) {
+                    Some(frame) => grid.child(div().absolute().inset(px(8.)).child(surface(frame.0).size_full().object_fit(ObjectFit::Contain))),
+                    None => grid.child(if active.connected { "Live audio" } else { "Waiting for the live stream…" }),
+                })
+        } else { grid };
         let controls = div()
             .flex()
             .items_start()
             .justify_center()
             .gap(px(26.))
-            .child(
+            .when(!live, |row| row.child(
                 call_button(
                     "group-mute",
                     if muted { ic::MIC_OFF } else { ic::MIC },
@@ -978,7 +1055,7 @@ impl Hotline {
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_group_screen(cx))),
                 )
-            })
+            }))
             .child(
                 call_button("group-leave", ic::HANGUP, "Leave", Tone::Danger)
                     .on_click(cx.listener(|this, _, _, cx| this.leave_group_call(cx))),
@@ -1089,6 +1166,19 @@ impl Hotline {
 mod tests {
     use super::*;
     use crate::store::{Changes, Store};
+
+    #[test]
+    fn stream_segments_follow_the_last_complete_common_interval() {
+        let streams = json!({"streams": [
+            {"channel_id": 4, "scale": 0, "time_offset": 7900},
+            {"channel_id": 0, "scale": 0, "time_offset": 8000}
+        ]});
+        assert_eq!(stream_window(&streams), Some((6000, 0, Some(0), Some(4))));
+        let unified = json!({"streams": [{"channel_id": 0, "scale": 1, "time_offset": 7500}]});
+        assert_eq!(stream_window(&unified), Some((7000, 1, Some(0), None)));
+        assert_eq!(stream_window(&json!({"streams": []})), None);
+        assert_eq!(stream_window(&json!({"streams": [{"channel_id":0, "scale":2, "time_offset":7000}]})), None);
+    }
 
     #[test]
     fn only_the_latest_share_attempt_is_answered() {

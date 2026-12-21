@@ -558,6 +558,8 @@ mod engine {
     unsafe extern "C" {
         fn hc_group_start(events: *const HcGroupEvents, log_path: *const c_char, silent: c_int) -> *mut HcGroup;
         fn hc_group_emit_join_payload(group: *mut HcGroup);
+        fn hc_group_stream_part(group: *mut HcGroup, timestamp: i64, duration: i32, audio: *const u8, audio_size: usize,
+                                video: *const u8, video_size: usize);
         fn hc_group_set_join_response(group: *mut HcGroup, json: *const c_char);
         fn hc_group_set_muted(group: *mut HcGroup, muted: c_int);
         fn hc_group_set_video(group: *mut HcGroup, enabled: c_int);
@@ -689,6 +691,13 @@ mod engine {
         /// Ask for a join payload; it arrives as `GroupEvent::JoinPayload`.
         pub fn request_join_payload(&self) {
             unsafe { hc_group_emit_join_payload(self.raw) }
+        }
+
+        /// Queue a broadcast segment on the media engine's decoder thread.
+        pub fn stream_part(&self, timestamp: i64, duration: i32, audio: &[u8], video: &[u8]) {
+            unsafe {
+                hc_group_stream_part(self.raw, timestamp, duration, audio.as_ptr(), audio.len(), video.as_ptr(), video.len())
+            }
         }
 
         /// Hand over Telegram's answer to our join request.
@@ -912,6 +921,7 @@ mod engine {
             None
         }
         pub fn request_join_payload(&self) {}
+        pub fn stream_part(&self, _: i64, _: i32, _: &[u8], _: &[u8]) {}
         pub fn set_join_response(&self, _: &str) {}
         pub fn set_muted(&self, _: bool) {}
         pub fn set_video(&self, _: bool) {}

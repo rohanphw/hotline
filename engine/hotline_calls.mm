@@ -7,6 +7,9 @@
 #import <CoreVideo/CoreVideo.h>
 
 #include <array>
+#include <thread>
+#include "BroadcastAudioCore.h"
+#include "BroadcastVideoDecoder.h"
 #include <map>
 #include <atomic>
 #include <memory>
@@ -520,7 +523,50 @@ private:
 
 } // namespace
 
+bool enqueueAudio(broadcast_audio::Core &core, int64_t timestamp, const std::vector<uint8_t> &bytes);
+
+struct Broadcast {
+    dispatch_queue_t queue = dispatch_queue_create("hotline.broadcast", DISPATCH_QUEUE_SERIAL);
+    std::shared_ptr<broadcast_audio::Core> audio = std::make_shared<broadcast_audio::Core>();
+    std::shared_ptr<broadcast_media::VideoDecoder> decoder = std::make_shared<broadcast_media::VideoDecoder>(false);
+    std::shared_ptr<EndpointSink> sink;
+    std::atomic<int> generation = 0;
+    std::atomic<int> pending = 0;
+    int64_t nextUs = 0;
+
+    void play(int attempt, int64_t timestamp, int duration, const std::vector<uint8_t> &sound, const std::vector<uint8_t> &video) {
+        if (attempt != generation) return;
+        bool audible = enqueueAudio(*audio, timestamp, sound.empty() ? video : sound);
+        auto part = video.empty() ? nullptr : broadcast_media::VideoPart::open(decoder, video.data(), video.size());
+        int64_t start = std::max(nextUs, audio->nowUs() + 20000);
+        nextUs = start + duration * 1000;
+        if (audible) audio->play(timestamp, start, 0);
+        int last = -1;
+        while (part && attempt == generation) {
+            auto now = audio->nowUs();
+            // Leave the serial decoder time to open the next segment.
+            if (now >= nextUs - 60000) break;
+            if (now < start) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
+            }
+            auto frame = part->frameAt((now - start) / 1e6);
+            if (frame && frame->index != last) {
+                last = frame->index;
+                auto buffer = webrtc::I420Buffer::Copy(frame->width, frame->height, frame->y.data(), frame->strideY,
+                    frame->u.data(), frame->strideU, frame->v.data(), frame->strideV);
+                auto rotation = frame->rotation;
+                if (rotation != 90 && rotation != 180 && rotation != 270) rotation = 0;
+                sink->OnFrame(webrtc::VideoFrame::Builder().set_video_frame_buffer(buffer)
+                    .set_rotation(static_cast<webrtc::VideoRotation>(rotation)).build());
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+    }
+};
+
 struct hc_group {
+    std::shared_ptr<Broadcast> stream = std::make_shared<Broadcast>();
     std::shared_ptr<GroupState> state;
     std::unique_ptr<tgcalls::GroupInstanceCustomImpl> instance;
     std::shared_ptr<tgcalls::VideoCaptureInterface> capture;
@@ -571,6 +617,9 @@ hc_group *hc_group_start(const hc_group_events *table, const char *log_path, int
     if (descriptor.config.need_log) {
         descriptor.config.logPath.data = log_path;
     }
+    descriptor.onPlayoutFrame = [audio = group->stream->audio](int16_t *samples, size_t frames, size_t channels, uint32_t rate) {
+        audio->render(samples, frames, channels, rate);
+    };
     descriptor.networkStateUpdated = [events](tgcalls::GroupNetworkState network) {
         events->gate.run([&] { events->table.connected(events->table.ctx, network.isConnected); });
     };
@@ -609,9 +658,36 @@ hc_group *hc_group_start(const hc_group_events *table, const char *log_path, int
 }
 
 void hc_group_emit_join_payload(hc_group *group) {
+    auto stream = group->stream;
+    if (stream->sink) {
+        ++stream->generation;
+        stream->audio->setActive(false);
+        dispatch_async(stream->queue, ^{
+            stream->audio->reset();
+            stream->nextUs = 0;
+        });
+    }
     auto events = group->state->events;
     group->instance->emitJoinPayload([events](tgcalls::GroupJoinPayload const &payload) {
         events->gate.run([&] { events->table.join_payload(events->table.ctx, payload.audioSsrc, payload.json.c_str()); });
+    });
+}
+
+void hc_group_stream_part(hc_group *group, int64_t timestamp, int duration, const uint8_t *audio, size_t audio_size,
+                          const uint8_t *video, size_t video_size) {
+    auto stream = group->stream;
+    if (!stream->sink) {
+        stream->sink = std::make_shared<EndpointSink>(group->state->events, "hotline-live");
+    }
+    if (stream->pending >= 3) return;
+    ++stream->pending;
+    int attempt = stream->generation;
+    stream->audio->setActive(true);
+    auto sound = std::make_shared<std::vector<uint8_t>>(audio, audio + audio_size);
+    auto picture = std::make_shared<std::vector<uint8_t>>(video, video + video_size);
+    dispatch_async(stream->queue, ^{
+        stream->play(attempt, timestamp, duration, *sound, *picture);
+        --stream->pending;
     });
 }
 
@@ -742,6 +818,8 @@ void hc_group_screen_stop(hc_group *group) {
 }
 
 void hc_group_stop(hc_group *group) {
+    ++group->stream->generation;
+    group->stream->audio->setActive(false);
     stopScreen(group);
     auto events = group->state->events;
     if (group->capture) {

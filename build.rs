@@ -65,7 +65,7 @@ fn link_calls_engine(brew: &str) {
     println!("cargo:rustc-cfg=calls_engine");
     // Archives by full path, so a .dylib of the same name is never preferred.
     println!("cargo:rustc-link-arg={engine}/libhotline_engine.a");
-    for lib in ["librnnoise.a", "libopenh264.a", "libdav1d.a", "libavcodec.a", "libavutil.a"] {
+    for lib in ["librnnoise.a", "libopenh264.a", "libdav1d.a", "libavformat.a", "libavcodec.a", "libswresample.a", "libavutil.a"] {
         println!("cargo:rustc-link-arg={prefix}/local/lib/{lib}");
     }
     for (formula, lib) in [("opus", "libopus.a"), ("libvpx", "libvpx.a"), ("jpeg-turbo", "libjpeg.a")] {

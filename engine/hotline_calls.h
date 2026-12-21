@@ -149,6 +149,8 @@ typedef struct hc_video_channel {
 
 hc_group *hc_group_start(const hc_group_events *events, const char *log_path, int silent);
 void hc_group_emit_join_payload(hc_group *group);
+void hc_group_stream_part(hc_group *group, int64_t timestamp, int duration, const uint8_t *audio, size_t audio_size,
+                          const uint8_t *video, size_t video_size);
 void hc_group_set_join_response(hc_group *group, const char *json);
 void hc_group_set_muted(hc_group *group, int muted);
 void hc_group_set_video(hc_group *group, int enabled);
