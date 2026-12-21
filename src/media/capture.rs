@@ -144,7 +144,7 @@ pub fn sweep(directory: &Path, days: u64) {
             .ok()
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age > limit);
-        let ours = matches!(entry.path().extension().and_then(|e| e.to_str()), Some("ogg" | "mp4" | "jpg"));
+        let ours = matches!(entry.path().extension().and_then(|e| e.to_str()), Some("ogg" | "mp4" | "jpg" | "webp"));
         if old && ours {
             std::fs::remove_file(entry.path()).ok();
         }

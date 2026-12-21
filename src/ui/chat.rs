@@ -399,7 +399,7 @@ impl Hotline {
             let picture = if saved { saved_avatar(38.) } else { avatar(store, shown.photo, shown.accent, &shown.title, 38.) };
             self.story_ring(info_chat, picture, 38., cx)
         };
-        let (premium, verified) = if thread.is_some() { (false, false) } else { store.chat_badges(chat) };
+        let badges = if thread.is_some() { Default::default() } else { store.chat_badges(chat) };
         let secret = matches!(chat.kind, ChatKind::Secret { .. });
         // Clicking the picture or name opens the chat's info; the rest of
         // the header still moves the window.
@@ -435,7 +435,7 @@ impl Hotline {
                             .gap(px(5.))
                             .when(secret, |line| line.child(icon(ic::LOCK, 14., super::secret::GREEN)))
                             .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).when(secret, |t| t.text_color(super::secret::GREEN)).child(title))
-                            .children(name_badges(premium, verified, 15.)),
+                            .children(name_badges(store, badges, 15.)),
                     )
                     .when(!subtitle.is_empty(), |col| {
                         col.child(
@@ -870,10 +870,10 @@ impl Hotline {
         let mut header = Vec::<AnyElement>::new();
         if show_name {
             let (_, accent_id) = store.sender_photo(message.sender);
-            let (premium, verified) = match message.sender {
-                Sender::User(id) => store.users.get(&id).map(|u| (u.premium, u.verified)).unwrap_or_default(),
-                Sender::Chat(_) => (false, false),
-            };
+            let badges = match message.sender {
+                Sender::User(id) => store.users.get(&id).map(|u| u.badges()),
+                Sender::Chat(id) => store.chats.get(&id).map(|chat| store.chat_badges(chat)),
+            }.unwrap_or_default();
             let sender = message.sender;
             // Admin title, or what kind of sender this is.
             let tag = self.sender_tag(chat, message);
@@ -895,7 +895,7 @@ impl Hotline {
                             .child(store.sender_name(sender))
                             .on_click(cx.listener(move |this, _, _, cx| this.open_profile(sender, cx))),
                     )
-                    .children(name_badges(premium, verified, 13.))
+                    .children(name_badges(store, badges, 13.))
                     .when_some(tag, |row, tag| {
                         row.child(div().flex_1().min_w(px(10.)))
                             .child(div().flex_none().text_size(px(11.5)).text_color(theme::TEXT_FAINT).child(tag))
@@ -995,7 +995,7 @@ impl Hotline {
                 padded(header)
             }
             Content::Photo { picture, caption } => {
-                let media = self.media(picture.as_ref(), None, None, element_id("photo"), cx);
+                let media = self.media(id, picture.as_ref(), None, None, element_id("photo"), cx);
                 media_bubble(header, media, caption.is_empty().then(|| footer(true)), (!caption.is_empty()).then(|| text_block(caption, "caption")))
             }
             Content::Video { thumb, file, gif: true, caption, .. } => {
@@ -1006,7 +1006,7 @@ impl Hotline {
             Content::Video { thumb, file, duration, gif, caption, .. } => {
                 let label: SharedString = if *gif { "GIF".into() } else { util::duration(*duration).into() };
                 let media = if *gif {
-                    self.media(thumb.as_ref(), Some(*file), Some(label), element_id("video"), cx)
+                    self.media(id, thumb.as_ref(), Some(*file), Some(label), element_id("video"), cx)
                 } else {
                     self.video_tile(message, element_id("video"), cx)
                 };
@@ -1370,6 +1370,7 @@ impl Hotline {
 
     fn media(
         &self,
+        message_id: i64,
         picture: Option<&Picture>,
         file: Option<i32>,
         label: Option<SharedString>,
@@ -1377,18 +1378,18 @@ impl Hotline {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let store = &self.store;
-        let (w, h) = picture.map(|p| fit(p.width, p.height, MEDIA_MAX_W, MEDIA_MAX_H)).unwrap_or((240., 160.));
         let path = picture.and_then(|p| store.file_path(p.file));
+        let (w, h) = photo_size(picture, path.as_deref());
         let image: Option<AnyElement> = match (&path, picture.and_then(|p| p.mini.clone())) {
             (Some(path), _) => Some(
                 img(PathBuf::from(path.as_ref()))
                     .size_full()
                     .rounded(px(theme::RADIUS_MEDIA))
-                    .object_fit(ObjectFit::Cover)
+                    .object_fit(ObjectFit::Contain)
                     .into_any_element(),
             ),
             (None, Some(mini)) => {
-                Some(img(mini).size_full().rounded(px(theme::RADIUS_MEDIA)).object_fit(ObjectFit::Cover).into_any_element())
+                Some(img(mini).size_full().rounded(px(theme::RADIUS_MEDIA)).object_fit(ObjectFit::Contain).into_any_element())
             }
             (None, None) => None,
         };
@@ -1439,8 +1440,8 @@ impl Hotline {
             .on_click(cx.listener(move |this, _, window, cx| match file {
                 Some(file) => this.open_file(file, cx),
                 None => {
-                    if let Some(path) = path.clone() {
-                        this.open_viewer_photo(path, window, cx);
+                    if path.is_some() {
+                        this.open_media_viewer(message_id, window, cx);
                     }
                 }
             }))
@@ -1750,13 +1751,55 @@ fn arrive(element: Div, message_id: i64) -> AnyElement {
     }
 }
 
-/// Scale (w, h) to fit inside a box, keeping aspect ratio and a sane minimum.
+fn photo_size(picture: Option<&Picture>, path: Option<&str>) -> (f32, f32) {
+    let Some(picture) = picture else { return (240., 160.) };
+    let fallback = (picture.width, picture.height);
+    let (w, h) = match (&picture.local_size, path) {
+        (Some(size), Some(path)) => *size.get_or_init(|| {
+            super::stories::photo_dimensions(path.as_ref()).map(|(w, h)| (w as f32, h as f32)).unwrap_or(fallback)
+        }),
+        _ => fallback,
+    };
+    fit(w, h, MEDIA_MAX_W, MEDIA_MAX_H)
+}
+
+/// Scale (w, h) to fit inside a box, keeping aspect ratio.
 fn fit(width: f32, height: f32, max_w: f32, max_h: f32) -> (f32, f32) {
     if width <= 0. || height <= 0. {
         return (max_w.min(240.), max_h.min(160.));
     }
     let scale = (max_w / width).min(max_h / height);
-    ((width * scale).round().max(96.), (height * scale).round().max(60.))
+    ((width * scale).max(1.), (height * scale).max(1.))
+}
+
+#[test]
+fn sent_photo_keeps_its_size_caption_and_local_file_in_demo() {
+    use serde_json::json;
+    let path = "assets/demo/clip.jpg";
+    let content = super::attachment_content(path.as_ref(), json!({"@type": "formattedText", "text": "caption"}));
+    assert_eq!(content["photo"]["width"], 320);
+    assert_eq!(content["photo"]["height"], 180);
+    let (message, _) = crate::demo::Demo::new().handle(&json!({
+        "@type": "sendMessage", "chat_id": 2, "input_message_content": content,
+    }));
+    let mut store = Store::new(crate::td::Td::start_demo().0);
+    let Content::Photo { picture: Some(p), caption } = store.parse_message(&message).content else { panic!() };
+    assert_eq!(caption.text.as_ref(), "caption");
+    assert_eq!(store.file_path(p.file).as_deref(), Some(path));
+    assert_eq!(photo_size(Some(&p), None), (320., 180.));
+}
+
+#[test]
+fn photo_without_dimensions_recovers_after_download() {
+    use serde_json::json;
+    let mut store = Store::new(crate::td::Td::start_demo().0);
+    let content = json!({"@type": "messagePhoto", "photo": {"sizes": [{"width": 0, "height": 0, "photo": {"id": 77}}]}});
+    let Content::Photo { picture: Some(p), .. } = store.parse_content(&content) else { panic!() };
+    assert_eq!(photo_size(Some(&p), None), (240., 160.));
+    store.register_file(&json!({"id": 77, "local": {"is_downloading_completed": true, "path": "assets/demo/clip.jpg"}}));
+    assert_eq!(photo_size(Some(&p), store.file_path(p.file).as_deref()), (320., 180.));
+    assert_eq!(fit(100., 1000., 320., 380.), (38., 380.));
+    assert_eq!(fit(1000., 100., 320., 380.), (320., 32.));
 }
 
 struct Timestamp(i64);
@@ -1840,7 +1883,7 @@ fn media_bubble(header: Vec<AnyElement>, media: Stateful<Div>, overlay: Option<D
         .when_some(caption, |b, caption| b.child(div().px(px(13.)).pt(px(3.)).pb(px(7.)).max_w(px(MEDIA_MAX_W + 8.)).child(caption)))
 }
 
-fn menu_item(id: &'static str, glyph: &'static str, label: &'static str, danger: bool) -> Stateful<Div> {
+pub(super) fn menu_item(id: &'static str, glyph: &'static str, label: &'static str, danger: bool) -> Stateful<Div> {
     let color: Rgba = if danger { theme::DANGER } else { theme::TEXT };
     div()
         .id(id)

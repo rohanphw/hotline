@@ -626,16 +626,21 @@ pub(super) fn picker_gif(store: &Store, gif: &super::picker::Gif, thumb: Option<
 
 /// An animated sticker in the picker: rests until pointed at.
 pub(super) fn picker_sticker(store: &Store, animated: &Animated, picture: AnyElement, side: f32) -> AnyElement {
+    sticker_icon(store, animated, picture, side, true)
+}
+
+pub(super) fn sticker_icon(store: &Store, animated: &Animated, picture: AnyElement, side: f32, hover: bool) -> AnyElement {
     let Some(source) = source_of(store, animated).filter(|source| !failed(source, side, side)) else {
         return picture;
     };
     let playing = ready(&source, side, side);
     div()
+        .flex_none()
         .size(px(side))
         .relative()
         .when(!playing, |el| el.child(picture))
         .child(
-            animation(source, instance_id(("picker", animated.file)), Mode::OnHover, true)
+            animation(source, instance_id(("icon", animated.file, hover)), if hover { Mode::OnHover } else { sticker_mode() }, hover)
                 .absolute()
                 .top_0()
                 .left_0()

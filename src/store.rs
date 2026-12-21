@@ -124,6 +124,32 @@ pub struct User {
     pub is_deleted: bool,
     pub premium: bool,
     pub verified: bool,
+    pub emoji_status: EmojiStatus,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct EmojiStatus {
+    id: i64,
+    expires: i64,
+}
+
+impl EmojiStatus {
+    pub fn active(self, now: i64) -> Option<i64> {
+        (self.id != 0 && (self.expires == 0 || now < self.expires)).then_some(self.id)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct NameBadges {
+    pub premium: bool,
+    pub verified: bool,
+    pub status: EmojiStatus,
+}
+
+impl User {
+    pub fn badges(&self) -> NameBadges {
+        NameBadges { premium: self.premium, verified: self.verified, status: self.emoji_status }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,6 +272,7 @@ pub struct Chat {
     pub id: i64,
     pub title: SharedString,
     pub kind: ChatKind,
+    emoji_status: EmojiStatus,
     pub photo: Option<i32>,
     pub accent: i32,
     positions: Vec<Position>,
@@ -494,6 +521,8 @@ pub struct Picture {
     pub file: i32,
     pub width: f32,
     pub height: f32,
+    /// A photo sent without dimensions can be measured once its download completes.
+    pub local_size: Option<Arc<std::sync::OnceLock<(f32, f32)>>>,
     /// Tiny inline JPEG shown while the real file downloads.
     pub mini: Option<Arc<gpui::Image>>,
 }
@@ -1148,17 +1177,34 @@ impl Store {
         self.file_path(*self.custom_emoji.get(&id)?)
     }
 
-    /// Whether a chat's counterpart is a Premium user / is verified.
-    pub fn chat_badges(&self, chat: &Chat) -> (bool, bool) {
-        match chat.kind {
-            ChatKind::Private { user_id } | ChatKind::Secret { user_id } => self
-                .users
-                .get(&user_id)
-                .map(|u| (u.premium && user_id != self.me, u.verified))
-                .unwrap_or_default(),
-            ChatKind::Supergroup { id } | ChatKind::Channel { id } => (false, self.verified_groups.contains(&id)),
-            ChatKind::BasicGroup { .. } => (false, false),
+    fn emoji_status(&mut self, value: &Value) -> EmojiStatus {
+        let kind = &value["type"];
+        let id = match st(&kind["@type"]) {
+            "emojiStatusTypeCustomEmoji" => int(&kind["custom_emoji_id"]),
+            "emojiStatusTypeUpgradedGift" => int(&kind["model_custom_emoji_id"]),
+            _ => 0,
+        };
+        let status = EmojiStatus { id, expires: int(&value["expiration_date"]) };
+        if let Some(id) = status.active(crate::util::now()) {
+            self.want_emoji_id(id);
         }
+        status
+    }
+
+    pub fn chat_badges(&self, chat: &Chat) -> NameBadges {
+        if let Some(id) = chat.user_id() {
+            if id == self.me {
+                return NameBadges { verified: self.users.get(&id).is_some_and(|user| user.verified), ..Default::default() };
+            }
+            if let Some(user) = self.users.get(&id) {
+                return user.badges();
+            }
+        }
+        let verified = match chat.kind {
+            ChatKind::Supergroup { id } | ChatKind::Channel { id } => self.verified_groups.contains(&id),
+            _ => false,
+        };
+        NameBadges { verified, status: chat.emoji_status, ..Default::default() }
     }
 
     /// Local path of a file only if already downloaded; never starts a download.
@@ -1568,6 +1614,15 @@ impl Store {
                 }
             }
             "updateNewChat" => self.apply_new_chat(&update["chat"]),
+            "updateChatEmojiStatus" => {
+                let status = self.emoji_status(&update["emoji_status"]);
+                if let Some(chat) = self.chats.get_mut(&int(&update["chat_id"])) {
+                    chat.emoji_status = status;
+                    if let Some(user) = chat.user_id().and_then(|id| self.users.get_mut(&id)) {
+                        user.emoji_status = status;
+                    }
+                }
+            }
             "updateChatTitle" => {
                 if let Some(chat) = self.chats.get_mut(&int(&update["chat_id"])) {
                     chat.title = st(&update["title"]).to_string().into();
@@ -2010,6 +2065,7 @@ impl Store {
             is_bot: st(&v["type"]["@type"]) == "userTypeBot",
             is_deleted,
             premium: boolean(&v["is_premium"]),
+            emoji_status: self.emoji_status(&v["emoji_status"]),
             verified: boolean(&v["verification_status"]["is_verified"]),
         };
         self.users.insert(int(&v["id"]), user);
@@ -2032,6 +2088,7 @@ impl Store {
             id,
             title: st(&v["title"]).to_string().into(),
             kind,
+            emoji_status: self.emoji_status(&v["emoji_status"]),
             photo,
             accent: int(&v["accent_color_id"]) as i32,
             positions: Vec::new(),
@@ -2051,6 +2108,11 @@ impl Store {
             permissions: Permissions::parse(&v["permissions"]),
             protected: boolean(&v["has_protected_content"]),
         };
+        if present(&v["emoji_status"]) {
+            if let Some(user) = chat.user_id().and_then(|id| self.users.get_mut(&id)) {
+                user.emoji_status = chat.emoji_status;
+            }
+        }
         self.chats.insert(id, chat);
         if present(&v["last_message"]) {
             let last = self.parse_message(&v["last_message"]);
@@ -2283,7 +2345,7 @@ impl Store {
         if file == 0 || width <= 0 || height <= 0 {
             return None;
         }
-        Some(Picture { file, width: width as f32, height: height as f32, mini: parse_mini(mini) })
+        Some(Picture { file, width: width as f32, height: height as f32, local_size: None, mini: parse_mini(mini) })
     }
 
     fn thumbnail(&mut self, media: &Value) -> Option<Picture> {
@@ -2310,7 +2372,16 @@ impl Store {
             .iter()
             .find(|s| int(&s["width"]).max(int(&s["height"])) >= 700)
             .or_else(|| sizes.last())?;
-        self.picture(&best["photo"], int(&best["width"]), int(&best["height"]), &photo["minithumbnail"])
+        let (width, height) = (int(&best["width"]), int(&best["height"]));
+        let mini = &photo["minithumbnail"];
+        if width > 0 && height > 0 {
+            return self.picture(&best["photo"], width, height, mini);
+        }
+        let file = self.file_id(&best["photo"]);
+        (file != 0).then(|| Picture {
+            file, width: int(&mini["width"]) as f32, height: int(&mini["height"]) as f32,
+            local_size: Some(Default::default()), mini: parse_mini(mini),
+        })
     }
 
     fn parse_preview(&mut self, content: &Value) -> Option<Arc<LinkPreview>> {
@@ -2897,6 +2968,46 @@ mod tests {
 
     fn apply(store: &mut Store, update: Value) {
         store.apply(&update, &mut Changes::default());
+    }
+
+    #[test]
+    fn emoji_status_changes_keep_verification_and_premium_fallback() {
+        let mut store = store();
+        let status = json!({"@type": "emojiStatus", "expiration_date": 0,
+            "type": {"@type": "emojiStatusTypeCustomEmoji", "custom_emoji_id": "5368324170671202286"}});
+        apply(&mut store, json!({"@type": "updateUser", "user": {"id": 7, "is_premium": true,
+            "verification_status": {"is_verified": true}, "emoji_status": status}}));
+        apply(&mut store, json!({"@type": "updateNewChat", "chat": {"id": 7,
+            "type": {"@type": "chatTypePrivate", "user_id": 7}, "emoji_status": status}}));
+        let badges = |store: &Store| store.chat_badges(&store.chats[&7]);
+        assert_eq!(badges(&store).status.active(crate::util::now()), Some(5368324170671202286));
+        assert_eq!(store.take_wanted_custom_emoji(), vec![5368324170671202286]);
+
+        let expires = crate::util::now() + 3600;
+        apply(&mut store, json!({"@type": "updateChatEmojiStatus", "chat_id": 7,
+            "emoji_status": {"expiration_date": expires,
+                "type": {"@type": "emojiStatusTypeUpgradedGift", "model_custom_emoji_id": "42"}}}));
+        assert_eq!(store.take_wanted_custom_emoji(), vec![42]);
+        assert_eq!(store.users[&7].badges().status.active(expires - 1), Some(42));
+        assert_eq!(badges(&store).status.active(expires), None);
+
+        apply(&mut store, json!({"@type": "updateChatEmojiStatus", "chat_id": 7, "emoji_status": null}));
+        let cleared = badges(&store);
+        assert_eq!(cleared.status.active(0), None);
+        assert!(cleared.verified && cleared.premium);
+    }
+
+    #[test]
+    fn channel_status_skips_expired_artwork_and_accepts_live_updates() {
+        let mut store = store();
+        apply(&mut store, json!({"@type": "updateNewChat", "chat": {"id": -7,
+            "type": {"@type": "chatTypeSupergroup", "is_channel": true, "supergroup_id": 7},
+            "emoji_status": {"expiration_date": 1, "type": {"@type": "emojiStatusTypeCustomEmoji", "custom_emoji_id": "11"}}}}));
+        assert!(store.take_wanted_custom_emoji().is_empty());
+        apply(&mut store, json!({"@type": "updateChatEmojiStatus", "chat_id": -7,
+            "emoji_status": {"type": {"@type": "emojiStatusTypeCustomEmoji", "custom_emoji_id": "12"}}}));
+        assert_eq!(store.chat_badges(&store.chats[&-7]).status.active(crate::util::now()), Some(12));
+        assert_eq!(store.take_wanted_custom_emoji(), vec![12]);
     }
 
     #[test]

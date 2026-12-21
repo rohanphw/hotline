@@ -518,7 +518,7 @@ impl Hotline {
                                         .items_center()
                                         .gap(px(4.))
                                         .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(user.name.clone()))
-                                        .children(name_badges(user.premium, user.verified, 13.)),
+                                        .children(name_badges(&self.store, user.badges(), 13.)),
                                 )
                                 .child(
                                     div()

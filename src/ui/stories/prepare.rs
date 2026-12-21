@@ -339,6 +339,35 @@ fn cf_int(dictionary: Ref, key: Ref) -> Option<i32> {
     (!number.is_null() && unsafe { CFNumberGetValue(number, NUMBER_SINT32, (&raw mut value).cast()) }).then_some(value)
 }
 
+/// Read the displayed size without decoding the image, including HEIC and rotated JPEGs.
+pub(in crate::ui) fn photo_dimensions(path: &Path) -> Option<(i32, i32)> {
+    unsafe {
+        let url = cf_url(path);
+        if url.0.is_null() { return None; }
+        let source = Owned(CGImageSourceCreateWithURL(url.0, null()));
+        if source.0.is_null() { return None; }
+        let properties = Owned(CGImageSourceCopyPropertiesAtIndex(source.0, 0, null()));
+        if properties.0.is_null() { return None; }
+        let w = cf_int(properties.0, kCGImagePropertyPixelWidth)?;
+        let h = cf_int(properties.0, kCGImagePropertyPixelHeight)?;
+        if w <= 0 || h <= 0 { return None; }
+        Some(match cf_int(properties.0, kCGImagePropertyOrientation) {
+            Some(5..=8) => (h, w),
+            _ => (w, h),
+        })
+    }
+}
+
+#[test]
+fn photo_size_accounts_for_exif_rotation() {
+    let jpeg = include_bytes!("../../../assets/demo/clip.jpg");
+    // Insert an EXIF APP1 segment with orientation 6 (90 degrees clockwise).
+    let exif = b"\xff\xe1\x00\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), [&jpeg[..2], exif, &jpeg[2..]].concat()).unwrap();
+    assert_eq!(photo_dimensions(file.path()), Some((180, 320)));
+}
+
 fn prepare_photo(path: &Path) -> Result<Prepared, String> {
     const UNREADABLE: &str = "That picture couldn't be read. Try a JPEG, PNG or HEIC photo.";
     const UNWRITABLE: &str = "The photo couldn't be prepared for posting.";

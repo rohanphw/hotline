@@ -345,7 +345,6 @@ impl Hotline {
         let pinned = chat.is_pinned(self.list_key) && self.results.is_none();
         let title: SharedString = if saved { "Saved Messages".into() } else { chat.title.clone() };
         let dim: Rgba = theme::TEXT_DIM;
-        let (premium, verified) = store.chat_badges(chat);
 
         let online = !saved
             && chat
@@ -399,7 +398,7 @@ impl Hotline {
                     .when(secret, |title| title.text_color(super::secret::GREEN))
                     .child(title),
             )
-            .children(name_badges(premium, verified, 14.))
+            .children(name_badges(store, store.chat_badges(chat), 14.))
             .when_some(kind_icon, |line, path| line.child(icon(path, 13., theme::TEXT_FAINT)))
             .when(muted, |line| line.child(icon(ic::MUTE, 13., theme::TEXT_FAINT)))
             .child(div().flex_1())

@@ -17,6 +17,9 @@
 //! media (in a video they skip 5 s, with Shift they step); Up and Down
 //! change the volume; M mutes; F toggles full screen; Escape closes.
 
+mod photo_menu;
+mod subject;
+
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -159,6 +162,7 @@ pub struct View {
     pub chat_id: i64,
     pub message_id: i64,
     pub video: Option<Playback>,
+    photo_menu: Option<gpui::Point<gpui::Pixels>>,
 }
 
 impl View {
@@ -187,23 +191,8 @@ fn fit(width: f32, height: f32, max_w: f32, max_h: f32) -> (f32, f32) {
 impl Hotline {
     // -- opening and closing --------------------------------------------------
 
-    /// A photo bubble was clicked (by the image's path).
-    pub(in crate::ui) fn open_viewer_photo(&mut self, path: SharedString, window: &mut Window, cx: &mut Context<Self>) {
-        let found = self.store.open.as_ref().and_then(|open| {
-            open.messages.iter().find(|m| match &m.content {
-                Content::Photo { picture: Some(picture), .. } => self.store.file_path_if_ready(picture.file).as_ref() == Some(&path),
-                _ => false,
-            })
-        });
-        let found = found.map(|m| (m.chat_id, m.id));
-        self.viewer = Some(path);
-        self.player.view = found.map(|(chat_id, message_id)| View { chat_id, message_id, video: None });
-        self.focus_media_viewer(window, cx);
-        cx.notify();
-    }
-
-    /// A video bubble was clicked.
-    pub(in crate::ui) fn open_viewer_video(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+    /// Open the exact bubble clicked, even when several messages share a file.
+    pub(in crate::ui) fn open_media_viewer(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.show_in_media_viewer(message_id, cx);
         self.focus_media_viewer(window, cx);
     }
@@ -234,7 +223,7 @@ impl Hotline {
         };
         self.release_media_viewer();
         let video = video.map(|(file, size, streaming)| self.start_movie_playback(file, size, streaming, cx));
-        self.player.view = Some(View { chat_id, message_id, video });
+        self.player.view = Some(View { chat_id, message_id, video, photo_menu: None });
         self.keep_ticking(cx);
         cx.notify();
     }
@@ -288,6 +277,9 @@ impl Hotline {
     /// Close the viewer from inside it (Escape, a click on the backdrop):
     /// the keyboard goes back to where it was.
     pub(in crate::ui) fn close_media_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dismiss_photo_menu(cx) {
+            return;
+        }
         self.viewer = None;
         self.release_media_viewer();
         if let Some(handle) = self.keyboard.viewer_return.take().filter(|h| h.is_rendered(window)) {
@@ -645,6 +637,15 @@ impl Hotline {
                     .items_center()
                     .justify_center()
                     .child(stage)
+                    .when(!is_video, |stage| {
+                        stage.on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(view) = this.player.view.as_mut() {
+                                view.photo_menu = Some(event.position);
+                                cx.notify();
+                            }
+                        }))
+                    })
                     // A click on a video plays or pauses it; on a photo it
                     // closes the viewer, as before.
                     .when(is_video, |stage| {
@@ -664,7 +665,9 @@ impl Hotline {
                     })),
                 ),
             )
-            .children(controls);
+            .children(controls)
+            .children(self.notice_overlay())
+            .children(view.photo_menu.and_then(|position| self.render_photo_menu(position, cx)));
         Some(motion::animate(viewer, "viewer-in", motion::MEDIUM, |viewer, t| viewer.opacity(t)))
     }
 
@@ -949,7 +952,7 @@ impl Hotline {
             )
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
-                this.open_viewer_video(message_id, window, cx);
+                this.open_media_viewer(message_id, window, cx);
             }))
     }
 }

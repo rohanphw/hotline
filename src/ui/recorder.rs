@@ -48,7 +48,7 @@ pub struct State {
     focus: FocusHandle,
     window: AnyWindowHandle,
     rules: Rules,
-    directory: PathBuf,
+    pub(super) directory: PathBuf,
     /// A system permission prompt is on screen.
     asking: bool,
 }

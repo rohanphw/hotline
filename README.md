@@ -38,7 +38,7 @@ Requires macOS 12 or later on Apple silicon.
   `~~strike~~`, `||spoiler||`, `[label](url)`, with ⌘B / ⌘I / ⇧⌘X / ⇧⌘M / ⇧⌘P
 - **Sending**: text, replies, edits (↑ in an empty box edits your last
   message), files and photos by picker or drag and drop
-- **Premium**: Premium and verified badges, custom-emoji reactions, voice
+- **Premium**: Premium emoji statuses, verified badges, custom-emoji reactions, voice
   message transcription; server-side Premium benefits (larger uploads, higher
   limits) apply automatically
 - **Groups and channels**: chat info (⌘I), members and admin tools, creating
@@ -78,8 +78,8 @@ Requires macOS 12 or later on Apple silicon.
 
 ### Not there yet
 
-Live streams use the first available video channel. Music shuffle, emoji
-statuses, editing a posted story, self-destructing photos in secret chats
+Live streams use the first available video channel. Music shuffle, setting
+your own emoji status, editing a posted story, self-destructing photos in secret chats
 and changing the app language are unavailable.
 
 ## Build from source

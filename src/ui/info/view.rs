@@ -382,8 +382,7 @@ impl Hotline {
         &self,
         picture: Div,
         name: SharedString,
-        premium: bool,
-        verified: bool,
+        badges: crate::store::NameBadges,
         subtitle: SharedString,
         lively: bool,
     ) -> AnyElement {
@@ -410,7 +409,7 @@ impl Hotline {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(name),
                     )
-                    .children(name_badges(premium, verified, 16.)),
+                    .children(name_badges(&self.store, badges, 16.)),
             )
             .child(
                 div()
@@ -558,11 +557,7 @@ impl Hotline {
                                     .items_center()
                                     .gap(px(4.))
                                     .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name.clone()))
-                                    .children(name_badges(
-                                        user.is_some_and(|u| u.premium),
-                                        user.is_some_and(|u| u.verified),
-                                        13.,
-                                    ))
+                                    .children(name_badges(store, user.map(|u| u.badges()).unwrap_or_default(), 13.))
                                     .when(user_id == store.me && !name.eq_ignore_ascii_case("you"), |line| {
                                         line.child(div().flex_none().text_size(px(12.)).text_color(theme::TEXT_FAINT).child("you"))
                                     }),
@@ -638,7 +633,6 @@ impl Hotline {
         let role = group.and_then(|g| g.role.as_ref());
         let defaults = group.map(|g| g.defaults).unwrap_or_default();
         let muted = store.is_muted(chat);
-        let (_, verified) = store.chat_badges(chat);
 
         // Header
         let count = match chat.kind {
@@ -670,8 +664,7 @@ impl Hotline {
         let mut out = vec![self.info_header(
             self.story_ring(chat_id, avatar(store, chat.photo, chat.accent, &chat.title, 92.), 92., cx),
             chat.title.clone(),
-            false,
-            verified,
+            store.chat_badges(chat),
             subtitle.into(),
             false,
         )];
@@ -1005,8 +998,7 @@ impl Hotline {
         let mut out = vec![self.info_header(
             self.story_ring(user_id, avatar(store, user.and_then(|u| u.photo), user.map(|u| u.accent).unwrap_or(0), &name, 92.), 92., cx),
             name.clone(),
-            user.is_some_and(|u| u.premium) && !myself,
-            user.is_some_and(|u| u.verified),
+            user.map(|u| u.badges()).unwrap_or_default(),
             subtitle,
             online,
         )];

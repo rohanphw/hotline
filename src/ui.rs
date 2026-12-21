@@ -926,6 +926,10 @@ impl Hotline {
         if ready && self.settings.open || ready && self.store.open.is_some() && !covered {
             return None;
         }
+        self.notice_overlay()
+    }
+
+    fn notice_overlay(&self) -> Option<gpui::AnyElement> {
         let text = self.notice.clone()?;
         let toast = div()
             .max_w(gpui::px(460.))
@@ -1655,14 +1659,17 @@ impl Hotline {
 }
 
 fn attachment_content(path: &std::path::Path, caption: Value) -> Value {
-    let path = path.to_string_lossy();
-    let file = json!({"@type": "inputFileLocal", "path": path});
-    match util::extension(&path).as_str() {
-        "jpg" | "jpeg" | "png" | "webp" | "heic" => json!({
-            "@type": "inputMessagePhoto",
-            "photo": {"@type": "inputPhoto", "photo": file},
-            "caption": caption,
-        }),
+    let name = path.to_string_lossy();
+    let file = json!({"@type": "inputFileLocal", "path": name});
+    match util::extension(&name).as_str() {
+        "jpg" | "jpeg" | "png" | "webp" | "heic" => {
+            let (width, height) = stories::photo_dimensions(path).unwrap_or_default();
+            json!({
+                "@type": "inputMessagePhoto",
+                "photo": {"@type": "inputPhoto", "photo": file, "width": width, "height": height},
+                "caption": caption,
+            })
+        }
         _ => json!({
             "@type": "inputMessageDocument",
             "document": {"@type": "inputDocument", "document": file},

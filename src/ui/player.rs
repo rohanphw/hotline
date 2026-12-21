@@ -12,6 +12,7 @@
 
 mod controls;
 mod music;
+mod photo_sticker;
 mod viewer;
 
 use std::{

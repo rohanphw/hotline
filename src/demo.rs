@@ -259,6 +259,8 @@ fn user(id: i64, first: &str, last: &str, accent: i64, status: Value) -> Value {
         "id": id, "first_name": first, "last_name": last,
         "usernames": {"active_usernames": [first.to_lowercase()]},
         "accent_color_id": accent, "status": status, "type": {"@type": "userTypeRegular"},
+        "emoji_status": (id == 4).then(|| json!({"@type": "emojiStatus", "expiration_date": 0,
+            "type": {"@type": "emojiStatusTypeCustomEmoji", "custom_emoji_id": crate::demo_ext::stickers::SPARKLE_EMOJI_ID.to_string()}})),
         "is_premium": id == 2 || id == 4, "verification_status": {"is_verified": id == 4},
     }})
 }
@@ -665,8 +667,16 @@ impl Demo {
                 let content = &request["input_message_content"];
                 let body = match content["@type"].as_str() {
                     Some("inputMessageText") => json!({"@type": "messageText", "text": content["text"]}),
-                    Some("inputMessageDocument") | Some("inputMessagePhoto") => {
-                        let path = content["document"]["document"]["path"].as_str().or(content["photo"]["photo"]["path"].as_str()).unwrap_or("file");
+                    Some("inputMessagePhoto") => {
+                        let photo = &content["photo"];
+                        json!({"@type": "messagePhoto", "caption": content["caption"], "photo": {"sizes": [{
+                            "@type": "photoSize", "type": "y", "width": photo["width"], "height": photo["height"],
+                            "photo": {"@type": "file", "id": 800_000 + id,
+                                "local": {"path": photo["photo"]["path"], "is_downloading_completed": true}}
+                        }]}})
+                    }
+                    Some("inputMessageDocument") => {
+                        let path = content["document"]["document"]["path"].as_str().unwrap_or("file");
                         let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                         json!({"@type": "messageDocument", "document": {"file_name": name, "document": {"id": 0, "size": 0}}, "caption": content["caption"]})
                     }

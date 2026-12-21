@@ -27,10 +27,16 @@
 - Press ⌘L for the chat list, ⌘J for the composer and ⇧⌘[ or ⇧⌘] to switch
   folders. Use ⇧F10 for the selected chat’s menu.
 
+- Right-click an open photo to save it, show its message, copy it or send
+  it as a sticker. Copy Subject uses on-device Vision on macOS 14 or later.
+  Protected and secret chats only offer Show Message.
+- Animated emoji statuses appear beside names when available.
+
 ## Fixed
 
 - Photos and documents, including JSON files and PDFs, use the file format
-  TDLib expects. Notices appear above message rows.
+  TDLib expects. Photo previews preserve their aspect ratio, including
+  when older messages lack dimensions. Notices appear above message rows.
 - Voice and video notes stay in the original conversation. Switching topics
   while a recording finishes cancels the send.
 - Each forum topic has its own notification. Opening one topic leaves
@@ -54,6 +60,6 @@ or notarized installer has been prepared for this PR.
 
 ## Known limitations
 
-Live streams play the first available video channel. Music shuffle, emoji
-statuses, editing a posted story, self-destructing photos in secret chats
+Live streams play the first available video channel. Music shuffle, setting
+your own emoji status, editing a posted story, self-destructing photos in secret chats
 and changing the app language are unavailable.

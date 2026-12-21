@@ -138,10 +138,20 @@ pub fn panel() -> Div {
     div().bg(theme::SURFACE).rounded(px(theme::RADIUS_PANEL))
 }
 
-/// Verified tick and Premium star shown after a name.
-pub fn name_badges(premium: bool, verified: bool, size: f32) -> impl IntoIterator<Item = Svg> {
-    let verified = verified.then(|| icon(ic::VERIFIED, size, theme::ACCENT));
-    let premium = premium.then(|| icon(ic::STAR, size, theme::hex(0xb07cff)));
+/// Keep verification independent of the emoji that replaces the Premium star.
+pub fn name_badges(store: &Store, badges: crate::store::NameBadges, size: f32) -> impl IntoIterator<Item = AnyElement> {
+    let verified = badges.verified.then(|| icon(ic::VERIFIED, size, theme::ACCENT).into_any_element());
+    let status = badges.status.active(util::now());
+    let premium = (badges.premium || status.is_some()).then(|| {
+        let picture = match status.and_then(|id| store.custom_emoji_path(id)) {
+            Some(path) => img(PathBuf::from(path.as_ref())).size(px(size)).flex_none().into_any_element(),
+            None => icon(ic::STAR, size, theme::hex(0xb07cff)).into_any_element(),
+        };
+        match status.and_then(|id| store.custom_emoji_animated(id)) {
+            Some(animated) => super::stickers::sticker_icon(store, animated, picture, size, false),
+            None => picture,
+        }
+    });
     verified.into_iter().chain(premium)
 }
 

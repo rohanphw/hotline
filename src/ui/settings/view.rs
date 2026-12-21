@@ -233,7 +233,6 @@ impl Hotline {
         let name: SharedString = me.map(|u| u.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "You".into());
         let phone = me.map(|u| phone_label(&u.phone)).unwrap_or_default();
         let username = me.map(|u| u.username.clone()).filter(|u| !u.is_empty()).map(|u| format!("@{u}"));
-        let premium = me.is_some_and(|u| u.premium);
         let selected = page == Page::Profile;
         let dim: Rgba = if selected { theme::OUT_DIM } else { theme::TEXT_DIM };
 
@@ -277,7 +276,7 @@ impl Hotline {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(name.clone()),
                             )
-                            .children(name_badges(premium && !selected, false, 14.)),
+                            .children(name_badges(&self.store, me.map(|user| user.badges()).unwrap_or_default(), 14.)),
                     )
                     .when(!phone.is_empty(), |col| {
                         col.child(div().truncate().text_size(px(13.)).line_height(px(17.)).text_color(dim).child(phone))
