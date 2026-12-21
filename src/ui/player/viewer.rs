@@ -27,8 +27,8 @@ use std::{
 
 use crate::theme::px;
 use gpui::{
-    AnyElement, Context, ElementId, FontWeight, KeyDownEvent, ObjectFit, SharedString, Stateful, Window, div, img,
-    prelude::*, surface,
+    AnyElement, Context, ElementId, FontWeight, KeyDownEvent, ObjectFit, PinchEvent, SharedString, Stateful, TouchPhase,
+    Window, div, img, prelude::*, relative, surface,
 };
 use serde_json::json;
 
@@ -135,6 +135,89 @@ pub fn neighbour(messages: &[Message], current: i64, step: i32) -> Option<i64> {
     }
 }
 
+/// The item of `current`'s album `step` places along, in the order the
+/// album was sent. None outside an album and at its ends.
+pub fn album_neighbour(messages: &[Message], current: i64, step: i32) -> Option<i64> {
+    let album = messages.iter().find(|m| m.id == current).map(|m| m.album).filter(|album| *album != 0)?;
+    let items: Vec<i64> = messages.iter().filter(|m| m.album == album && viewable(m)).map(|m| m.id).collect();
+    let at = items.iter().position(|id| *id == current)?;
+    items.get(at.checked_add_signed(step.signum() as isize)?).copied()
+}
+
+/// The stage's margins in the window (a photo's; a video leaves more below).
+const STAGE_SIDE: f32 = 72.;
+const STAGE_EDGE: f32 = 48.;
+/// How far a photo zooms in, and where a double click takes it.
+const ZOOM_MAX: f32 = 8.;
+const ZOOM_DOUBLE_CLICK: f32 = 2.5;
+/// A pinch let go below this goes back to fitted.
+const ZOOM_SNAP: f32 = 1.05;
+
+/// How a photo is zoomed: the stage scaled by `scale`, its top left corner
+/// at (`x`, `y`). Everything is in shares of the stage, so a window resize
+/// keeps the picture in place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Zoom {
+    scale: f32,
+    x: f32,
+    y: f32,
+}
+
+impl Default for Zoom {
+    fn default() -> Self {
+        Zoom { scale: 1., x: 0., y: 0. }
+    }
+}
+
+/// Where the scaled stage may start along one axis: a photo smaller than the
+/// stage stays centred, a larger one never shows a gap at either edge.
+fn clamp_axis(origin: f32, scale: f32, filled: f32) -> f32 {
+    let (near, far) = (scale * (1. - filled) / 2., scale * (1. + filled) / 2.);
+    if far - near <= 1. { (1. - scale) / 2. } else { origin.clamp(1. - far, -near) }
+}
+
+impl Zoom {
+    pub fn fitted(&self) -> bool {
+        self.scale <= 1.001
+    }
+
+    /// Kept inside the stage. `filled` is the share of the stage the fitted
+    /// photo covers each way.
+    fn clamped(self, filled: (f32, f32)) -> Zoom {
+        let scale = if self.scale.is_finite() { self.scale.clamp(1., ZOOM_MAX) } else { 1. };
+        Zoom { scale, x: clamp_axis(self.x, scale, filled.0), y: clamp_axis(self.y, scale, filled.1) }
+    }
+
+    /// Zoomed to `scale`, keeping what is under `at` (a point of the stage)
+    /// where it is.
+    fn scaled_at(self, scale: f32, at: (f32, f32), filled: (f32, f32)) -> Zoom {
+        let scale = if scale.is_finite() { scale.clamp(1., ZOOM_MAX) } else { 1. };
+        let under = ((at.0 - self.x) / self.scale, (at.1 - self.y) / self.scale);
+        Zoom { scale, x: at.0 - under.0 * scale, y: at.1 - under.1 * scale }.clamped(filled)
+    }
+
+    fn panned(self, by: (f32, f32), filled: (f32, f32)) -> Zoom {
+        Zoom { x: self.x + by.0, y: self.y + by.1, ..self }.clamped(filled)
+    }
+
+    /// Whether the photo itself (not the bands around it) is under `at`.
+    fn covers(&self, at: (f32, f32), filled: (f32, f32)) -> bool {
+        let inside = |at: f32, origin: f32, filled: f32| {
+            (origin + self.scale * (1. - filled) / 2.) <= at && at <= origin + self.scale * (1. + filled) / 2.
+        };
+        inside(at.0, self.x, filled.0) && inside(at.1, self.y, filled.1)
+    }
+}
+
+/// The share of the stage a photo covers each way once fitted into it.
+fn filled(photo: (f32, f32), stage: (f32, f32)) -> (f32, f32) {
+    if photo.0 <= 0. || photo.1 <= 0. || stage.0 <= 0. || stage.1 <= 0. {
+        return (1., 1.);
+    }
+    let scale = (stage.0 / photo.0).min(stage.1 / photo.1);
+    ((photo.0 * scale / stage.0).min(1.), (photo.1 * scale / stage.1).min(1.))
+}
+
 /// A video in the viewer.
 pub struct Playback {
     file: i32,
@@ -164,6 +247,8 @@ pub struct View {
     pub message_id: i64,
     pub video: Option<Playback>,
     photo_menu: Option<gpui::Point<gpui::Pixels>>,
+    /// A photo's zoom; fitted again for whatever is shown next.
+    zoom: Zoom,
 }
 
 impl View {
@@ -224,7 +309,7 @@ impl Hotline {
         };
         self.release_media_viewer();
         let video = video.map(|(file, size, streaming)| self.start_movie_playback(file, size, streaming, cx));
-        self.player.view = Some(View { chat_id, message_id, video, photo_menu: None });
+        self.player.view = Some(View { chat_id, message_id, video, photo_menu: None, zoom: Zoom::default() });
         self.keep_ticking(cx);
         cx.notify();
     }
@@ -409,6 +494,97 @@ impl Hotline {
         }
     }
 
+    // -- zooming a photo ------------------------------------------------------
+
+    /// The photo's stage in the window: its size, and the share of it the
+    /// fitted photo covers. None unless the viewer shows a photo.
+    fn photo_stage(&self, window: &Window) -> Option<((f32, f32), (f32, f32))> {
+        self.viewer.as_ref()?;
+        let view = self.player.view.as_ref().filter(|v| v.video.is_none())?;
+        let open = self.store.open.as_ref().filter(|o| o.chat_id == view.chat_id)?;
+        let Content::Photo { picture: Some(picture), .. } = &open.messages[open.index_of(view.message_id)?].content else {
+            return None;
+        };
+        let viewport = window.viewport_size();
+        let stage = (f32::from(viewport.width) - f32::from(px(STAGE_SIDE)) * 2., f32::from(viewport.height) - f32::from(px(STAGE_EDGE)) * 2.);
+        if stage.0 <= 0. || stage.1 <= 0. {
+            return None;
+        }
+        let photo = if picture.width > 0. && picture.height > 0. {
+            (picture.width, picture.height)
+        } else {
+            picture.local_size.as_ref().and_then(|size| size.get().copied()).unwrap_or_default()
+        };
+        Some((stage, filled(photo, stage)))
+    }
+
+    fn stage_point(position: gpui::Point<gpui::Pixels>, stage: (f32, f32)) -> (f32, f32) {
+        ((f32::from(position.x) - f32::from(px(STAGE_SIDE))) / stage.0, (f32::from(position.y) - f32::from(px(STAGE_EDGE))) / stage.1)
+    }
+
+    /// A trackpad pinch zooms the photo around the cursor.
+    fn pinch_photo(&mut self, event: &PinchEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((stage, filled)) = self.photo_stage(window) else { return };
+        let Some(view) = self.player.view.as_mut() else { return };
+        let at = Self::stage_point(event.position, stage);
+        let mut zoom = view.zoom.scaled_at(view.zoom.scale * (1. + event.delta), at, filled);
+        if event.phase == TouchPhase::Ended && zoom.scale < ZOOM_SNAP {
+            zoom = Zoom::default();
+        }
+        if zoom != view.zoom {
+            view.zoom = zoom;
+            cx.notify();
+        }
+    }
+
+    /// A click on the stage. True when it landed on the photo: it is not
+    /// for the backdrop, and the second of a double click zooms in or out.
+    fn photo_clicked(&mut self, position: gpui::Point<gpui::Pixels>, clicks: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((stage, filled)) = self.photo_stage(window) else { return false };
+        let Some(view) = self.player.view.as_mut().filter(|v| v.photo_menu.is_none()) else { return false };
+        let at = Self::stage_point(position, stage);
+        if !view.zoom.covers(at, filled) {
+            return false;
+        }
+        if clicks == 2 {
+            view.zoom = if view.zoom.fitted() { Zoom::default().scaled_at(ZOOM_DOUBLE_CLICK, at, filled) } else { Zoom::default() };
+            cx.notify();
+        }
+        true
+    }
+
+    /// A scroll while a photo is zoomed moves it. True when it did (the
+    /// scroll is not a swipe then).
+    pub(in crate::ui) fn pan_viewer_photo(&mut self, delta: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((stage, filled)) = self.photo_stage(window) else { return false };
+        let Some(view) = self.player.view.as_mut().filter(|v| !v.zoom.fitted()) else { return false };
+        let zoom = view.zoom.panned((f32::from(delta.x) / stage.0, f32::from(delta.y) / stage.1), filled);
+        if zoom != view.zoom {
+            view.zoom = zoom;
+            cx.notify();
+        }
+        true
+    }
+
+    /// A horizontal swipe over an album's photo or video steps through the
+    /// album (and stops at its ends). True when the viewer took the swipe.
+    pub(in crate::ui) fn media_viewer_swiped(&mut self, back: bool, cx: &mut Context<Self>) -> bool {
+        if self.viewer.is_none() {
+            return false;
+        }
+        let Some(view) = self.player.view.as_ref() else { return false };
+        let Some(open) = self.store.open.as_ref().filter(|o| o.chat_id == view.chat_id) else { return false };
+        if !open.messages.iter().any(|m| m.id == view.message_id && m.album != 0) {
+            return false;
+        }
+        if view.zoom.fitted() {
+            if let Some(target) = album_neighbour(&open.messages, view.message_id, if back { -1 } else { 1 }) {
+                self.show_in_media_viewer(target, cx);
+            }
+        }
+        true
+    }
+
     // -- the timer ------------------------------------------------------------
 
     /// One step for the viewer's video. True if it needs a repaint.
@@ -543,15 +719,30 @@ impl Hotline {
             None => (None, None),
         };
         let is_video = view.video.is_some();
+        let zoom = view.zoom;
+        let zoomed = !is_video && !zoom.fitted();
 
         // What fills the stage.
         let stage: AnyElement = match (&view.video, message.map(|m| &m.content)) {
             (Some(playback), content) => self.render_viewer_stage(playback, content, cx),
             (None, Some(Content::Photo { picture: Some(picture), .. })) => {
-                match (self.store.file_path(picture.file), picture.mini.clone()) {
+                let photo = match (self.store.file_path(picture.file), picture.mini.clone()) {
                     (Some(path), _) => img(PathBuf::from(path.as_ref())).size_full().object_fit(ObjectFit::Contain).into_any_element(),
                     (None, Some(mini)) => img(mini).size_full().object_fit(ObjectFit::Contain).into_any_element(),
                     (None, None) => div().into_any_element(),
+                };
+                if zoomed {
+                    // The stage, scaled and moved; the photo fits it as before.
+                    div()
+                        .absolute()
+                        .left(relative(zoom.x))
+                        .top(relative(zoom.y))
+                        .w(relative(zoom.scale))
+                        .h(relative(zoom.scale))
+                        .child(photo)
+                        .into_any_element()
+                } else {
+                    photo
                 }
             }
             // The photo's chat is no longer on screen: the old way draws it.
@@ -630,22 +821,34 @@ impl Hotline {
                 div()
                     .id("viewer-stage")
                     .absolute()
-                    .top(px(48.))
-                    .bottom(px(if is_video { 104. } else { 48. }))
-                    .left(px(72.))
-                    .right(px(72.))
+                    .top(px(STAGE_EDGE))
+                    .bottom(px(if is_video { 104. } else { STAGE_EDGE }))
+                    .left(px(STAGE_SIDE))
+                    .right(px(STAGE_SIDE))
                     .flex()
                     .items_center()
                     .justify_center()
+                    .when(zoomed, |stage| stage.overflow_hidden())
                     .child(stage)
                     .when(!is_video, |stage| {
-                        stage.on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.open_photo_menu(event.position, window, cx);
-                        }))
+                        stage
+                            .on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.open_photo_menu(event.position, window, cx);
+                            }))
+                            .on_pinch(cx.listener(|this, event: &PinchEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.pinch_photo(event, window, cx);
+                            }))
+                            // A double click on the photo zooms; a click
+                            // beside it still closes the viewer.
+                            .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                                if this.photo_clicked(event.position(), event.click_count(), window, cx) {
+                                    cx.stop_propagation();
+                                }
+                            }))
                     })
-                    // A click on a video plays or pauses it; on a photo it
-                    // closes the viewer, as before.
+                    // A click on a video plays or pauses it.
                     .when(is_video, |stage| {
                         stage.on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
@@ -1021,6 +1224,84 @@ mod tests {
         assert_eq!(neighbour(&list, 4, -1), Some(1));
         assert_eq!(neighbour(&list, 1, -1), None);
         assert_eq!(neighbour(&list, 4, 0), None);
+    }
+
+    #[test]
+    fn swipes_stay_inside_the_album_in_its_order() {
+        let mut list = messages(&[(1, "photo"), (2, "photo"), (3, "text"), (4, "video"), (5, "photo"), (6, "photo")]);
+        for ix in [1, 3, 4] {
+            list[ix].album = 9;
+        }
+        assert_eq!(album_neighbour(&list, 2, 1), Some(4));
+        assert_eq!(album_neighbour(&list, 4, 1), Some(5));
+        assert_eq!(album_neighbour(&list, 5, 1), None);
+        assert_eq!(album_neighbour(&list, 5, -1), Some(4));
+        assert_eq!(album_neighbour(&list, 2, -1), None);
+        assert_eq!(album_neighbour(&list, 4, 0), Some(4));
+        // Not in an album: nothing to step to.
+        assert_eq!(album_neighbour(&list, 1, 1), None);
+        assert_eq!(album_neighbour(&list, 6, -1), None);
+        assert_eq!(album_neighbour(&list, 77, 1), None);
+    }
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-4
+    }
+
+    #[test]
+    fn a_fitted_photo_covers_its_share_of_the_stage() {
+        assert_eq!(filled((800., 600.), (800., 600.)), (1., 1.));
+        let (w, h) = filled((400., 400.), (800., 400.));
+        assert!(near(w, 0.5) && near(h, 1.));
+        assert_eq!(filled((0., 0.), (800., 600.)), (1., 1.));
+    }
+
+    #[test]
+    fn zooming_keeps_the_point_under_the_cursor() {
+        let full = (1., 1.);
+        let at = (0.25, 0.75);
+        let zoom = Zoom::default().scaled_at(2., at, full);
+        assert!(!zoom.fitted() && near(zoom.scale, 2.));
+        // What was under the cursor still is.
+        assert!(near(zoom.x + at.0 * zoom.scale, at.0) && near(zoom.y + at.1 * zoom.scale, at.1));
+        // And back out again lands exactly on fitted.
+        assert_eq!(zoom.scaled_at(0.5, (0.9, 0.1), full), Zoom::default());
+    }
+
+    #[test]
+    fn zoom_and_pan_are_clamped() {
+        let full = (1., 1.);
+        assert!(near(Zoom::default().scaled_at(100., (0.5, 0.5), full).scale, ZOOM_MAX));
+        assert_eq!(Zoom::default().scaled_at(f32::NAN, (0.5, 0.5), full), Zoom::default());
+        assert_eq!(Zoom::default().panned((0.4, -0.4), full), Zoom::default());
+        // Zoomed in at a corner, then pushed far past every edge.
+        let zoom = Zoom::default().scaled_at(2., (0., 0.), full);
+        assert!(near(zoom.x, 0.) && near(zoom.y, 0.));
+        let far = zoom.panned((-5., -5.), full);
+        assert!(near(far.x, -1.) && near(far.y, -1.));
+        let back = far.panned((5., 5.), full);
+        assert!(near(back.x, 0.) && near(back.y, 0.));
+    }
+
+    #[test]
+    fn a_photo_narrower_than_the_stage_stays_centred_until_it_outgrows_it() {
+        // Half the stage wide: at 1.5x it is still narrower than the stage.
+        let filled = (0.5, 1.);
+        let zoom = Zoom::default().scaled_at(1.5, (0.1, 0.5), filled).panned((0.3, 0.), filled);
+        assert!(near(zoom.x, -0.25));
+        // At 4x it is twice the stage: it pans, edge to edge and no further.
+        let zoom = Zoom::default().scaled_at(4., (0.5, 0.5), filled);
+        assert!(near(zoom.panned((9., 0.), filled).x, -1.));
+        assert!(near(zoom.panned((-9., 0.), filled).x, -2.));
+    }
+
+    #[test]
+    fn clicks_tell_the_photo_from_the_bands_around_it() {
+        let filled = (0.5, 1.);
+        let fitted = Zoom::default();
+        assert!(fitted.covers((0.5, 0.5), filled) && !fitted.covers((0.1, 0.5), filled) && !fitted.covers((0.9, 0.5), filled));
+        let zoom = fitted.scaled_at(4., (0.5, 0.5), filled);
+        assert!(zoom.covers((0.05, 0.5), filled) && zoom.covers((0.95, 0.95), filled));
     }
 
     #[test]

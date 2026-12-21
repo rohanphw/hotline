@@ -189,6 +189,12 @@ impl Swipe {
         self.fired = true;
         Some(self.dx > 0.)
     }
+
+    /// The gesture was used for something else (panning a zoomed photo):
+    /// what is left of it, momentum included, does not navigate.
+    fn spend(&mut self, now: Instant) {
+        *self = Swipe { fired: true, last: Some(now), ..Swipe::default() };
+    }
 }
 
 /// What the composer held before an edit borrowed it.
@@ -405,6 +411,20 @@ mod tests {
     fn small_or_diagonal_movement_is_ignored() {
         assert!(run(&[(6., 0.); 8]).is_empty());
         assert!(run(&[(10., 9.); 3]).is_empty());
+    }
+
+    #[test]
+    fn a_spent_gesture_never_swipes_but_the_next_one_can() {
+        let mut swipe = Swipe::default();
+        let start = Instant::now();
+        swipe.spend(start);
+        // The rest of the pan and its momentum.
+        for ix in 1..40u64 {
+            assert_eq!(swipe.feed(15., 0., false, start + Duration::from_millis(ix * 8)), None);
+        }
+        let later = start + Duration::from_secs(2);
+        let fired: Vec<bool> = (0..12u64).filter_map(|ix| swipe.feed(15., 0., ix == 0, later + Duration::from_millis(ix * 8))).collect();
+        assert_eq!(fired, vec![true]);
     }
 
     #[test]
@@ -1083,6 +1103,12 @@ impl Hotline {
     fn track_swipe(&mut self, event: &gpui::ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let gpui::ScrollDelta::Pixels(delta) = event.delta else { return };
         let started = event.touch_phase == gpui::TouchPhase::Started;
+        // A zoomed photo moves under the fingers; that gesture (and its
+        // momentum) never navigates, even if the photo is fitted meanwhile.
+        if !self.app_lock.locked && !self.call_in_front() && self.pan_viewer_photo(delta, window, cx) {
+            self.swipe.spend(Instant::now());
+            return;
+        }
         if let Some(back) = self.swipe.feed(f32::from(delta.x), f32::from(delta.y), started, Instant::now()) {
             let over_sidebar = event.position.x < theme::px(theme::GAP * 3. + theme::RAIL_WIDTH + theme::SIDEBAR_WIDTH);
             self.swiped(back, over_sidebar, window, cx);
@@ -1102,6 +1128,10 @@ impl Hotline {
             return;
         }
         if self.stories_swiped(back, cx) {
+            return;
+        }
+        // In an album the swipe steps through it; nothing behind moves.
+        if self.media_viewer_swiped(back, cx) {
             return;
         }
         if self.viewer.is_some() || self.menu.is_some() || self.secret.sheet.is_some() || self.picker_is_open() {
