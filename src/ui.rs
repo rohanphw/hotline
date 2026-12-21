@@ -237,6 +237,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn media_attachments_use_native_tdlib_objects() {
+        let caption = emoji_text("caption", &[]);
+        for (name, kind, field, wrapper) in [
+            ("clip.MP4", "inputMessageVideo", "video", "inputVideo"),
+            ("clip.mov", "inputMessageVideo", "video", "inputVideo"),
+            ("loop.gif", "inputMessageAnimation", "animation", "inputAnimation"),
+            ("song.mp3", "inputMessageAudio", "audio", "inputAudio"),
+            ("song.m4a", "inputMessageAudio", "audio", "inputAudio"),
+        ] {
+            let content = super::attachment_content(std::path::Path::new(name), caption.clone());
+            assert_eq!(content["@type"], kind, "{name}");
+            assert_eq!(content[field]["@type"], wrapper, "{name}");
+            assert_eq!(content[field][field], json!({"@type": "inputFileLocal", "path": name}));
+            assert_eq!(content[field]["duration"], 0, "{name}");
+            assert_eq!(content["caption"], caption);
+            // Sending as a file keeps the same path in a plain document.
+            let file = super::document_content(std::path::Path::new(name), caption.clone());
+            assert_eq!(file["@type"], "inputMessageDocument");
+            assert_eq!(file["document"]["document"]["path"], name);
+            assert_eq!(file["caption"], caption);
+        }
+        let video = super::attachment_content(std::path::Path::new("clip.mp4"), caption.clone());
+        assert_eq!(video["video"]["supports_streaming"], true);
+        assert_eq!(video["video"]["added_sticker_file_ids"], json!([]));
+        assert_eq!(video["has_spoiler"], false);
+        let audio = super::attachment_content(std::path::Path::new("song.mp3"), caption);
+        assert_eq!(audio["audio"]["title"], "");
+        for name in ["report.pdf", "data.json", "notes.txt", "archive.zip"] {
+            assert_eq!(super::attachment_kind(std::path::Path::new(name)), super::AttachmentKind::Document);
+        }
+        assert!(super::AttachmentKind::Photo.albumable() && super::AttachmentKind::Video.albumable());
+        assert!(!super::AttachmentKind::Animation.albumable() && !super::AttachmentKind::Audio.albumable());
+        assert_eq!(stories::av_facts(std::path::Path::new("/nonexistent/clip.mp4")), None);
+    }
+
     use super::*;
 
     fn run(events: &[(f32, f32)]) -> Vec<bool> {
@@ -1777,23 +1813,92 @@ impl Hotline {
     }
 }
 
+/// How Telegram shows a local file when it is sent as media.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AttachmentKind {
+    Photo,
+    Video,
+    Animation,
+    Audio,
+    Document,
+}
+
+impl AttachmentKind {
+    /// Photos and videos can share an album.
+    fn albumable(self) -> bool {
+        matches!(self, AttachmentKind::Photo | AttachmentKind::Video)
+    }
+}
+
+fn attachment_kind(path: &std::path::Path) -> AttachmentKind {
+    match util::extension(&path.to_string_lossy()).as_str() {
+        "jpg" | "jpeg" | "png" | "webp" | "heic" => AttachmentKind::Photo,
+        "mp4" | "m4v" | "mov" => AttachmentKind::Video,
+        "gif" => AttachmentKind::Animation,
+        "mp3" | "m4a" | "aac" | "flac" | "wav" => AttachmentKind::Audio,
+        _ => AttachmentKind::Document,
+    }
+}
+
+/// A local file sent as it is, whatever it holds.
+fn document_content(path: &std::path::Path, caption: Value) -> Value {
+    json!({
+        "@type": "inputMessageDocument",
+        "document": {"@type": "inputDocument", "document": {"@type": "inputFileLocal", "path": path.to_string_lossy()}},
+        "caption": caption,
+    })
+}
+
+/// A local file sent the way Telegram shows its kind: a photo, video, GIF or
+/// track; anything else as a document.
 fn attachment_content(path: &std::path::Path, caption: Value) -> Value {
-    let name = path.to_string_lossy();
-    let file = json!({"@type": "inputFileLocal", "path": name});
-    match util::extension(&name).as_str() {
-        "jpg" | "jpeg" | "png" | "webp" | "heic" => {
+    let file = json!({"@type": "inputFileLocal", "path": path.to_string_lossy()});
+    match attachment_kind(path) {
+        AttachmentKind::Photo => {
             let (width, height) = stories::photo_dimensions(path).unwrap_or_default();
             json!({
                 "@type": "inputMessagePhoto",
-                "photo": {"@type": "inputPhoto", "photo": file, "width": width, "height": height},
+                "photo": {"@type": "inputPhoto", "photo": file, "added_sticker_file_ids": [], "width": width, "height": height},
+                "caption": caption,
+                "show_caption_above_media": false,
+                "has_spoiler": false,
+            })
+        }
+        AttachmentKind::Video => {
+            let (width, height, duration) = stories::av_facts(path).unwrap_or_default();
+            json!({
+                "@type": "inputMessageVideo",
+                "video": {
+                    "@type": "inputVideo", "video": file, "start_timestamp": 0, "added_sticker_file_ids": [],
+                    "duration": duration, "width": width, "height": height, "supports_streaming": true,
+                },
+                "caption": caption,
+                "show_caption_above_media": false,
+                "has_spoiler": false,
+            })
+        }
+        AttachmentKind::Animation => {
+            let (width, height) = stories::photo_dimensions(path).unwrap_or_default();
+            json!({
+                "@type": "inputMessageAnimation",
+                "animation": {
+                    "@type": "inputAnimation", "animation": file, "added_sticker_file_ids": [],
+                    "duration": 0, "width": width, "height": height,
+                },
+                "caption": caption,
+                "show_caption_above_media": false,
+                "has_spoiler": false,
+            })
+        }
+        AttachmentKind::Audio => {
+            let (_, _, duration) = stories::av_facts(path).unwrap_or_default();
+            json!({
+                "@type": "inputMessageAudio",
+                "audio": {"@type": "inputAudio", "audio": file, "duration": duration, "title": "", "performer": ""},
                 "caption": caption,
             })
         }
-        _ => json!({
-            "@type": "inputMessageDocument",
-            "document": {"@type": "inputDocument", "document": file},
-            "caption": caption,
-        }),
+        AttachmentKind::Document => document_content(path, caption),
     }
 }
 

@@ -8,7 +8,7 @@
 
 mod model;
 mod prepare;
-pub(super) use prepare::photo_dimensions;
+pub(super) use prepare::{av_facts, photo_dimensions};
 mod view;
 
 use std::{

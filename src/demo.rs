@@ -718,6 +718,41 @@ impl Demo {
                 }
                 (new, updates)
             }
+            // An album: its items one after another, sharing an album id.
+            "sendMessageAlbum" => {
+                drop(state);
+                let (mut sent, mut updates): (Vec<Value>, Vec<Value>) = (vec![], vec![]);
+                let mut album = Value::Null;
+                for (ix, content) in request["input_message_contents"].as_array().into_iter().flatten().enumerate() {
+                    let mut one = json!({"@type": "sendMessage", "chat_id": chat_id, "input_message_content": content});
+                    for key in ["topic_id", "options"].into_iter().chain((ix == 0).then_some("reply_to")) {
+                        if !request[key].is_null() {
+                            one[key] = request[key].clone();
+                        }
+                    }
+                    let (mut message, mut more) = self.handle(&one);
+                    if album.is_null() {
+                        album = json!(message["id"].as_i64().unwrap_or(0).to_string());
+                    }
+                    message["media_album_id"] = album.clone();
+                    for update in &mut more {
+                        for key in ["message", "last_message"] {
+                            if update[key].is_object() {
+                                update[key]["media_album_id"] = album.clone();
+                            }
+                        }
+                    }
+                    let mut state = self.state.lock().unwrap();
+                    if let Some((_, messages)) = state.history.iter_mut().find(|(id, _)| *id == chat_id)
+                        && let Some(stored) = messages.iter_mut().find(|m| m["id"] == message["id"])
+                    {
+                        stored["media_album_id"] = album.clone();
+                    }
+                    sent.push(message);
+                    updates.extend(more);
+                }
+                (json!({"@type": "messages", "total_count": sent.len(), "messages": sent}), updates)
+            }
             "editMessageText" => {
                 let message_id = request["message_id"].as_i64().unwrap_or(0);
                 let content = json!({"@type": "messageText", "text": request["input_message_content"]["text"]});

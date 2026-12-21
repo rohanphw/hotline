@@ -660,6 +660,34 @@ fn prepare_video(path: &Path) -> Result<Prepared, String> {
     }
 }
 
+/// What a local video or audio file says of itself without decoding it: the
+/// picture's displayed size (zero for sound alone) and its whole seconds.
+pub(in crate::ui) fn av_facts(path: &Path) -> Option<(i32, i32, i32)> {
+    autoreleasepool(|_| unsafe {
+        let ns_path = NSString::from_str(path.to_str()?);
+        let url: Retained<AnyObject> = msg_send![class!(NSURL), fileURLWithPath: &*ns_path];
+        let asset: Option<Retained<AnyObject>> = msg_send![class!(AVURLAsset), URLAssetWithURL: &*url, options: null::<AnyObject>()];
+        let asset = asset?;
+        let duration: CMTime = msg_send![&*asset, duration];
+        let seconds = duration.seconds().round().max(0.) as i32;
+        let videos: Option<Retained<AnyObject>> = msg_send![&*asset, tracksWithMediaType: AVMediaTypeVideo];
+        let count: usize = match &videos {
+            Some(videos) => msg_send![&**videos, count],
+            None => 0,
+        };
+        let (width, height) = if let Some(videos) = videos.as_ref().filter(|_| count > 0) {
+            let track: Retained<AnyObject> = msg_send![&**videos, objectAtIndex: 0usize];
+            let natural: CGSize = msg_send![&*track, naturalSize];
+            let preferred: Affine = msg_send![&*track, preferredTransform];
+            let shown = bounds(&preferred, natural.width, natural.height);
+            (shown.w.round().max(0.) as i32, shown.h.round().max(0.) as i32)
+        } else {
+            (0, 0)
+        };
+        (seconds > 0 || (width > 0 && height > 0)).then_some((width, height, seconds))
+    })
+}
+
 /// Re-encode a video to 720x1280 H.264 with AAC sound, a key frame every
 /// second, and its index at the front.
 unsafe fn transcode(
