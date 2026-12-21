@@ -251,6 +251,81 @@ impl Hotline {
         }
         Some(div().pb(px(4.)).child(grid).child(div().h(px(1.)).mt(px(4.)).bg(theme::EDGE)))
     }
+
+    /// Count, or one or two overlapping faces when `pill_reactors` accepts them.
+    /// `ring` matches the chip fill so the overlap stays readable on every pill color.
+    pub(super) fn reaction_pill_tail(&self, chat: &crate::store::Chat, reaction: &crate::store::Reaction, ring: gpui::Rgba) -> AnyElement {
+        use crate::store::Sender;
+        let known = |sender| !self.store.sender_name(sender).is_empty();
+        // Only a two-person private or secret chat is unambiguous when Telegram omits recent senders.
+        let me = self.store.me;
+        let direct = (me > 0).then(|| chat.user_id()).flatten().filter(|peer| *peer > 0).map(|peer| (Sender::User(me), Sender::User(peer)));
+        match pill_reactors(&reaction.kind, reaction.count, reaction.chosen, &reaction.recent, direct, known) {
+            Some(senders) => {
+                let mut row = div().flex().items_center().h(px(18.)).line_height(px(18.));
+                for (ix, sender) in senders.into_iter().enumerate() {
+                    let (photo, accent) = self.store.sender_photo(sender);
+                    let name = self.store.sender_name(sender);
+                    row = row.child(
+                        super::widgets::avatar(&self.store, photo, accent, &name, 18.)
+                            .when(ix > 0, |face| face.ml(px(-7.)))
+                            .border_1()
+                            .border_color(ring),
+                    );
+                }
+                row.into_any_element()
+            }
+            None => div()
+                .h(px(18.))
+                .flex()
+                .items_center()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_size(px(13.))
+                .line_height(px(18.))
+                .child(gpui::SharedString::from(crate::util::compact_count(reaction.count)))
+                .into_any_element(),
+        }
+    }
+}
+
+/// Faces for a reaction pill. Unique real `recent` senders when they match `count`
+/// and every one is `known`. When `recent` is empty, `direct` is `(self, peer)` of
+/// a two-person private or secret chat: chosen self, the peer, or both — only if
+/// that assignment is unambiguous. Groups, channels, paid, hidden, anonymous and
+/// incomplete identities keep the count. Never fetches identities.
+pub(super) fn pill_reactors(
+    kind: &Kind,
+    count: i32,
+    chosen: bool,
+    recent: &[crate::store::Sender],
+    direct: Option<(crate::store::Sender, crate::store::Sender)>,
+    mut known: impl FnMut(crate::store::Sender) -> bool,
+) -> Option<Vec<crate::store::Sender>> {
+    use crate::store::Sender;
+    if matches!(kind, Kind::Paid) || !(1..=2).contains(&count) {
+        return None;
+    }
+    let mut unique = Vec::new();
+    for sender in recent {
+        let real = match *sender {
+            Sender::User(id) if id > 0 => true,
+            Sender::Chat(id) if id != 0 => true,
+            _ => false,
+        };
+        if real && !unique.contains(sender) {
+            unique.push(*sender);
+        }
+    }
+    if recent.is_empty() {
+        let (me, peer) = direct?;
+        return match count {
+            1 if chosen && known(me) => Some(vec![me]),
+            1 if !chosen && me != peer && known(peer) => Some(vec![peer]),
+            2 if chosen && me != peer && known(me) && known(peer) => Some(vec![me, peer]),
+            _ => None,
+        };
+    }
+    (unique.len() == count as usize && unique.iter().all(|sender| known(*sender))).then_some(unique)
 }
 
 #[cfg(test)]
@@ -321,5 +396,45 @@ mod tests {
         answer["unavailability_reason"] = json!({"@type":"reactionUnavailabilityReasonRestricted"});
         assert!(Choices::parse(&answer, true).items.is_empty());
         assert!(!Choices::parse(&Value::Null, true).permits(&Kind::Custom(7)));
+    }
+
+    #[test]
+    fn pill_faces_follow_count_and_skip_hidden_or_duplicate_gaps() {
+        use crate::store::Sender;
+        let (me, ada, bo) = (Sender::User(1), Sender::User(3), Sender::User(4));
+        let known = |sender: Sender| matches!(sender, Sender::User(id) if matches!(id, 1 | 3 | 4));
+        let emoji = Kind::Emoji("🔥".into());
+        let custom = Kind::Custom(9);
+
+        let faces = |count, chosen, recent: &[Sender], direct| pill_reactors(&emoji, count, chosen, recent, direct, known);
+        assert_eq!(faces(1, false, &[ada], None).unwrap(), vec![ada]);
+        assert_eq!(pill_reactors(&custom, 2, false, &[ada, bo], None, known).unwrap(), vec![ada, bo]);
+        assert_eq!(faces(2, true, &[ada, me], None).unwrap(), vec![ada, me]);
+
+        assert!(faces(3, true, &[ada, bo, me], None).is_none());
+        assert!(faces(4, false, &[ada], None).is_none());
+        assert!(faces(0, true, &[], Some((me, ada))).is_none());
+        assert!(pill_reactors(&Kind::Paid, 1, true, &[], Some((me, ada)), known).is_none());
+
+        assert_eq!(faces(1, false, &[ada, ada], None).unwrap(), vec![ada]);
+        assert_eq!(faces(2, false, &[ada, ada, bo, ada], None).unwrap(), vec![ada, bo]);
+        assert!(faces(2, false, &[ada, ada], None).is_none());
+
+        assert!(faces(1, true, &[Sender::User(9)], Some((me, ada))).is_none());
+        assert!(faces(2, true, &[ada, Sender::User(9)], Some((me, ada))).is_none());
+        assert!(faces(2, true, &[ada], Some((me, ada))).is_none());
+        assert!(faces(1, true, &[Sender::User(0)], None).is_none());
+        assert!(faces(1, false, &[Sender::Chat(0)], None).is_none());
+        assert!(faces(1, true, &[], None).is_none());
+
+        let direct = Some((me, ada));
+        assert_eq!(faces(1, true, &[], direct).unwrap(), vec![me]);
+        assert_eq!(faces(1, false, &[], direct).unwrap(), vec![ada]);
+        assert_eq!(faces(2, true, &[], direct).unwrap(), vec![me, ada]);
+        assert!(faces(2, false, &[], direct).is_none());
+        assert!(faces(1, false, &[], Some((me, Sender::User(9)))).is_none());
+        assert!(faces(1, true, &[], Some((Sender::User(9), ada))).is_none());
+        assert!(faces(2, true, &[], Some((me, me))).is_none());
+        assert!(faces(1, true, &[Sender::User(0)], direct).is_none());
     }
 }

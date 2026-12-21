@@ -13,24 +13,45 @@ use crate::{
 };
 
 impl Hotline {
-    pub(super) fn chat_menu_items(&self, id: i64) -> Option<impl Iterator<Item = (&'static str, &'static str, &'static str, &'static str)>> {
+    pub(super) fn chat_menu_items(&mut self, id: i64) -> Option<Vec<(&'static str, &'static str, &'static str, &'static str)>> {
         let chat = self.store.chats.get(&id)?;
         let pinned = chat.is_pinned(self.list_key);
         let muted = self.store.is_muted(chat);
         let unread = chat.unread > 0 || chat.marked_unread;
         let archived = self.list_key == ListKey::Archive;
-        Some([
+        let (up, down) = self.pinned_moves(id);
+        let selecting = self.chat_selection.active;
+        let mut items = vec![
             ("info", "View Info", "info.circle", ic::INFO),
             ("pin", if pinned { "Unpin" } else { "Pin" }, if pinned { "pin.slash" } else { "pin" }, ic::PIN),
+            ("alerts", "Notifications", "bell.badge", ic::BELL),
             ("mute", if muted { "Unmute" } else { "Mute" }, if muted { "bell" } else { "bell.slash" }, ic::MUTE),
+            ("folders", "Add to Folder", "folder", ic::FOLDER),
             ("read", if unread { "Mark as Read" } else { "Mark as Unread" }, if unread { "envelope.open" } else { "envelope" }, ic::UNREAD),
             ("archive", if archived { "Unarchive" } else { "Archive" }, if archived { "tray.and.arrow.up" } else { "archivebox" }, ic::ARCHIVE),
-        ].into_iter())
+            ("select", if selecting { "Done Selecting" } else { "Select Chats" }, "checkmark.circle", ic::CHECK),
+            ("clear-history", "Clear History", "clock", ic::CLOCK),
+            ("delete-chat", "Delete Chat", "trash", ic::TRASH),
+        ];
+        if up {
+            items.insert(2, ("pin-up", "Move Pin Up", "chevron.up", ic::CHEVRON_LEFT));
+        }
+        if down {
+            let at = if up { 3 } else { 2 };
+            items.insert(at, ("pin-down", "Move Pin Down", "chevron.down", ic::CHEVRON_DOWN));
+        }
+        Some(items)
     }
 
     pub(super) fn open_chat_menu(&mut self, id: i64, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(items) = self.chat_menu_items(id) else { return };
-        let items = items.map(|(key, title, symbol, _)| native_menu::Item::new(key, title, symbol)).collect();
+        let items = items
+            .into_iter()
+            .map(|(key, title, symbol, _)| {
+                let item = native_menu::Item::new(key, title, symbol);
+                if matches!(key, "clear-history" | "delete-chat") { item.destructive() } else { item }
+            })
+            .collect();
         if !native_menu::popup(window, cx, items, move |this, key, window, cx| {
             this.chat_menu_action(id, key, window, cx);
         }) {
@@ -44,9 +65,25 @@ impl Hotline {
         match key {
             "info" => self.open_info(id, window, cx),
             "pin" => self.toggle_pin(id, cx),
+            "pin-up" => self.move_pin(id, true, cx),
+            "pin-down" => self.move_pin(id, false, cx),
+            "alerts" => self.open_chat_alerts(vec![id], cx),
             "mute" => self.toggle_mute(id, cx),
+            "folders" => self.open_folders(id, cx),
             "read" => self.toggle_read(id, cx),
             "archive" => self.toggle_archive(id, cx),
+            "select" => {
+                if self.chat_selection.active { self.drop_chat_selection(); cx.notify(); }
+                else { self.begin_selection(id, cx); }
+            }
+            "clear-history" => {
+                self.begin_selection(id, cx);
+                self.selection_prepare(super::chat_selection::Plane::Clear, cx);
+            }
+            "delete-chat" => {
+                self.begin_selection(id, cx);
+                self.selection_prepare(super::chat_selection::Plane::Delete, cx);
+            }
             _ => {}
         }
     }
@@ -371,7 +408,7 @@ impl Hotline {
                                     this.store.chat_list(key).get(i).copied()
                                 };
                                 match id {
-                                    Some(id) => this.render_chat_row(id, selected == Some(id), cx),
+                                    Some(id) => this.render_chat_row(id, selected == Some(id), this.chat_picked(id), cx),
                                     None => div().id(("chat-missing", i)).h(px(theme::ROW_HEIGHT)).into_any_element(),
                                 }
                             } else {
@@ -408,6 +445,7 @@ impl Hotline {
                 .track_focus(&self.keyboard.list)
                 .when(count == 0, |list| list.focus_visible(|s| s.border_1().border_color(theme::ACCENT)))
                 .child(list))
+            .children(self.render_selection_bar(cx))
             .when_some(note, |column, note| {
                 column.child(
                     div()
@@ -428,7 +466,7 @@ impl Hotline {
             .into_any_element()
     }
 
-    fn render_chat_row(&self, chat_id: i64, selected: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_chat_row(&self, chat_id: i64, selected: bool, picked: bool, cx: &mut Context<Self>) -> AnyElement {
         let store = &self.store;
         let row = div()
             .id(ElementId::NamedInteger("chat".into(), chat_id as u64))
@@ -560,9 +598,18 @@ impl Hotline {
         } else if chat.preview_sender.is_empty() {
             div().child(media_line(chat.preview.clone(), true))
         } else {
-            div()
-                .child(line().child(chat.preview_sender.clone()))
-                .child(media_line(chat.preview.clone(), false))
+            // Groups and supergroups: a 16px face, then the same sender name.
+            // Private "You" lines, channels, topics, drafts and typing stay put.
+            let sender_line = match group_preview_face(store, chat) {
+                Some((photo, accent, name)) => line()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(avatar(store, photo, accent, &name, 16.))
+                    .child(div().min_w_0().truncate().child(chat.preview_sender.clone())),
+                None => line().child(chat.preview_sender.clone()),
+            };
+            div().child(sender_line).child(media_line(chat.preview.clone(), false))
         };
 
         let unread = chat.unread > 0 || chat.marked_unread;
@@ -637,10 +684,18 @@ impl Hotline {
                 .when(!active, |inner| inner.hover(|s| s.bg(theme::HOVER)))
                 .children(highlight)
                 .when(selected, |inner| inner.child(div().absolute().inset_0().rounded(px(theme::RADIUS_ROW)).border_2().border_color(theme::ACCENT)))
+                .when(picked, |inner| inner.bg(theme::ACCENT_SOFT).child(
+                    div().absolute().top(px(8.)).left(px(8.)).size(px(18.)).rounded_full().bg(theme::ACCENT)
+                        .flex().items_center().justify_center().child(icon(ic::CHECK, 11., gpui::white())),
+                ))
                 .child(picture)
                 .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.)).child(top).child(bottom)),
         )
-        .on_click(cx.listener(move |this, _, window, cx| {
+        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+            let mods = event.modifiers();
+            if this.chat_row_click(chat_id, mods.platform, mods.shift, window, cx) {
+                return;
+            }
             this.global.cursor = None;
             this.select_chat(chat_id, window, cx);
         }))
@@ -751,5 +806,121 @@ impl Hotline {
             )
             .on_click(cx.listener(move |this, _, window, cx| this.open_global_hit(index, window, cx)))
             .into_any_element()
+    }
+}
+
+/// Face shown immediately before the last sender name on a group or
+/// supergroup row. `photo` is the small `profilePhoto` / `chatPhotoInfo` file
+/// already stored for that sender; `avatar` asks for it through `file_path`.
+fn group_preview_face(
+    store: &crate::store::Store,
+    chat: &crate::store::Chat,
+) -> Option<(Option<i32>, i32, SharedString)> {
+    if !chat.is_group() || chat.preview_sender.is_empty() {
+        return None;
+    }
+    let sender = chat.last.as_ref()?.sender;
+    let (photo, accent) = store.sender_photo(sender);
+    Some((photo, accent, store.sender_name(sender)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::group_preview_face;
+    use crate::store::{Changes, Store};
+    use serde_json::json;
+
+    fn apply(store: &mut Store, update: serde_json::Value) {
+        store.apply(&update, &mut Changes::default());
+    }
+
+    fn user(id: i64, photo: i32, done: bool) -> serde_json::Value {
+        json!({"@type": "updateUser", "user": {
+            "id": id, "first_name": "Ada", "last_name": "Ng", "accent_color_id": 3,
+            "type": {"@type": "userTypeRegular"},
+            "profile_photo": {"@type": "profilePhoto", "small": {"@type": "file", "id": photo, "local": {
+                "path": if done { format!("/tmp/{photo}.jpg") } else { String::new() },
+                "is_downloading_completed": done,
+            }}},
+        }})
+    }
+
+    fn room(id: i64, kind: serde_json::Value, sender: serde_json::Value, outgoing: bool, text: &str) -> serde_json::Value {
+        json!({"@type": "updateNewChat", "chat": {
+            "id": id, "title": "Room", "accent_color_id": 1,
+            "type": kind,
+            "photo": {"@type": "chatPhotoInfo", "small": {"@type": "file", "id": 99, "local": {
+                "path": "", "is_downloading_completed": false,
+            }}},
+            "last_message": {
+                "id": 10, "chat_id": id, "is_outgoing": outgoing, "sender_id": sender,
+                "content": {"@type": "messageText", "text": {"text": text}},
+            },
+        }})
+    }
+
+    #[test]
+    fn group_preview_uses_the_sender_small_photo_once() {
+        let mut store = Store::new(crate::td::Td::start_demo().0);
+        apply(&mut store, user(7, 42, false));
+        apply(&mut store, json!({"@type": "updateOption", "name": "my_id", "value": {"@type": "optionValueInteger", "value": 1}}));
+        apply(&mut store, user(1, 43, true));
+        let basic = json!({"@type": "chatTypeBasicGroup", "basic_group_id": 2});
+        let super_ = json!({"@type": "chatTypeSupergroup", "supergroup_id": 3, "is_channel": false});
+        apply(&mut store, room(2, basic, json!({"@type": "messageSenderUser", "user_id": 7}), false, "hello"));
+        apply(&mut store, room(3, super_, json!({"@type": "messageSenderUser", "user_id": 1}), true, "mine"));
+
+        let group = &store.chats[&2];
+        assert_eq!(group.preview_sender.as_ref(), "Ada");
+        assert_eq!(group.preview.as_ref(), "hello");
+        let (photo, accent, name) = group_preview_face(&store, group).unwrap();
+        assert_eq!((photo, accent, name.as_ref()), (Some(42), 3, "Ada Ng"));
+        assert_ne!(photo, group.photo);
+        // Visible row: the normal download, and a repaint does not ask again.
+        assert!(store.file_path(photo.unwrap()).is_none());
+        assert!(!store.download(photo.unwrap(), 8));
+        assert!(store.is_downloading(42));
+
+        let forum = &store.chats[&3];
+        assert_eq!(forum.preview_sender.as_ref(), "You");
+        let (photo, _, name) = group_preview_face(&store, forum).unwrap();
+        assert_eq!((photo, name.as_ref()), (Some(43), "Ada Ng"));
+        assert_eq!(store.file_path(43).as_deref(), Some("/tmp/43.jpg"));
+        assert!(!store.is_downloading(43));
+
+        apply(&mut store, room(4, json!({"@type": "chatTypePrivate", "user_id": 7}), json!({"@type": "messageSenderUser", "user_id": 1}), true, "dm"));
+        apply(&mut store, room(5, json!({"@type": "chatTypeSupergroup", "supergroup_id": 5, "is_channel": true}), json!({"@type": "messageSenderUser", "user_id": 7}), false, "post"));
+        apply(&mut store, json!({"@type": "updateNewChat", "chat": {
+            "id": 6, "title": "Room", "type": {"@type": "chatTypeBasicGroup", "basic_group_id": 6},
+            "last_message": {"id": 11, "chat_id": 6, "sender_id": {"@type": "messageSenderUser", "user_id": 7},
+                "content": {"@type": "messageChatJoinByLink"}},
+        }}));
+        assert!(group_preview_face(&store, &store.chats[&4]).is_none());
+        assert!(store.chats[&4].preview_sender.as_ref() == "You");
+        assert!(group_preview_face(&store, &store.chats[&5]).is_none());
+        assert!(store.chats[&5].preview_sender.is_empty());
+        assert!(group_preview_face(&store, &store.chats[&6]).is_none());
+        // The group picture itself was not pulled in while resolving the sender.
+        assert!(!store.is_downloading(99));
+    }
+
+    #[test]
+    fn group_preview_uses_a_sender_chat_small_photo() {
+        let mut store = Store::new(crate::td::Td::start_demo().0);
+        apply(&mut store, json!({"@type": "updateNewChat", "chat": {
+            "id": -8, "title": "Desk", "accent_color_id": 4,
+            "type": {"@type": "chatTypeSupergroup", "supergroup_id": 8, "is_channel": true},
+            "photo": {"@type": "chatPhotoInfo", "small": {"@type": "file", "id": 55, "local": {
+                "path": "", "is_downloading_completed": false,
+            }}},
+        }}));
+        apply(&mut store, room(-2, json!({"@type": "chatTypeSupergroup", "supergroup_id": 9, "is_channel": false}),
+            json!({"@type": "messageSenderChat", "chat_id": -8}), false, "from the desk"));
+        let chat = &store.chats[&-2];
+        assert_eq!(chat.preview_sender.as_ref(), "Desk");
+        let (photo, accent, name) = group_preview_face(&store, chat).unwrap();
+        assert_eq!((photo, accent, name.as_ref()), (Some(55), 4, "Desk"));
+        assert!(store.file_path(55).is_none() && store.is_downloading(55));
+        assert!(!store.download(55, 8));
     }
 }

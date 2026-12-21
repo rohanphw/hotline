@@ -580,6 +580,12 @@ impl Hotline {
                     )
                 },
             )
+            .when(saved && thread.is_none(), |bar| {
+                bar.child(
+                    icon_button("header-saved", ic::FOLDER, 34.)
+                        .on_click(cx.listener(|this, _, window, cx| this.open_saved(window, cx))),
+                )
+            })
             .when(self.pins_here(), |bar| bar.child(
                 icon_button("header-search", ic::SEARCH, 34.)
                     .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
@@ -748,6 +754,9 @@ impl Hotline {
                                         .active(|s| s.opacity(0.7))
                                         .child(icon(if self.editing.is_some() { ic::CHECK } else { ic::SEND }, 18., gpui::white()))
                                 }
+                            })
+                            .when_some(super::schedule::send_tooltip(super::schedule::saved_messages(self.store.me, chat.kind), self.editing.is_some(), empty), |button, hint| {
+                                button.tooltip(move |_, cx| cx.new(|_| SendHint(hint)).into())
                             })
                             .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, _, cx| {
                                 if this.editing.is_none() {
@@ -1415,19 +1424,38 @@ impl Hotline {
                         .id(ElementId::NamedInteger(format!("reaction-{ix}").into(), id as u64))
                         .h(px(26.))
                         .px(px(8.))
-                        .gap(px(5.))
+                        .gap(px(4.))
                         .rounded_full()
                         .flex()
                         .items_center()
-                        .text_size(px(13.))
+                        .line_height(px(18.))
                         .when(interactive, |chip| chip.cursor_pointer().hover(|s| s.opacity(0.85)).active(|s| s.opacity(0.65)))
                         .map(|chip| match (reaction.chosen, outgoing || bare) {
                             (true, true) => chip.bg(theme::hex(0xffffff)).text_color(theme::BUBBLE_OUT),
                             (true, false) => chip.bg(theme::ACCENT).text_color(theme::hex(0xffffff)),
                             (false, _) => chip.bg(if bare { theme::BUBBLE_IN } else { tint }),
                         })
-                        .child(self.reaction_art(&kind, 18., false))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(12.)).child(SharedString::from(util::compact_count(reaction.count))))
+                        .child(
+                            div()
+                                .size(px(18.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(17.))
+                                .line_height(px(17.))
+                                .font_family("Apple Color Emoji")
+                                .child(self.reaction_art(&kind, 18., false)),
+                        )
+                        .child(self.reaction_pill_tail(chat, reaction, if reaction.chosen && (outgoing || bare) {
+                            theme::hex(0xffffff)
+                        } else if reaction.chosen {
+                            theme::ACCENT
+                        } else if bare {
+                            theme::BUBBLE_IN
+                        } else {
+                            tint
+                        }))
                         .when(interactive, |chip| chip.on_click(cx.listener(move |this, _, _, cx| this.tap_reaction(chat_id, id, kind.clone(), cx))))
                 }),
             )
@@ -2429,6 +2457,23 @@ fn photo_without_dimensions_recovers_after_download() {
     assert_eq!(photo_size(Some(&p), store.file_path(p.file).as_deref()), (320., 180.));
     assert_eq!(fit(100., 1000., 320., 380.), (38., 380.));
     assert_eq!(fit(1000., 100., 320., 380.), (320., 32.));
+}
+
+struct SendHint(&'static str);
+
+impl Render for SendHint {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded(px(8.))
+            .bg(theme::RAISED)
+            .border_1()
+            .border_color(theme::EDGE)
+            .px(px(10.))
+            .py(px(5.))
+            .text_size(px(12.))
+            .text_color(theme::TEXT)
+            .child(self.0)
+    }
 }
 
 struct Timestamp(i64);

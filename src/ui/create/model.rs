@@ -408,6 +408,7 @@ mod tests {
             accent: 0,
             status: Status::Recently,
             is_bot: false,
+            is_contact: false,
             is_deleted: false,
             premium: false,
             emoji_status: Default::default(),

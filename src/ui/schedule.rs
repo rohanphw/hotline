@@ -1,6 +1,8 @@
-//! Silent sends and the scheduled queue. Dates reuse `calendar::day_bounds`
-//! (the shared month grid only selects the past). Queued messages stay here,
-//! loaded with `getChatScheduledMessages`, and are not written into `Store`.
+//! Silent sends, scheduled sends, and Saved Messages reminders. A reminder is
+//! the same `messageSchedulingStateSendAtDate` on the self chat. Dates reuse
+//! `calendar::day_bounds` (the shared month grid only selects the past).
+//! Queued messages stay here, loaded with `getChatScheduledMessages`, and
+//! are not written into `Store`.
 
 use gpui::{AnyElement, ElementId, FontWeight, SharedString, div, prelude::*};
 
@@ -459,7 +461,14 @@ impl Hotline {
         }
     }
 
+    fn saved_here(&self) -> bool {
+        self.store.chats.get(&self.schedule.chat).is_some_and(|chat| saved_messages(self.store.me, chat.kind))
+    }
+
     fn online_eligible(&self) -> bool {
+        if self.saved_here() {
+            return false;
+        }
         let Some(chat) = self.store.chats.get(&self.schedule.chat) else { return false };
         let crate::store::ChatKind::Private { user_id } = chat.kind else { return false };
         send_when_online(self.store.me, user_id, self.store.users.get(&user_id))
@@ -493,6 +502,10 @@ impl Hotline {
             self.refuse_stale(cx);
             return;
         }
+        let Some(delivery) = normalize_delivery(self.saved_here(), delivery) else {
+            self.show_notice("Pick a time for the reminder.", cx);
+            return;
+        };
         if let Target::Move { message, .. } = target {
             let ids: Vec<i64> = self.schedule.items.iter().map(|item| item.id).collect();
             if !still_present(&ids, message) {
@@ -585,26 +598,27 @@ impl Hotline {
     }
 
     fn schedule_menu(&mut self, target: Target, cx: &mut Context<Self>) -> AnyElement {
-        let online = self.online_eligible();
-        let mut card = div().w(px(280.)).p(px(8.)).flex().flex_col().gap(px(2.)).child(
-            dialog_row("send-silent", "Send silently", false).on_click(cx.listener(move |this, _, _, cx| {
-                this.fire(target, Delivery { silent: true, when: When::Now }, cx);
-            })),
-        ).child(dialog_row("send-schedule", "Schedule message", false).on_click(cx.listener(move |this, _, _, cx| {
-            if !this.context_ok(target) {
-                this.refuse_stale(cx);
-                return;
-            }
-            this.prime_clock();
-            this.schedule.screen = Screen::When(target);
-            cx.notify();
-        })));
-        if online {
-            card = card.child(dialog_row("send-online", "Send when online", false).on_click(cx.listener(
-                move |this, _, _, cx| {
+        let offers = send_offers(self.saved_here(), self.online_eligible());
+        let mut card = div().w(px(280.)).p(px(8.)).flex().flex_col().gap(px(2.));
+        for offer in offers {
+            let row = dialog_row(offer_id(*offer), offer_label(*offer), false);
+            card = card.child(match offer {
+                Offer::Silent => row.on_click(cx.listener(move |this, _, _, cx| {
+                    this.fire(target, Delivery { silent: true, when: When::Now }, cx);
+                })),
+                Offer::Schedule | Offer::Reminder => row.on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.context_ok(target) {
+                        this.refuse_stale(cx);
+                        return;
+                    }
+                    this.prime_clock();
+                    this.schedule.screen = Screen::When(target);
+                    cx.notify();
+                })),
+                Offer::Online => row.on_click(cx.listener(move |this, _, _, cx| {
                     this.fire(target, Delivery { silent: false, when: When::Online }, cx);
-                },
-            )));
+                })),
+            });
         }
         self.dialog("send-menu", card, |this, _, cx| {
             this.close_schedule_sheet();
@@ -620,7 +634,8 @@ impl Hotline {
         let silent = self.schedule.silent;
         let stamp = self.chosen_stamp();
         let moving = matches!(target, Target::Move { .. });
-        let title = if moving { "Reschedule" } else { "Schedule message" };
+        let saved = self.saved_here();
+        let (title, confirm) = when_copy(saved, moving);
         let grid = self.schedule_month(year, month, selected, cx);
         let mut card = div()
             .w(px(320.))
@@ -631,7 +646,7 @@ impl Hotline {
             .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(16.)).child(title))
             .child(grid)
             .child(self.clock_row(twelve, cx));
-        if !moving {
+        if show_silent_toggle(saved, moving) {
             card = card.child(
                 dialog_row("schedule-silent", "Send silently", false)
                     .when(silent, |row| row.bg(theme::ACCENT_SOFT))
@@ -642,7 +657,7 @@ impl Hotline {
             );
         }
         card = card.child(
-            primary_button("schedule-confirm", if moving { "Reschedule" } else { "Schedule" }, stamp.is_none()).on_click(
+            primary_button("schedule-confirm", confirm, stamp.is_none()).on_click(
                 cx.listener(move |this, _, _, cx| {
                     let Some(send_date) = this.chosen_stamp() else {
                         this.show_notice("Pick a time in the future.", cx);
@@ -750,11 +765,12 @@ impl Hotline {
     fn schedule_queue(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let loaded = self.schedule.loaded;
         let items = self.schedule.items.clone();
+        let copy = queue_copy(self.saved_here());
         let mut list = div().id("scheduled-list").flex().flex_col().gap(px(8.)).max_h(px(360.)).overflow_y_scroll();
         if !loaded {
-            list = list.child(div().text_color(theme::TEXT_DIM).child("Loading scheduled messages…"));
+            list = list.child(div().text_color(theme::TEXT_DIM).child(copy.loading));
         } else if items.is_empty() {
-            list = list.child(div().text_color(theme::TEXT_DIM).child("No scheduled messages"));
+            list = list.child(div().text_color(theme::TEXT_DIM).child(copy.empty));
         }
         for item in items {
             let id = item.id;
@@ -804,7 +820,7 @@ impl Hotline {
                                 }
                                 this.ask_schedule(edit_schedule(chat, id, When::Now), cx);
                             })))
-                            .child(text_button(ElementId::NamedInteger("sched-delete".into(), id as u64), "Delete").on_click(cx.listener(move |this, _, _, cx| {
+                            .child(text_button(ElementId::NamedInteger("sched-delete".into(), id as u64), copy.destroy).on_click(cx.listener(move |this, _, _, cx| {
                                 let target = Target::Move { chat: this.schedule.chat, message: id };
                                 if !this.context_ok(target) {
                                     this.refuse_stale(cx);
@@ -828,7 +844,7 @@ impl Hotline {
             .flex_col()
             .gap(px(12.))
             .child(
-                div().flex().items_center().child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_size(px(16.)).child("Scheduled")).child(
+                div().flex().items_center().child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_size(px(16.)).child(copy.title)).child(
                     icon_button("close-scheduled", ic::CLOSE, 28.).on_click(cx.listener(|this, _, _, cx| {
                         this.close_schedule_sheet();
                         cx.notify();
@@ -843,13 +859,14 @@ impl Hotline {
     }
 
     fn schedule_confirm(&mut self, id: i64, cx: &mut Context<Self>) -> AnyElement {
+        let copy = queue_copy(self.saved_here());
         let card = div()
             .w(px(320.))
             .p(px(16.))
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Delete this scheduled message?"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(copy.confirm))
             .child(
                 div()
                     .flex()
@@ -859,7 +876,7 @@ impl Hotline {
                         this.schedule.screen = Screen::Queue;
                         cx.notify();
                     })))
-                    .child(text_button("sched-confirm-delete", "Delete").on_click(cx.listener(move |this, _, _, cx| {
+                    .child(text_button("sched-confirm-delete", copy.destroy).on_click(cx.listener(move |this, _, _, cx| {
                         let target = Target::Move { chat: this.schedule.chat, message: id };
                         if !this.context_ok(target) {
                             this.refuse_stale(cx);
@@ -924,6 +941,113 @@ fn text_button(id: impl Into<gpui::ElementId>, label: &'static str) -> gpui::Sta
         .cursor_pointer()
         .hover(|s| s.bg(theme::hexa(0xffffff, 0.07)))
         .child(label)
+}
+
+/// Saved Messages is the private chat with the signed-in user.
+pub(super) fn saved_messages(me: i64, kind: crate::store::ChatKind) -> bool {
+    matches!(kind, crate::store::ChatKind::Private { user_id } if user_id == me)
+}
+
+/// What the send menu may offer. Saved Messages is a dated reminder only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Offer {
+    Silent,
+    Schedule,
+    Reminder,
+    Online,
+}
+
+pub(super) fn send_offers(saved: bool, online: bool) -> &'static [Offer] {
+    if saved {
+        &[Offer::Reminder]
+    } else if online {
+        &[Offer::Silent, Offer::Schedule, Offer::Online]
+    } else {
+        &[Offer::Silent, Offer::Schedule]
+    }
+}
+
+pub(super) fn offer_label(offer: Offer) -> &'static str {
+    match offer {
+        Offer::Silent => "Send silently",
+        Offer::Schedule => "Schedule message",
+        Offer::Reminder => "Set a reminder",
+        Offer::Online => "Send when online",
+    }
+}
+
+pub(super) fn offer_id(offer: Offer) -> &'static str {
+    match offer {
+        Offer::Silent => "send-silent",
+        Offer::Schedule | Offer::Reminder => "send-schedule",
+        Offer::Online => "send-online",
+    }
+}
+
+/// Tooltip on the composer send button. Hidden while editing or when the field
+/// is empty, because a left click then records or saves instead of sending.
+pub(super) fn send_tooltip(saved: bool, editing: bool, empty: bool) -> Option<&'static str> {
+    (saved && !editing && !empty).then_some("Right-click to set a reminder")
+}
+
+/// Caption beside the attachment Send button in Saved Messages.
+pub(super) fn attachment_schedule_label(saved: bool) -> Option<&'static str> {
+    saved.then_some("Right-click to set a reminder")
+}
+
+pub(super) struct QueueCopy {
+    pub title: &'static str,
+    pub loading: &'static str,
+    pub empty: &'static str,
+    pub confirm: &'static str,
+    pub destroy: &'static str,
+}
+
+pub(super) fn queue_copy(saved: bool) -> QueueCopy {
+    if saved {
+        QueueCopy {
+            title: "Reminders",
+            loading: "Loading reminders…",
+            empty: "No reminders",
+            confirm: "Cancel this reminder?",
+            destroy: "Cancel",
+        }
+    } else {
+        QueueCopy {
+            title: "Scheduled",
+            loading: "Loading scheduled messages…",
+            empty: "No scheduled messages",
+            confirm: "Delete this scheduled message?",
+            destroy: "Delete",
+        }
+    }
+}
+
+/// Title and confirm button for the date sheet.
+pub(super) fn when_copy(saved: bool, moving: bool) -> (&'static str, &'static str) {
+    if moving {
+        ("Reschedule", "Reschedule")
+    } else if saved {
+        ("Set a reminder", "Set reminder")
+    } else {
+        ("Schedule message", "Schedule")
+    }
+}
+
+pub(super) fn show_silent_toggle(saved: bool, moving: bool) -> bool {
+    !saved && !moving
+}
+
+/// Drop silent and when-online for Saved Messages. Dated reminders stay.
+pub(super) fn normalize_delivery(saved: bool, mut delivery: Delivery) -> Option<Delivery> {
+    if !saved {
+        return Some(delivery);
+    }
+    if matches!(delivery.when, When::Online) {
+        return None;
+    }
+    delivery.silent = false;
+    Some(delivery)
 }
 
 /// Send when online only for another person whose exact last-seen time is known.
@@ -1024,6 +1148,7 @@ mod tests {
             accent: 0,
             status: crate::store::Status::Offline(1_700_000_000),
             is_bot: false,
+            is_contact: false,
             is_deleted: false,
             premium: false,
             verified: false,
@@ -1102,5 +1227,45 @@ mod tests {
         assert!(!queue_result_current(3, 3, 10, 10, false));
         assert!(!immediate_send_allowed(true));
         assert!(immediate_send_allowed(false));
+    }
+
+    #[test]
+    fn saved_messages_is_a_dated_reminder_only() {
+        use crate::store::ChatKind;
+        assert!(saved_messages(7, ChatKind::Private { user_id: 7 }));
+        assert!(!saved_messages(7, ChatKind::Private { user_id: 8 }));
+        assert!(!saved_messages(7, ChatKind::BasicGroup { id: 7 }));
+        assert_eq!(send_offers(true, true), &[Offer::Reminder]);
+        assert_eq!(offer_label(Offer::Reminder), "Set a reminder");
+        assert_eq!(send_offers(false, true), &[Offer::Silent, Offer::Schedule, Offer::Online]);
+        assert_eq!(send_offers(false, false), &[Offer::Silent, Offer::Schedule]);
+        assert!(send_offers(false, false).iter().all(|offer| *offer != Offer::Reminder));
+        assert_eq!(send_tooltip(true, false, false), Some("Right-click to set a reminder"));
+        assert_eq!(send_tooltip(true, true, false), None);
+        assert_eq!(send_tooltip(true, false, true), None);
+        assert_eq!(send_tooltip(false, false, false), None);
+        assert_eq!(attachment_schedule_label(true), Some("Right-click to set a reminder"));
+        assert_eq!(attachment_schedule_label(false), None);
+        assert_eq!(when_copy(true, false), ("Set a reminder", "Set reminder"));
+        assert_eq!(when_copy(true, true), ("Reschedule", "Reschedule"));
+        assert_eq!(when_copy(false, false), ("Schedule message", "Schedule"));
+        assert!(!show_silent_toggle(true, false));
+        assert!(show_silent_toggle(false, false));
+        assert!(!show_silent_toggle(false, true));
+        let dated = Delivery { silent: true, when: When::At(1_900_000_000) };
+        let kept = normalize_delivery(true, dated).unwrap();
+        assert!(!kept.silent);
+        assert_eq!(kept.when, When::At(1_900_000_000));
+        assert!(normalize_delivery(true, Delivery { silent: false, when: When::Online }).is_none());
+        assert_eq!(normalize_delivery(false, dated), Some(dated));
+        let reminders = queue_copy(true);
+        assert_eq!(reminders.title, "Reminders");
+        assert_eq!(reminders.empty, "No reminders");
+        assert_eq!(reminders.confirm, "Cancel this reminder?");
+        assert_eq!(reminders.destroy, "Cancel");
+        let scheduled = queue_copy(false);
+        assert_eq!(scheduled.title, "Scheduled");
+        assert_eq!(scheduled.destroy, "Delete");
+        assert_eq!(scheduled.confirm, "Delete this scheduled message?");
     }
 }

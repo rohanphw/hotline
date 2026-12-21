@@ -152,8 +152,12 @@ fn folders_update(extra: &Value) -> Value {
 }
 
 /// The chats a folder lists by name. The script doesn't model chat types.
+fn id_list(folder: &Value, key: &str) -> Vec<i64> {
+    folder[key].as_array().into_iter().flatten().filter_map(Value::as_i64).collect()
+}
+
 fn folder_chats(folder: &Value) -> Vec<i64> {
-    let ids = |key: &str| folder[key].as_array().into_iter().flatten().filter_map(Value::as_i64).collect::<Vec<_>>();
+    let ids = |key: &str| id_list(folder, key);
     let excluded = ids("excluded_chat_ids");
     let mut chats = ids("pinned_chat_ids");
     chats.extend(ids("included_chat_ids"));
@@ -162,7 +166,7 @@ fn folder_chats(folder: &Value) -> Vec<i64> {
 }
 
 /// Put chats into a folder's list (`present`) or take them out of it.
-fn folder_positions(state: &State, folder_id: i64, chats: &[i64], present: bool) -> Vec<Value> {
+fn folder_positions(state: &State, folder_id: i64, pinned_ids: &[i64], chats: &[i64], present: bool) -> Vec<Value> {
     chats
         .iter()
         .map(|chat| {
@@ -173,10 +177,18 @@ fn folder_positions(state: &State, folder_id: i64, chats: &[i64], present: bool)
                 .and_then(|(_, messages)| messages.last())
                 .and_then(|m| m["date"].as_i64())
                 .unwrap_or(1);
-            let order = if present { date * 1000 + chat } else { 0 };
+            let pinned = pinned_ids.contains(chat);
+            let rank = pinned_ids.iter().position(|id| id == chat).unwrap_or(0) as i64;
+            let order = if !present {
+                0
+            } else if pinned {
+                (1i64 << 52) - rank
+            } else {
+                date * 1000 + chat
+            };
             json!({"@type": "updateChatPosition", "chat_id": chat, "position": {
                 "@type": "chatPosition", "list": {"@type": "chatListFolder", "chat_folder_id": folder_id},
-                "order": order.to_string(), "is_pinned": false,
+                "order": order.to_string(), "is_pinned": pinned,
             }})
         })
         .collect()
@@ -198,7 +210,8 @@ fn handle_folders(state: &mut State, request: &Value) -> Option<(Value, Vec<Valu
             let chats = folder_chats(&request["folder"]);
             state.extra["folders"].as_array_mut()?.push(entry.clone());
             let mut updates = vec![folders_update(&state.extra)];
-            updates.extend(folder_positions(state, id, &chats, true));
+            let pinned = id_list(&request["folder"], "pinned_chat_ids");
+            updates.extend(folder_positions(state, id, &pinned, &chats, true));
             (folder_info(&entry), updates)
         }
         "editChatFolder" => {
@@ -208,15 +221,18 @@ fn handle_folders(state: &mut State, request: &Value) -> Option<(Value, Vec<Valu
             state.extra["folders"][ix]["folder"] = request["folder"].clone();
             let gone: Vec<i64> = before.iter().copied().filter(|chat| !after.contains(chat)).collect();
             let mut updates = vec![folders_update(&state.extra)];
-            updates.extend(folder_positions(state, id, &gone, false));
-            updates.extend(folder_positions(state, id, &after, true));
+            let pinned = id_list(&state.extra["folders"][ix]["folder"], "pinned_chat_ids");
+            updates.extend(folder_positions(state, id, &pinned, &gone, false));
+            updates.extend(folder_positions(state, id, &pinned, &after, true));
             (folder_info(&state.extra["folders"][ix]), updates)
         }
         "deleteChatFolder" => {
             let Some(ix) = index(state) else { return Some((failure("CHATLIST_INVALID"), vec![])) };
             let entry = state.extra["folders"].as_array_mut()?.remove(ix);
             let mut updates = vec![folders_update(&state.extra)];
-            updates.extend(folder_positions(state, id, &folder_chats(&entry["folder"]), false));
+            let pinned = id_list(&entry["folder"], "pinned_chat_ids");
+            let chats = folder_chats(&entry["folder"]);
+            updates.extend(folder_positions(state, id, &pinned, &chats, false));
             (ok, updates)
         }
         "reorderChatFolders" => {

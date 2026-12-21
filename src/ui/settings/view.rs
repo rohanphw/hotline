@@ -684,6 +684,7 @@ impl Hotline {
                 .then(|| "These apply to your whole Telegram account. Chats you muted individually stay muted.".into());
             out.push(section(Some(label), rows, note));
         }
+        out.push(self.alert_exceptions_section(cx));
         out
     }
 
