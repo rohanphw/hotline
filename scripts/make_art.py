@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
 """Generate Hotline's app icon and DMG installer background.
 
-    python3 -m venv .venv && .venv/bin/pip install pillow
+    python3 -m venv .venv && .venv/bin/pip install pillow resvg-py
     .venv/bin/python scripts/make_art.py
 
-Reads assets/logo-source.png (the logo artwork).
+Reads assets/logo-source.svg (the logo artwork).
 Writes assets/Hotline.icns, assets/icon.png, assets/logo.png and assets/dmg-background{,@2x}.png.
 """
+import io
 import math
 import os
 import subprocess
 import tempfile
 
+import resvg_py
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS = os.path.join(ROOT, "assets")
-# Accents taken from the logo: white line work and its one red dot.
-INK, RED = (245, 245, 247), (214, 40, 40)
+INK = (245, 245, 245)
+
+
+def logo_png(size):
+    return resvg_py.svg_to_bytes(svg_path=os.path.join(ASSETS, "logo-source.svg"), width=size, height=size)
 
 
 def superellipse_mask(size, inset, n=5.0):
@@ -47,33 +52,27 @@ def vertical_gradient(size, top, bottom):
 
 
 def make_icon(size=1024):
-    """The logo artwork (assets/logo-source.png, white on black) on a black tile."""
+    """The white ghost on a black Dock tile."""
     scale = 2
     big = size * scale
     inset = 100 * scale // 2
     canvas = Image.new("RGBA", (big, big), (0, 0, 0, 0))
 
-    # Body: a true black tile; the artwork brings its own black ground.
     mask = superellipse_mask(big, inset=inset)
     tile = Image.new("RGBA", (big, big), (0, 0, 0, 255))
-    art = Image.open(os.path.join(ASSETS, "logo-source.png")).convert("RGB")
     # A little air around the artwork so nothing touches the tile's edge.
     side = round((big - 2 * inset) * 0.92)
-    art = art.resize((side, side), Image.LANCZOS)
-    tile.paste(art, ((big - side) // 2, (big - side) // 2))
+    art = Image.open(io.BytesIO(logo_png(side))).convert("RGBA")
+    tile.alpha_composite(art, ((big - side) // 2, (big - side) // 2))
     canvas.paste(tile, (0, 0), mask)
-
-    # Hairline rim so the tile reads on dark wallpapers.
-    rim = ImageChops.subtract(mask, superellipse_mask(big, inset=inset + 5 * scale))
-    canvas.paste(Image.new("RGBA", (big, big), (255, 255, 255, 34)), (0, 0), rim)
 
     return canvas.resize((size, size), Image.LANCZOS)
 
 
 def make_app_logo(size=256):
     """The square logo shown inside the app (sign-in and empty states)."""
-    art = Image.open(os.path.join(ASSETS, "logo-source.png")).convert("RGB")
-    art.resize((size, size), Image.LANCZOS).save(os.path.join(ASSETS, "logo.png"), optimize=True)
+    with open(os.path.join(ASSETS, "logo.png"), "wb") as output:
+        output.write(logo_png(size))
 
 
 def make_icns(icon):
@@ -110,7 +109,7 @@ def make_dmg_background(width=660, height=420, scale=1):
     # Two soft pools of light where the icons sit.
     light = Image.new("RGB", (w, h), (0, 0, 0))
     draw = ImageDraw.Draw(light)
-    for cx, color in ((170, (44, 44, 50)), (490, (38, 38, 44))):
+    for cx, color in ((170, (44, 44, 44)), (490, (38, 38, 38))):
         r = 150 * scale
         draw.ellipse([cx * scale - r, 205 * scale - r, cx * scale + r, 205 * scale + r], fill=color)
     image = ImageChops.add(image, light.filter(ImageFilter.GaussianBlur(70 * scale)))
@@ -120,8 +119,8 @@ def make_dmg_background(width=660, height=420, scale=1):
         box = draw.textbbox((0, 0), text, font=face)
         draw.text(((w - (box[2] - box[0])) / 2, y * scale), text, font=face, fill=fill)
 
-    centered("Hotline", 34, font(30 * scale, bold=True), (245, 245, 247))
-    centered("Drag the app into Applications to install", 356, font(14 * scale), (141, 141, 147))
+    centered("Hotline", 34, font(30 * scale, bold=True), INK)
+    centered("Drag the app into Applications to install", 356, font(14 * scale), (141, 141, 141))
 
     # Arrow from the app to the Applications folder.
     y, x0, x1 = 205 * scale, 270 * scale, 390 * scale
@@ -130,7 +129,7 @@ def make_dmg_background(width=660, height=420, scale=1):
         shade = tuple(round(70 + (INK[c] - 70) * k) for c in range(3))
         draw.rounded_rectangle([i, y - 2 * scale, i + 8 * scale, y + 2 * scale], radius=2 * scale, fill=shade)
     head = 13 * scale
-    draw.line([(x1 - head, y - head), (x1 + 2 * scale, y), (x1 - head, y + head)], fill=RED, width=4 * scale, joint="curve")
+    draw.line([(x1 - head, y - head), (x1 + 2 * scale, y), (x1 - head, y + head)], fill=INK, width=4 * scale, joint="curve")
 
     # Mid-grey chips under the Finder labels, so the file names stay readable
     # whether Finder draws them in black (light mode) or white (dark mode).
@@ -138,7 +137,7 @@ def make_dmg_background(width=660, height=420, scale=1):
         draw.rounded_rectangle(
             [(cx - 66) * scale, 272 * scale, (cx + 66) * scale, 296 * scale],
             radius=12 * scale,
-            fill=(112, 112, 120),
+            fill=(112, 112, 112),
         )
 
     suffix = "@2x" if scale == 2 else ""
