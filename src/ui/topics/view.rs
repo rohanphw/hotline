@@ -1,9 +1,10 @@
 //! What the topics draw: the list of a forum's topics (in the conversation's
 //! place), a topic's icon, its menu, and the New Topic and confirm dialogs.
 
+use crate::theme::px;
 use gpui::{
     AnyElement, Context, Div, ElementId, Focusable, FontWeight, MouseButton, MouseDownEvent, Rgba, SharedString, Stateful, Window, anchored,
-    deferred, div, prelude::*, px, uniform_list,
+    deferred, div, prelude::*, uniform_list,
 };
 
 use super::{Confirm, logic};

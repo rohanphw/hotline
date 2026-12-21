@@ -14,9 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::theme::px;
 use gpui::{
     AnyElement, AnyWindowHandle, Context, ElementId, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton,
-    PathBuilder, RenderImage, Rgba, SharedString, Window, canvas, div, img, point, prelude::*, px,
+    PathBuilder, RenderImage, Rgba, SharedString, Window, canvas, div, img, point, prelude::*,
 };
 use serde_json::{Value, json};
 
@@ -929,7 +930,7 @@ impl Hotline {
             |_, _, _| (),
             move |bounds, _, window, _| {
                 let centre = bounds.center();
-                let radius = f32::from(bounds.size.width) / 2. - 3.;
+                let radius = f32::from(bounds.size.width) / crate::theme::scale() / 2. - 3.;
                 // An arc from twelve o'clock, clockwise, as a fine polyline.
                 let mut arc = |fraction: f32, color: Rgba| {
                     let steps = ((fraction * 180.).ceil() as usize).max(1);

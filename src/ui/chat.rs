@@ -3,10 +3,11 @@
 
 use std::{cell::Cell, path::PathBuf};
 
+use crate::theme::px;
 use gpui::{
     AnyElement, App, Focusable, Context, Div, DragMoveEvent, ElementId, ExternalPaths, FontStyle, FontWeight,
     HighlightStyle, Hsla, InteractiveText, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, Rgba, SharedString,
-    Stateful, StrikethroughStyle, StyledText, UnderlineStyle, Window, anchored, deferred, div, img, list, prelude::*, px,
+    Stateful, StrikethroughStyle, StyledText, UnderlineStyle, Window, anchored, deferred, div, img, list, prelude::*,
 };
 
 use super::{Hotline, Menu, MenuTarget, auth::drag_strip, convo, motion, stickers, widgets::*};
@@ -18,6 +19,8 @@ use crate::{
 const BUBBLE_MAX: f32 = 460.;
 const MEDIA_MAX_W: f32 = 320.;
 const MEDIA_MAX_H: f32 = 380.;
+/// Space between the cells of an album.
+const ALBUM_GAP: f32 = 2.;
 /// Width of the image in a link preview card.
 const PREVIEW_W: f32 = 300.;
 
@@ -150,8 +153,10 @@ impl Hotline {
         // prepending older history keeps the date attached to the same row.
         let top = open.list.logical_scroll_top();
         let floating_date = open.messages.get(top.item_ix).and_then(|message| {
+            // An album's divider is drawn with the album, whichever of its rows is on top.
+            let first = album_range(&open.messages, top.item_ix).start;
             let divider_visible = top.offset_in_item < px(26.)
-                && (top.item_ix == 0 || !util::same_day(open.messages[top.item_ix - 1].date, message.date));
+                && (first == 0 || !util::same_day(open.messages[first - 1].date, open.messages[first].date));
             (!divider_visible && self.notice.is_none()).then(|| {
                 pill(util::day_label(message.date)).absolute().top(px(6.)).left_0()
             })
@@ -208,6 +213,8 @@ impl Hotline {
                 .children(jump)
         });
 
+        // In a roomy header the pinned preview sits in it, not under it.
+        let pin_inline = self.pin_inline(window);
         // Toast for errors and confirmations: drops in from under the header.
         // Keyed by its sequence number so a new notice animates again.
         let notice = self.notice.clone().map(|text| {
@@ -247,7 +254,8 @@ impl Hotline {
                 .child(div().min_w_0().child(text))
                 .children(open_chat);
             // Below the header, and below the pinned bar when there is one.
-            let top = if self.shown_pin().is_some() { 116. } else { 70. } + if self.player.bar_visible() { super::player::BAR_HEIGHT } else { 0. };
+            let top = if self.shown_pin().is_some() && !pin_inline { 116. } else { 70. } + if self.player.bar_visible() { super::player::BAR_HEIGHT } else { 0. };
+            let top = top + if self.find_open() { super::convo::FIND_HEIGHT } else { 0. };
             div().absolute().top(px(top)).left_0().w_full().px(px(16.)).flex().justify_center().child(motion::appear(
                 toast,
                 ElementId::NamedInteger("notice-in".into(), self.notice_seq),
@@ -297,7 +305,7 @@ impl Hotline {
         // A forum shows its topics in place of the messages.
         if open.topic_list {
             let pane = pane
-                .child(self.render_header(chat, cx))
+                .child(self.render_header(chat, window, cx))
                 .children(self.render_now_playing(cx))
                 .child(self.render_topic_list(chat, window, cx))
                 .children(notice);
@@ -305,9 +313,10 @@ impl Hotline {
         }
 
         let pane = pane
-            .child(self.render_header(chat, cx))
+            .child(self.render_header(chat, window, cx))
+            .children(self.render_find_bar(cx))
             .children(self.render_now_playing(cx))
-            .children(self.render_pinned_bar(chat, cx))
+            .children(if pin_inline { None } else { self.render_pinned_bar(chat, cx) })
             .child(messages)
             .child(self.render_composer(chat, window, cx))
             .children(floating)
@@ -332,7 +341,7 @@ impl Hotline {
         motion::appear(pane, ElementId::NamedInteger("conversation".into(), chat_id as u64), motion::MEDIUM, 8.)
     }
 
-    fn render_header(&self, chat: &Chat, cx: &mut Context<Self>) -> AnyElement {
+    fn render_header(&self, chat: &Chat, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let store = &self.store;
         let chat_id = chat.id;
         let saved = chat.id == store.me;
@@ -472,19 +481,37 @@ impl Hotline {
                 .child(if topic.is_some() { "Topics" } else { "Back to channel" })
                 .on_click(cx.listener(|this, _, window, cx| this.close_thread(window, cx)))
         });
-        drag_strip()
-            .h(px(60.))
-            .px(px(16.))
-            .gap(px(12.))
-            .flex()
-            .items_center()
-            .border_b_1()
-            .border_color(theme::HAIRLINE)
+        // Three floating capsules: who this is, what is pinned, what can be
+        // done. The space between them still moves the window.
+        let identity = header_capsule()
+            .min_w_0()
+            .pl(px(if back.is_some() { 7. } else { 4. }))
+            .pr(px(16.))
+            .gap(px(10.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(back)
             .child(identity)
-            .child(div().flex_1())
-            .children(topic.map(|topic| self.topic_header_button(chat_id, topic, cx)))
-            .when(store.is_muted(chat) && thread.is_none(), |bar| bar.child(icon(ic::MUTE, 16., theme::TEXT_FAINT)))
+            .when(store.is_muted(chat) && thread.is_none(), |capsule| capsule.child(icon(ic::MUTE, 16., theme::TEXT_FAINT)));
+        // A header too narrow for it leaves the pinned preview to the bar below.
+        let pinned = if self.pin_inline(window) { self.render_pinned_capsule(chat, cx) } else { None };
+        // More actions: the topic's menu in a topic, else the chat's.
+        let more = match topic {
+            Some(topic) => self.topic_header_button(chat_id, topic, cx),
+            None => icon_button("header-more", ic::MORE, 34.)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_chat_menu(chat_id, event, window, cx);
+                    }),
+                )
+                .into_any_element(),
+        };
+        let actions = header_capsule()
+            .flex_none()
+            .px(px(6.))
+            .gap(px(4.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(self.secret_header_timer(chat, cx))
             .when_some(self.joinable_video_chat(chat).filter(|_| thread.is_none()), |bar, call_id| {
                 let chat_id = chat.id;
@@ -541,6 +568,21 @@ impl Hotline {
                     )
                 },
             )
+            .when(self.pins_here(), |bar| bar.child(
+                icon_button("header-search", ic::SEARCH, 34.)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
+            ))
+            .child(more);
+        drag_strip()
+            .h(px(60.))
+            .px(px(12.))
+            .gap(px(10.))
+            .flex()
+            .items_center()
+            .child(identity)
+            // The preview keeps a readable width; a long name gives way first.
+            .child(div().flex_1().min_w(px(if pinned.is_some() { 220. } else { 0. })).flex().justify_center().children(pinned))
+            .child(actions)
             .into_any_element()
     }
 
@@ -565,13 +607,14 @@ impl Hotline {
         let in_thread = store.open.as_ref().is_some_and(|o| o.chat_id == chat_id && o.thread.as_ref().is_some_and(|t| t.topic == 0));
 
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
-        let empty = self.composer.read(cx).is_empty();
+        let editing_caption = self.editing.and_then(|id| store.find_message(id)).is_some_and(|m| !m.is_text());
+        let empty = self.composer.read(cx).is_empty() && !editing_caption;
 
         let context = self.editing.or(self.reply_to).and_then(|id| store.find_message(id)).map(|message| {
             let editing = self.editing.is_some();
             let quote = self.reply_quote.as_ref().and_then(|q| q["text"]["text"].as_str());
             let label: SharedString = if editing {
-                "Edit message".into()
+                (if message.is_text() { "Edit message" } else { "Edit caption" }).into()
             } else if quote.is_some() {
                 format!("Quote from {}", display_sender(store, message)).into()
             } else {
@@ -698,12 +741,24 @@ impl Hotline {
         let store = &self.store;
         let empty = || div().into_any_element();
         let Some(open) = &store.open else { return empty() };
-        let Some(message) = open.messages.get(ix) else { return empty() };
+        let Some(last) = open.messages.get(ix) else { return empty() };
         let Some(chat) = store.chats.get(&open.chat_id) else { return empty() };
 
-        let previous = ix.checked_sub(1).and_then(|i| open.messages.get(i));
+        // An album is drawn once, in the row of its last message; the rows
+        // before it stay empty. The list keeps one row per message, and a
+        // jump to any of them lands on the album.
+        let album = album_range(&open.messages, ix);
+        if ix + 1 != album.end {
+            return empty();
+        }
+        let album = &open.messages[album];
+        let first = &album[0];
+        // The one with the caption speaks for the album.
+        let message = album.iter().find(|m| !m.copy_text().is_empty()).unwrap_or(first);
+
+        let previous = (ix + 1).checked_sub(album.len() + 1).and_then(|i| open.messages.get(i));
         let next = open.messages.get(ix + 1);
-        let new_day = previous.is_none_or(|p| !util::same_day(p.date, message.date));
+        let new_day = previous.is_none_or(|p| !util::same_day(p.date, first.date));
         let joins = |a: &Message, b: &Message| {
             a.sender == b.sender
                 && a.outgoing == b.outgoing
@@ -712,8 +767,8 @@ impl Hotline {
                 && (b.date - a.date).abs() < 300
                 && util::same_day(a.date, b.date)
         };
-        let first_in_group = previous.is_none_or(|p| !joins(p, message));
-        let last_in_group = next.is_none_or(|n| !joins(message, n));
+        let first_in_group = previous.is_none_or(|p| !joins(p, first));
+        let last_in_group = next.is_none_or(|n| !joins(last, n));
 
         let mut column = div()
             .w_full()
@@ -723,11 +778,11 @@ impl Hotline {
             .flex()
             .flex_col();
 
-        if ix == 0 && open.reached_top {
+        if previous.is_none() && open.reached_top {
             column = column.pt(px(16.));
         }
         // The message a jump landed on flashes briefly.
-        if self.convo.highlight == Some(message.id) {
+        if self.convo.highlight.is_some_and(|id| album.iter().any(|m| m.id == id)) {
             let glow = div().absolute().top_0().left_0().size_full().bg(theme::hexa(0x3b8bff, 0.18));
             // Holds for a moment, then fades (stays lit with reduced motion
             // until the highlight is cleared).
@@ -740,7 +795,7 @@ impl Hotline {
             });
         }
         if new_day {
-            column = column.child(pill(util::day_label(message.date)).mb(px(8.)).mt(px(4.)));
+            column = column.child(pill(util::day_label(first.date)).mb(px(8.)).mt(px(4.)));
         }
 
         if let Content::Service(text) = &message.content {
@@ -776,7 +831,7 @@ impl Hotline {
         // Channels show every post on the left, like a feed.
         let outgoing = message.outgoing && !chat.is_channel();
         let show_avatars = chat.is_group() && !outgoing;
-        let bubble = self.render_bubble(chat, message, outgoing, first_in_group && show_avatars, last_in_group, cx);
+        let bubble = self.render_bubble(chat, message, album, outgoing, first_in_group && show_avatars, last_in_group, cx);
 
         let mut row = div().flex().items_end().gap(px(8.)).when(outgoing, |r| r.justify_end());
         if show_avatars {
@@ -807,7 +862,7 @@ impl Hotline {
                 .into_any_element(),
             None => bubble,
         };
-        column.child(arrive(row.child(bubble), message.id)).into_any_element()
+        column.child(arrive(row.child(bubble), last.id)).into_any_element()
     }
 
     pub(super) fn outbox_read(&self, chat: &Chat, message: &Message) -> bool {
@@ -817,10 +872,51 @@ impl Hotline {
         message.id <= chat.last_read_outbox
     }
 
+    /// A poll option was tapped: votes at once, or ticks it for "Vote".
+    fn poll_tap(&mut self, chat_id: i64, message_id: i64, option: i32, cx: &mut Context<Self>) {
+        let request = self.store.poll_tap(chat_id, message_id, option);
+        self.poll_send(chat_id, message_id, request, cx);
+    }
+
+    /// "Vote" under a multiple-choice poll, or "Retract vote".
+    fn poll_action(&mut self, chat_id: i64, message_id: i64, retract: bool, cx: &mut Context<Self>) {
+        let request = if retract {
+            self.store.poll_retract(chat_id, message_id)
+        } else {
+            self.store.poll_submit(chat_id, message_id)
+        };
+        self.poll_send(chat_id, message_id, request, cx);
+    }
+
+    /// The new results arrive on their own, as an edit of the message.
+    fn poll_send(&mut self, chat_id: i64, message_id: i64, request: Option<serde_json::Value>, cx: &mut Context<Self>) {
+        cx.notify();
+        let Some(request) = request else { return };
+        let td = self.store.td.clone();
+        let response = td.request(request);
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                if !std::sync::Arc::ptr_eq(&td, &this.store.td) {
+                    return;
+                }
+                this.store.poll_finished(chat_id, message_id, result.is_ok());
+                if let Err(error) = result {
+                    this.show_notice(error.to_string(), cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn render_bubble(
         &self,
         chat: &Chat,
         message: &Message,
+        // The messages drawn in this bubble: `message`, or its whole album.
+        album: &[Message],
         outgoing: bool,
         show_name: bool,
         tail: bool,
@@ -828,6 +924,8 @@ impl Hotline {
     ) -> AnyElement {
         let store = &self.store;
         let id = message.id;
+        // One tick for an album: an item still on its way speaks for all.
+        let sent = album.iter().find(|m| m.sending != Sending::Sent).or(album.last()).unwrap_or(message);
         let dim: Rgba = if outgoing { theme::OUT_DIM } else { theme::TEXT_DIM };
         let tint: Rgba = if outgoing { theme::OUT_TINT } else { theme::IN_TINT };
         let accent: Rgba = if outgoing { theme::hex(0xffffff) } else { theme::ACCENT };
@@ -839,10 +937,10 @@ impl Hotline {
 
         let footer = |on_media: bool| {
             let color: Rgba = if on_media { theme::hex(0xffffff) } else if outgoing { theme::OUT_DIM } else { theme::TEXT_FAINT };
-            let state = (message.outgoing && !chat.is_channel() && chat.id != store.me).then(|| match message.sending {
+            let state = (message.outgoing && !chat.is_channel() && chat.id != store.me).then(|| match sent.sending {
                 Sending::Pending => (ic::CLOCK, color),
                 Sending::Failed => (ic::ALERT, theme::DANGER),
-                Sending::Sent if self.outbox_read(chat, message) => (ic::CHECKS, color),
+                Sending::Sent if self.outbox_read(chat, sent) => (ic::CHECKS, color),
                 Sending::Sent => (ic::CHECK, color),
             });
             div()
@@ -1014,23 +1112,19 @@ impl Hotline {
                 }
                 padded(header)
             }
-            Content::Photo { picture, caption } => {
-                let media = self.media(id, picture.as_ref(), None, None, element_id("photo"), cx);
-                media_bubble(header, media, caption.is_empty().then(|| footer(true)), (!caption.is_empty()).then(|| text_block(caption, "caption")))
-            }
-            Content::Video { thumb, file, gif: true, caption, .. } => {
-                // GIFs play by themselves, silently and on repeat.
-                let media = self.gif_media(thumb.as_ref(), *file, element_id("video"), id, cx);
-                media_bubble(header, media, caption.is_empty().then(|| footer(true)), (!caption.is_empty()).then(|| text_block(caption, "caption")))
-            }
-            Content::Video { thumb, file, duration, gif, caption, .. } => {
-                let label: SharedString = if *gif { "GIF".into() } else { util::duration(*duration).into() };
-                let media = if *gif {
-                    self.media(id, thumb.as_ref(), Some(*file), Some(label), element_id("video"), cx)
-                } else {
-                    self.video_tile(message, element_id("video"), cx)
+            Content::Photo { caption, .. } | Content::Video { caption, .. } => {
+                // Media stands by itself, never on the bubble's colour.
+                bare = true;
+                let media = match &message.content {
+                    _ if album.len() > 1 => self.album_grid(album, element_id("album"), cx),
+                    Content::Photo { picture, .. } => self.media(id, picture.as_ref(), None, None, element_id("photo"), cx),
+                    // GIFs play by themselves, silently and on repeat.
+                    Content::Video { thumb, file, gif: true, .. } => self.gif_media(thumb.as_ref(), *file, element_id("video"), id, cx),
+                    _ => self.video_tile(message, element_id("video"), cx),
                 };
-                media_bubble(header, media, caption.is_empty().then(|| footer(true)), (!caption.is_empty()).then(|| text_block(caption, "caption")))
+                let below = album.iter().any(|m| !m.reactions.is_empty() || m.replies.is_some());
+                media_bubble(header, media, caption.is_empty().then(|| footer(true)), (!caption.is_empty()).then(|| text_block(caption, "caption")), outgoing)
+                    .when(below, |b| b.pb(px(4.)))
             }
             Content::VideoNote { thumb, file, duration, viewed } => {
                 // A bare circle that plays in place.
@@ -1122,44 +1216,79 @@ impl Hotline {
                 header.push(div().flex().justify_end().child(footer(false)).into_any_element());
                 padded(header)
             }
-            Content::Poll { question, options, voters, closed } => {
+            Content::Poll { question, options, voters, closed, multiple, results, members_only, .. } => {
+                let chat_id = message.chat_id;
+                // One vote at a time: nothing can be tapped while one is on its way.
+                let busy = store.poll_busy(chat_id, id) || options.iter().any(|o| o.choosing);
+                let votable = message.poll_votable();
+                let draft = store.poll_draft(chat_id, id);
                 header.push(div().font_weight(FontWeight::SEMIBOLD).child(question.clone()).into_any_element());
                 header.push(
                     div()
                         .text_size(px(12.))
                         .text_color(dim)
-                        .child(if *closed { "Final results" } else { "Poll" })
+                        .child(SharedString::from(poll_caption(*closed, *multiple, *members_only)))
                         .into_any_element(),
                 );
-                for option in options {
+                for (ix, option) in options.iter().enumerate() {
+                    let picked = option.chosen || option.choosing || (votable.is_some() && draft.contains(&(ix as i32)));
+                    // Percentages once Telegram shares them; until then a
+                    // radio button or checkbox to vote with.
+                    let lead = if *results {
+                        div().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).child(SharedString::from(format!("{}%", option.percent)))
+                    } else {
+                        div()
+                            .mt(px(2.))
+                            .size(px(16.))
+                            .border_2()
+                            .border_color(if picked { accent } else { dim })
+                            .map(|mark| if *multiple { mark.rounded(px(4.)) } else { mark.rounded_full() })
+                            .when(picked, |mark| mark.bg(accent))
+                    };
                     header.push(
                         div()
+                            .id(ElementId::NamedInteger(format!("poll-option-{ix}").into(), id as u64))
                             .mt(px(6.))
                             .w(px(280.))
                             .max_w_full()
                             .flex()
                             .flex_col()
                             .gap(px(4.))
+                            .when(busy, |row| row.opacity(0.6))
+                            .when(votable.is_some() && !busy, |row| {
+                                row.cursor_pointer()
+                                    .hover(|s| s.opacity(0.85))
+                                    .active(|s| s.opacity(0.65))
+                                    .on_click(cx.listener(move |this, _, _, cx| this.poll_tap(chat_id, id, ix as i32, cx)))
+                            })
                             .child(
                                 div()
                                     .flex()
                                     .gap(px(8.))
-                                    .child(div().w(px(36.)).flex_none().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).child(SharedString::from(format!("{}%", option.percent))))
+                                    .child(div().w(px(36.)).flex_none().child(lead))
                                     .child(div().flex_1().min_w_0().child(option.text.clone()))
-                                    .when(option.chosen, |row| row.child(icon(ic::CHECK, 14., accent))),
+                                    .when(*results && picked, |row| row.child(icon(ic::CHECK, 14., accent))),
                             )
-                            .child(
-                                div().ml(px(44.)).h(px(6.)).rounded_full().bg(tint).child(
-                                    div()
-                                        .h_full()
-                                        .rounded_full()
-                                        .bg(accent)
-                                        .w(gpui::relative((option.percent as f32 / 100.).clamp(0.02, 1.))),
-                                ),
-                            )
+                            .when(*results, |row| {
+                                row.child(
+                                    div().ml(px(44.)).h(px(6.)).rounded_full().bg(tint).child(
+                                        div()
+                                            .h_full()
+                                            .rounded_full()
+                                            .bg(accent)
+                                            .w(gpui::relative((option.percent as f32 / 100.).clamp(0.02, 1.))),
+                                    ),
+                                )
+                            })
                             .into_any_element(),
                     );
                 }
+                // Submit the ticked options, or take a vote back.
+                let action = match votable {
+                    Some(true) => Some(("Vote", false, !draft.is_empty() && !busy)),
+                    _ if message.poll_retractable() => Some(("Retract vote", true, !busy)),
+                    _ => None,
+                };
                 header.push(
                     div()
                         .mt(px(6.))
@@ -1168,6 +1297,23 @@ impl Hotline {
                         .justify_between()
                         .gap(px(12.))
                         .child(div().text_size(px(12.)).text_color(dim).child(SharedString::from(format!("{voters} vote{}", if *voters == 1 { "" } else { "s" }))))
+                        .when_some(action, |row, (label, retract, enabled)| {
+                            row.child(
+                                div()
+                                    .id(element_id("poll-action"))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(accent)
+                                    .child(label)
+                                    .when(!enabled, |b| b.opacity(0.45))
+                                    .when(enabled, |b| {
+                                        b.cursor_pointer()
+                                            .hover(|s| s.opacity(0.8))
+                                            .active(|s| s.opacity(0.6))
+                                            .on_click(cx.listener(move |this, _, _, cx| this.poll_action(chat_id, id, retract, cx)))
+                                    }),
+                            )
+                        })
                         .child(footer(false))
                         .into_any_element(),
                 );
@@ -1196,11 +1342,12 @@ impl Hotline {
             Content::Service(_) => div(),
         };
 
-        let reactions = (!message.reactions.is_empty()).then(|| {
+        // Every item of an album keeps its own reactions.
+        let reactions = album.iter().any(|m| !m.reactions.is_empty()).then(|| {
             div().flex().flex_wrap().gap(px(4.)).px(px(if bare { 0. } else { 10. })).pb(px(8.)).children(
-                message.reactions.iter().enumerate().map(|(ix, reaction)| {
+                album.iter().flat_map(|m| m.reactions.iter().enumerate().map(move |(ix, reaction)| (m, ix, reaction))).map(|(member, ix, reaction)| {
                     let kind = reaction.kind.clone();
-                    let chat_id = message.chat_id;
+                    let (chat_id, id) = (member.chat_id, member.id);
                     let interactive = kind != crate::store::ReactionKind::Paid
                         && self.secret_allows(chat.kind, super::secret::Feature::React);
                     div()
@@ -1226,7 +1373,8 @@ impl Hotline {
         });
 
         // Channel posts with a discussion: the way into their comments.
-        let comments = message.replies.filter(|_| chat.is_channel() && thread_root.is_none() && message.sending == Sending::Sent).map(|count| {
+        let replies = album.iter().find_map(|m| Some((m.id, m.replies?)));
+        let comments = replies.filter(|_| chat.is_channel() && thread_root.is_none() && sent.sending == Sending::Sent).map(|(id, count)| {
             let label: SharedString = match count {
                 0 => "Leave a comment".into(),
                 1 => "1 comment".into(),
@@ -1460,6 +1608,99 @@ impl Hotline {
                     }
                 }
             }))
+    }
+
+    /// An album as one tight grid, its items in order.
+    fn album_grid(&self, album: &[Message], id: ElementId, cx: &mut Context<Self>) -> Stateful<Div> {
+        let sizes: Vec<(f32, f32)> = album
+            .iter()
+            .map(|m| match &m.content {
+                Content::Photo { picture: Some(p), .. } | Content::Video { thumb: Some(p), .. } => (p.width, p.height),
+                _ => (0., 0.),
+            })
+            .collect();
+        let (cells, (width, height)) = album_layout(&sizes);
+        let tiles: Vec<_> = album.iter().zip(cells).map(|(message, cell)| self.album_tile(message, cell, (width, height), cx)).collect();
+        div().id(id).relative().flex_none().w(px(width)).h(px(height)).children(tiles)
+    }
+
+    /// One cell of an album, cropped to fill it. A click opens that message
+    /// in the viewer; a right-click, its own menu.
+    fn album_tile(&self, message: &Message, [x, y, w, h]: [f32; 4], grid: (f32, f32), cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = message.id;
+        let (picture, duration) = match &message.content {
+            Content::Photo { picture, .. } => (picture.as_ref(), None),
+            Content::Video { thumb, duration, .. } => (thumb.as_ref(), Some(*duration)),
+            _ => (None, None),
+        };
+        // Asking for the path also starts the download.
+        let path = picture.and_then(|p| self.store.file_path(p.file));
+        // A photo opens once it is here; a video streams.
+        let ready = duration.is_some() || path.is_some();
+        // Only the grid's own corners are round.
+        let (left, top, right, bottom) = (x < 0.5, y < 0.5, x + w > grid.0 - 0.5, y + h > grid.1 - 0.5);
+        let radius = |on: bool| px(if on { theme::RADIUS_MEDIA } else { 0. });
+        let corners = [radius(left && top), radius(top && right), radius(right && bottom), radius(bottom && left)];
+        let image = match (&path, picture.and_then(|p| p.mini.clone())) {
+            (Some(path), _) => Some(img(PathBuf::from(path.as_ref()))),
+            (None, Some(mini)) => Some(img(mini)),
+            (None, None) => None,
+        };
+        div()
+            .id(ElementId::NamedInteger("album-tile".into(), id as u64))
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(w))
+            .h(px(h))
+            .map(|tile| round_corners(tile, corners))
+            .overflow_hidden()
+            .bg(theme::RAISED)
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.94))
+            .active(|s| s.opacity(0.8))
+            .children(image.map(|image| round_corners(image.size_full().object_fit(ObjectFit::Cover), corners)))
+            .when_some(duration, |tile, duration| {
+                tile.child(
+                    div().absolute().size_full().top_0().left_0().flex().items_center().justify_center().child(
+                        div()
+                            .size(px(40.))
+                            .rounded_full()
+                            .bg(theme::hexa(0x000000, 0.55))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(ic::PLAY, 18., gpui::white())),
+                    ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(6.))
+                        .left(px(6.))
+                        .px(px(7.))
+                        .h(px(20.))
+                        .rounded_full()
+                        .bg(theme::hexa(0x000000, 0.5))
+                        .text_size(px(11.))
+                        .line_height(px(20.))
+                        .text_color(gpui::white())
+                        .child(SharedString::from(util::duration(duration))),
+                )
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                if ready {
+                    this.open_media_viewer(id, window, cx);
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_message_menu(id, event.position, window, cx);
+                }),
+            )
     }
 
     /// Row for a downloadable attachment (document, audio, voice).
@@ -1762,6 +2003,9 @@ fn linked_text(
     // Entities may nest or overlap; flatten into disjoint styled segments.
     let mut cuts: Vec<usize> = text.entities.iter().flat_map(|(r, _)| [r.start, r.end]).collect();
     cuts.extend(selected.iter().flat_map(|r| [r.start, r.end]));
+    let found = this.find_query().map(|query| find_ranges(&text.text, query)).unwrap_or_default();
+    let current = this.current_match() == Some(id);
+    cuts.extend(found.iter().flat_map(|r| [r.start, r.end]));
     cuts.extend(hidden.iter().flat_map(|r| [r.start, r.end]));
     cuts.sort_unstable();
     cuts.dedup();
@@ -1776,6 +2020,7 @@ fn linked_text(
         let mut style = HighlightStyle::default();
         let mut styled = false;
         let mut is_code = false;
+        let mut is_spoiler = false;
         for (range, entity) in &text.entities {
             if range.start > segment.start || range.end < segment.end {
                 continue;
@@ -1795,6 +2040,7 @@ fn linked_text(
                     style.background_color = Some(theme::CODE_BG.into());
                 }
                 Entity::Spoiler => {
+                    is_spoiler = true;
                     style.background_color = Some(if outgoing { theme::OUT_TINT.into() } else { theme::RAISED.into() });
                     style.fade_out = Some(0.85);
                 }
@@ -1819,7 +2065,15 @@ fn linked_text(
             styled = true;
             style.color = Some(stickers::transparent());
         }
-        if selected.as_ref().is_some_and(|r| r.contains(&segment.start)) {
+        let is_selected = selected.as_ref().is_some_and(|r| r.contains(&segment.start));
+        let is_found = found.get(found.partition_point(|r| r.end <= segment.start)).is_some_and(|r| r.contains(&segment.start));
+        // A match only tints the background, so links keep their colour and
+        // their click ranges.
+        if let Some(tint) = find_tint(is_found, current, is_spoiler, is_selected) {
+            styled = true;
+            style.background_color = Some(tint.into());
+        }
+        if is_selected {
             styled = true;
             style.background_color = Some(if outgoing { theme::hexa(0xffffff, 0.32) } else { theme::SELECTION }.into());
         }
@@ -1868,6 +2122,69 @@ fn linked_text(
     }
     let active = this.selection.as_ref().is_some_and(|s| s.id == id);
     super::selection::selectable(view, id, text.text.clone(), layout, child, active)
+}
+
+/// Byte ranges of every occurrence of `query` in `text`, ignoring case.
+/// Ranges never overlap and always fall on character boundaries of `text`.
+fn find_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    let mut found = Vec::new();
+    let mut start = 0;
+    while !needle.is_empty() && start < text.len() {
+        let mut matched = 0;
+        let mut end = None;
+        'scan: for (offset, ch) in text[start..].char_indices() {
+            for lower in ch.to_lowercase() {
+                if needle.get(matched) != Some(&lower) {
+                    break 'scan;
+                }
+                matched += 1;
+            }
+            if matched == needle.len() {
+                end = Some(start + offset + ch.len_utf8());
+                break;
+            }
+        }
+        match end {
+            Some(end) => {
+                found.push(start..end);
+                start = end;
+            }
+            None => start += text[start..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    found
+}
+
+/// Background for a find match: strong in the focused result, subtle in the
+/// others. Spoilers stay hidden and the selection keeps its own colour.
+fn find_tint(found: bool, current: bool, spoiler: bool, selected: bool) -> Option<Rgba> {
+    (found && !spoiler && !selected).then(|| theme::hexa(0xffd24a, if current { 0.55 } else { 0.22 }))
+}
+
+#[test]
+fn find_ranges_are_case_insensitive_and_utf8_safe() {
+    assert_eq!(find_ranges("Hello hELLo", "hello"), vec![0..5, 6..11]);
+    assert_eq!(find_ranges("aaa", "aa"), vec![0..2]);
+    assert!(find_ranges("abc", "").is_empty());
+    let text = "Привет 👋 ПРИВЕТ, İstanbul straße";
+    assert!(find_ranges("İ", "i").is_empty());
+    for query in ["привет", "👋", "İ", "STRA", "ß", "е"] {
+        let found = find_ranges(text, query);
+        assert!(!found.is_empty(), "{query}");
+        assert!(found.iter().all(|r| text.is_char_boundary(r.start) && text.is_char_boundary(r.end)), "{query}");
+    }
+    assert_eq!(find_ranges(text, "привет").len(), 2);
+}
+
+#[test]
+fn find_tint_respects_selection_and_spoilers() {
+    let subtle = find_tint(true, false, false, false).unwrap();
+    let strong = find_tint(true, true, false, false).unwrap();
+    assert!(strong.a > subtle.a);
+    assert_eq!(find_tint(false, true, false, false), None);
+    assert_eq!(find_tint(true, true, true, false), None);
+    assert_eq!(find_tint(true, true, false, true), None);
 }
 
 /// Name to show for a message's author ("You" for our own).
@@ -1957,6 +2274,30 @@ impl Render for Timestamp {
     }
 }
 
+/// The line under a poll's question: what kind of poll it is.
+fn poll_caption(closed: bool, multiple: bool, members_only: bool) -> String {
+    let kind = match (closed, multiple) {
+        (true, _) => "Final results",
+        (false, true) => "Poll · choose one or more",
+        (false, false) => "Poll",
+    };
+    if members_only && !closed { format!("{kind} · members only") } else { kind.to_owned() }
+}
+
+/// One of the floating capsules the chat header is made of: a dark, faintly
+/// glassy pill lifted off the panel.
+pub(super) fn header_capsule() -> Div {
+    div()
+        .h(px(46.))
+        .rounded_full()
+        .bg(theme::hexa(0xffffff, 0.055))
+        .border_1()
+        .border_color(theme::EDGE)
+        .shadow_md()
+        .flex()
+        .items_center()
+}
+
 /// Centered rounded label used for dates and service messages.
 fn pill(text: impl Into<SharedString>) -> Div {
     div().w_full().flex().justify_center().child(
@@ -2006,19 +2347,131 @@ fn info_row(glyph: &'static str, title: SharedString, detail: SharedString, outg
         .into_any_element()
 }
 
-/// Bubble layout for media: image flush to the edges, optional caption below.
-fn media_bubble(header: Vec<AnyElement>, media: Stateful<Div>, overlay: Option<Div>, caption: Option<Div>) -> Div {
+/// Layout for media: the picture stands by itself, with no bubble around it;
+/// what comes with it (reply, caption) sits in rounded blocks above and below.
+fn media_bubble(header: Vec<AnyElement>, media: Stateful<Div>, overlay: Option<Div>, caption: Option<Div>, outgoing: bool) -> Div {
     let has_header = !header.is_empty();
+    let block = || div().rounded(px(theme::RADIUS_MEDIA)).bg(if outgoing { theme::BUBBLE_OUT } else { theme::BUBBLE_IN }).px(px(13.));
     div()
         .flex()
         .flex_col()
-        .when(has_header, |b| b.child(div().px(px(13.)).pt(px(8.)).pb(px(5.)).flex().flex_col().gap(px(2.)).children(header)))
-        .child(
-            div().p(px(4.)).child(
-                media.when_some(overlay, |m, overlay| m.child(div().absolute().right(px(7.)).bottom(px(7.)).child(overlay))),
-            ),
-        )
-        .when_some(caption, |b, caption| b.child(div().px(px(13.)).pt(px(3.)).pb(px(7.)).max_w(px(MEDIA_MAX_W + 8.)).child(caption)))
+        .gap(px(ALBUM_GAP))
+        .when(has_header, |b| b.child(block().pt(px(8.)).pb(px(7.)).flex().flex_col().gap(px(2.)).children(header)))
+        .child(media.when_some(overlay, |m, overlay| m.child(div().absolute().right(px(7.)).bottom(px(7.)).child(overlay))))
+        .when_some(caption, |b, caption| b.child(block().pt(px(6.)).pb(px(7.)).max_w(px(MEDIA_MAX_W)).child(caption)))
+}
+
+fn round_corners<E: Styled>(element: E, [tl, tr, br, bl]: [gpui::Pixels; 4]) -> E {
+    element.rounded_tl(tl).rounded_tr(tr).rounded_br(br).rounded_bl(bl)
+}
+
+/// The messages drawn together with `messages[ix]`: the run of photos and
+/// videos around it sharing its album, or just itself.
+fn album_range(messages: &[Message], ix: usize) -> std::ops::Range<usize> {
+    let Some(message) = messages.get(ix).filter(|m| m.album != 0) else { return ix..ix + 1 };
+    let joins = |m: &Message| {
+        m.album == message.album
+            && m.chat_id == message.chat_id
+            && matches!(m.content, Content::Photo { .. } | Content::Video { gif: false, .. })
+    };
+    if !joins(message) {
+        return ix..ix + 1;
+    }
+    let start = messages[..ix].iter().rposition(|m| !joins(m)).map_or(0, |i| i + 1);
+    let end = messages[ix..].iter().position(|m| !joins(m)).map_or(messages.len(), |i| ix + i);
+    start..end
+}
+
+/// Where each item of an album goes: rows of up to three across the full
+/// width, the shorter rows first (three items: one on top, two below). A
+/// row is as tall as its pictures' shapes ask for, within reason, and they
+/// share its width by shape. Returns `[x, y, w, h]` cells in order and the
+/// size of the grid.
+fn album_layout(sizes: &[(f32, f32)]) -> (Vec<[f32; 4]>, (f32, f32)) {
+    let n = sizes.len();
+    let rows = if n == 3 { 2 } else { n.div_ceil(3) };
+    let mut cells = Vec::with_capacity(n);
+    let (mut at, mut y) = (0, 0.);
+    for row in 0..rows {
+        let count = if n == 3 { row + 1 } else if row < rows * 3 - n { 2 } else { 3 };
+        let count = count.min(n - at);
+        let shapes: Vec<f32> =
+            sizes[at..at + count].iter().map(|&(w, h)| if w > 0. && h > 0. { (w / h).clamp(0.6, 2.) } else { 1.5 }).collect();
+        let total: f32 = shapes.iter().sum();
+        let free = MEDIA_MAX_W - ALBUM_GAP * (count - 1) as f32;
+        let height = (free / total).clamp(90., 200.).round();
+        let mut x = 0.;
+        for (i, shape) in shapes.iter().enumerate() {
+            // The last one takes what is left, so every row ends flush.
+            let width = if i + 1 == count { MEDIA_MAX_W - x } else { (free * shape / total).round() };
+            cells.push([x, y, width, height]);
+            x += width + ALBUM_GAP;
+        }
+        y += height + ALBUM_GAP;
+        at += count;
+    }
+    (cells, (MEDIA_MAX_W, (y - ALBUM_GAP).max(0.)))
+}
+
+#[test]
+fn album_groups_neighbouring_media_of_one_chat() {
+    use serde_json::json;
+    let mut store = Store::new(crate::td::Td::start_demo().0);
+    let mut message = |chat: i64, album: &str, kind: &str| {
+        store.parse_message(&json!({"chat_id": chat, "media_album_id": album, "content": {"@type": kind, "photo": {"sizes": []}}}))
+    };
+    let messages = [
+        message(5, "0", "messagePhoto"),
+        message(5, "7", "messagePhoto"),
+        message(5, "7", "messageVideo"),
+        message(5, "7", "messagePhoto"),
+        message(5, "8", "messagePhoto"),
+        message(6, "8", "messagePhoto"),
+        message(5, "9", "messageDocument"),
+        message(5, "9", "messageDocument"),
+        message(5, "7", "messagePhoto"),
+    ];
+    // Every row of the album names the same run; the rest stand alone.
+    for ix in 1..4 {
+        assert_eq!(album_range(&messages, ix), 1..4);
+    }
+    for ix in [0, 4, 5, 6, 7, 8] {
+        assert_eq!(album_range(&messages, ix), ix..ix + 1);
+    }
+    assert_eq!(album_range(&messages[1..4], 0), 0..3);
+}
+
+#[test]
+fn album_layout_fills_rows_in_order() {
+    // Three: the first across the top, two sharing the row below.
+    let (cells, (w, h)) = album_layout(&[(1600., 900.), (900., 1600.), (1000., 1000.)]);
+    assert_eq!((cells[0][0], cells[0][1], cells[0][2]), (0., 0., MEDIA_MAX_W));
+    assert_eq!(cells[1][1], cells[0][3] + ALBUM_GAP);
+    assert_eq!((cells[1][0], cells[2][1]), (0., cells[1][1]));
+    assert_eq!(cells[2][0], cells[1][2] + ALBUM_GAP);
+    // The wider picture gets the wider cell; the grid ends flush.
+    assert!(cells[2][2] > cells[1][2]);
+    assert_eq!((cells[2][0] + cells[2][2], cells[2][1] + cells[2][3]), (w, h));
+
+    let rows = |n: usize| {
+        let (cells, (w, _)) = album_layout(&vec![(0., 0.); n]);
+        assert_eq!(cells.len(), n);
+        let mut counts: Vec<usize> = Vec::new();
+        for (i, cell) in cells.iter().enumerate() {
+            if cell[0] == 0. { counts.push(0) }
+            *counts.last_mut().unwrap() += 1;
+            let ends_row = cells.get(i + 1).is_none_or(|next| next[0] == 0.);
+            assert!(!ends_row || cell[0] + cell[2] == w);
+        }
+        counts
+    };
+    assert_eq!(rows(1), [1]);
+    assert_eq!(rows(2), [2]);
+    assert_eq!(rows(4), [2, 2]);
+    assert_eq!(rows(5), [2, 3]);
+    assert_eq!(rows(7), [2, 2, 3]);
+    assert_eq!(rows(10), [2, 2, 3, 3]);
+    assert!(album_layout(&[]).0.is_empty());
 }
 
 pub(super) fn menu_item(id: &'static str, glyph: &'static str, label: &'static str, danger: bool) -> Stateful<Div> {

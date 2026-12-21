@@ -582,6 +582,8 @@ pub struct PollOption {
     pub text: SharedString,
     pub percent: i32,
     pub chosen: bool,
+    /// TDLib is still sending our vote for this option.
+    pub choosing: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -618,7 +620,19 @@ pub enum Content {
     },
     Location,
     Contact { name: SharedString, phone: SharedString },
-    Poll { question: SharedString, options: Vec<PollOption>, voters: i32, closed: bool },
+    Poll {
+        question: SharedString,
+        options: Vec<PollOption>,
+        voters: i32,
+        closed: bool,
+        /// Several options can be chosen, then submitted together.
+        multiple: bool,
+        /// A vote can be taken back.
+        revoting: bool,
+        /// Percentages are known to us.
+        results: bool,
+        members_only: bool,
+    },
     Call { video: bool, duration: i32, missed: bool },
     /// Centered system line ("Alice joined the group").
     Service(SharedString),
@@ -692,7 +706,7 @@ pub struct Message {
     pub mention: bool,
     /// Author's name on a signed channel post.
     pub signature: SharedString,
-    #[allow(dead_code)]
+    /// Album the message was sent in (`media_album_id`), or 0.
     pub album: i64,
     pub pinned: bool,
     /// The sender's tag in this group ("admin", a custom title), if any.
@@ -711,6 +725,8 @@ pub struct Message {
     pub effect_id: i64,
     /// A single emoji Telegram has an animation for: drawn big and moving.
     pub big_emoji: Option<Animated>,
+    /// The caption sits above the media rather than below it.
+    pub caption_above: bool,
 }
 
 impl Message {
@@ -723,6 +739,31 @@ impl Message {
 
     pub fn is_service(&self) -> bool {
         matches!(self.content, Content::Service(_))
+    }
+
+    /// An open poll we haven't answered: `Some(multiple choice)`. A vote in
+    /// place or on its way makes the poll read-only.
+    pub fn poll_votable(&self) -> Option<bool> {
+        match &self.content {
+            Content::Poll { options, closed: false, multiple, .. }
+                if self.sending == Sending::Sent && !options.iter().any(|o| o.chosen || o.choosing) =>
+            {
+                Some(*multiple)
+            }
+            _ => None,
+        }
+    }
+
+    /// Our vote on this poll can be taken back.
+    pub fn poll_retractable(&self) -> bool {
+        match &self.content {
+            Content::Poll { options, closed: false, revoting: true, .. } => {
+                self.sending == Sending::Sent
+                    && options.iter().any(|o| o.chosen)
+                    && !options.iter().any(|o| o.choosing)
+            }
+            _ => false,
+        }
     }
 
     /// The text a user would expect "Copy" to put on the clipboard.
@@ -745,12 +786,53 @@ impl Message {
         matches!(self.content, Content::Text(_))
     }
 
+    /// Whether the message has words the composer can edit: its text, or the
+    /// caption of its media.
+    pub fn can_edit_text(&self) -> bool {
+        matches!(
+            self.content,
+            Content::Text(_)
+                | Content::Photo { .. }
+                | Content::Video { .. }
+                | Content::Document { .. }
+                | Content::Audio { .. }
+                | Content::Voice { .. }
+        )
+    }
+
     /// Message text as editable markdown (formatting turned back into syntax).
     pub fn markdown_source(&self) -> RichText {
         match &self.content {
             Content::Text(text) => text.to_markdown(),
+            Content::Photo { caption, .. }
+            | Content::Video { caption, .. }
+            | Content::Document { caption, .. }
+            | Content::Audio { caption, .. }
+            | Content::Voice { caption, .. } => caption.to_markdown(),
             _ => RichText::plain(self.copy_text().to_string()),
         }
+    }
+
+    /// The request that puts `text` (a `formattedText`) in place of this
+    /// message's text, or of its caption where it stays. None when there is
+    /// nothing to edit, or a text message would be left empty.
+    pub fn edit_request(&self, text: Value) -> Option<Value> {
+        if !self.can_edit_text() {
+            return None;
+        }
+        if !self.is_text() {
+            return Some(json!({
+                "@type": "editMessageCaption", "chat_id": self.chat_id, "message_id": self.id,
+                "caption": text, "show_caption_above_media": self.caption_above,
+            }));
+        }
+        if st(&text["text"]).trim().is_empty() {
+            return None;
+        }
+        Some(json!({
+            "@type": "editMessageText", "chat_id": self.chat_id, "message_id": self.id,
+            "input_message_content": {"@type": "inputMessageText", "text": text, "clear_draft": false},
+        }))
     }
 }
 
@@ -1012,6 +1094,11 @@ pub struct Store {
     pub group_calls: HashMap<i32, GroupCall>,
     /// Participants per group call, in display order.
     pub group_participants: HashMap<i32, Vec<Participant>>,
+    /// Options ticked in multiple-choice polls but not submitted yet, by
+    /// (chat, message), in ascending order.
+    poll_drafts: HashMap<(i64, i64), Vec<i32>>,
+    /// Polls with a `setPollAnswer` awaiting its answer.
+    poll_sending: HashSet<(i64, i64)>,
 }
 
 const TYPING_TTL: Duration = Duration::from_secs(6);
@@ -1059,6 +1146,8 @@ impl Store {
             call: None,
             group_calls: HashMap::new(),
             group_participants: HashMap::new(),
+            poll_drafts: HashMap::new(),
+            poll_sending: HashSet::new(),
         }
     }
 
@@ -1368,6 +1457,84 @@ impl Store {
     pub fn find_message(&self, message_id: i64) -> Option<&Message> {
         let open = self.open.as_ref()?;
         open.index_of(message_id).map(|ix| &open.messages[ix])
+    }
+
+    // -- polls -------------------------------------------------------------
+
+    /// Options ticked in a multiple-choice poll, waiting to be submitted.
+    pub fn poll_draft(&self, chat_id: i64, message_id: i64) -> &[i32] {
+        self.poll_drafts.get(&(chat_id, message_id)).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// A vote (or its retraction) for this poll hasn't been answered yet.
+    pub fn poll_busy(&self, chat_id: i64, message_id: i64) -> bool {
+        self.poll_sending.contains(&(chat_id, message_id))
+    }
+
+    /// An option was tapped. A single-choice poll votes at once: the request
+    /// to send is returned. A multiple-choice poll only ticks the option.
+    pub fn poll_tap(&mut self, chat_id: i64, message_id: i64, option: i32) -> Option<Value> {
+        let message = self.find_message(message_id).filter(|m| m.chat_id == chat_id)?;
+        let multiple = message.poll_votable()?;
+        let Content::Poll { options, .. } = &message.content else { return None };
+        if option < 0 || option as usize >= options.len() || self.poll_busy(chat_id, message_id) {
+            return None;
+        }
+        if !multiple {
+            return self.poll_request(chat_id, message_id, vec![option]);
+        }
+        let draft = self.poll_drafts.entry((chat_id, message_id)).or_default();
+        match draft.binary_search(&option) {
+            Ok(ix) => {
+                draft.remove(ix);
+            }
+            Err(ix) => draft.insert(ix, option),
+        }
+        if draft.is_empty() {
+            self.poll_drafts.remove(&(chat_id, message_id));
+        }
+        None
+    }
+
+    /// Vote for the ticked options of a multiple-choice poll.
+    pub fn poll_submit(&mut self, chat_id: i64, message_id: i64) -> Option<Value> {
+        let message = self.find_message(message_id).filter(|m| m.chat_id == chat_id)?;
+        let Content::Poll { options, .. } = &message.content else { return None };
+        if message.poll_votable() != Some(true) {
+            return None;
+        }
+        let count = options.len();
+        let picked: Vec<i32> =
+            self.poll_draft(chat_id, message_id).iter().copied().filter(|ix| (*ix as usize) < count).collect();
+        if picked.is_empty() {
+            return None;
+        }
+        self.poll_request(chat_id, message_id, picked)
+    }
+
+    /// Take our vote back, where the poll allows it.
+    pub fn poll_retract(&mut self, chat_id: i64, message_id: i64) -> Option<Value> {
+        let message = self.find_message(message_id).filter(|m| m.chat_id == chat_id)?;
+        if !message.poll_retractable() {
+            return None;
+        }
+        self.poll_request(chat_id, message_id, Vec::new())
+    }
+
+    /// The answer to a request from the methods above arrived. A failed
+    /// vote keeps its ticks so it can be tried again.
+    pub fn poll_finished(&mut self, chat_id: i64, message_id: i64, ok: bool) {
+        self.poll_sending.remove(&(chat_id, message_id));
+        if ok {
+            self.poll_drafts.remove(&(chat_id, message_id));
+        }
+    }
+
+    /// One request per poll at a time: a second tap can't vote twice.
+    fn poll_request(&mut self, chat_id: i64, message_id: i64, options: Vec<i32>) -> Option<Value> {
+        self.poll_sending.insert((chat_id, message_id)).then(|| {
+            json!({"@type": "setPollAnswer", "chat_id": chat_id, "message_id": message_id, "option_ids": options})
+        })
     }
 
     // -- open chat ---------------------------------------------------------
@@ -1843,10 +2010,20 @@ impl Store {
                 // Also how a link's preview arrives: shortly after sending.
                 let content = self.parse_content(&update["new_content"]);
                 let preview = self.parse_preview(&update["new_content"]);
+                let caption_above = boolean(&update["new_content"]["show_caption_above_media"]);
                 self.with_open_message(update, |message| {
                     message.content = content;
                     message.preview = preview;
+                    message.caption_above = caption_above;
                 });
+                // Ticks don't outlive the chance to submit them (the poll
+                // closed, or was answered from another device).
+                let key = (int(&update["chat_id"]), int(&update["message_id"]));
+                if self.poll_drafts.contains_key(&key)
+                    && !self.find_message(key.1).is_some_and(|m| m.chat_id == key.0 && m.poll_votable() == Some(true))
+                {
+                    self.poll_drafts.remove(&key);
+                }
             }
             "updateMessageContentOpened" => {
                 // A voice or video message was played, here or elsewhere.
@@ -2520,6 +2697,7 @@ impl Store {
             can_be_saved: v["can_be_saved"].as_bool().unwrap_or(true),
             effect_id,
             big_emoji,
+            caption_above: boolean(&content["show_caption_above_media"]),
         };
         let secret = self.chats.get(&message.chat_id).is_some_and(|c| matches!(c.kind, ChatKind::Secret { .. }));
         let actor = match int(&content["from_user_id"]) {
@@ -2751,20 +2929,30 @@ impl Store {
             }
             "messagePoll" => {
                 let poll = &c["poll"];
+                let options: Vec<PollOption> = poll["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|o| PollOption {
+                        text: st(&o["text"]["text"]).to_string().into(),
+                        percent: int(&o["vote_percentage"]) as i32,
+                        chosen: boolean(&o["is_chosen"]),
+                        choosing: boolean(&o["is_being_chosen"]),
+                    })
+                    .collect();
+                let closed = boolean(&poll["is_closed"]);
+                // Older TDLib describes these through the poll's type instead.
+                let kind = &poll["type"];
+                let voted = options.iter().any(|o| o.chosen);
                 Content::Poll {
                     question: st(&poll["question"]["text"]).to_string().into(),
-                    options: poll["options"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|o| PollOption {
-                            text: st(&o["text"]["text"]).to_string().into(),
-                            percent: int(&o["vote_percentage"]) as i32,
-                            chosen: boolean(&o["is_chosen"]),
-                        })
-                        .collect(),
                     voters: int(&poll["total_voter_count"]) as i32,
-                    closed: boolean(&poll["is_closed"]),
+                    closed,
+                    multiple: boolean(&poll["allows_multiple_answers"]) || boolean(&kind["allow_multiple_answers"]),
+                    revoting: poll["allows_revoting"].as_bool().unwrap_or(st(&kind["@type"]) != "pollTypeQuiz"),
+                    results: poll["can_see_results"].as_bool().unwrap_or(voted || closed),
+                    members_only: boolean(&poll["members_only"]),
+                    options,
                 }
             }
             "messageCall" => Content::Call {
@@ -3659,6 +3847,188 @@ mod tests {
         }
     }
 
+    fn poll(flags: Value, chosen: &[usize]) -> Value {
+        let options: Vec<Value> = (0..3)
+            .map(|ix| json!({"text": {"text": format!("Option {ix}")}, "vote_percentage": 0, "is_chosen": chosen.contains(&ix)}))
+            .collect();
+        let mut poll = json!({"question": {"text": "Lunch?"}, "options": options, "total_voter_count": 0,
+            "allows_multiple_answers": false, "allows_revoting": true, "can_see_results": false,
+            "is_closed": false, "members_only": false});
+        for (key, value) in flags.as_object().into_iter().flatten() {
+            poll[key] = value.clone();
+        }
+        json!({"@type": "messagePoll", "poll": poll})
+    }
+
+    fn open_poll(content: Value) -> Store {
+        let mut store = store();
+        store.open_chat(5);
+        let mut update = incoming(10, 5, 0);
+        update["message"]["content"] = content;
+        apply(&mut store, update);
+        store
+    }
+
+    fn poll_update(store: &mut Store, content: Value) {
+        apply(store, json!({"@type": "updateMessageContent", "chat_id": 5, "message_id": 10, "new_content": content}));
+    }
+
+    #[test]
+    fn poll_flags_are_read_from_new_and_old_tdlib() {
+        let mut store = store();
+        let content = store.parse_content(&poll(
+            json!({"allows_multiple_answers": true, "allows_revoting": false, "can_see_results": true, "members_only": true}),
+            &[],
+        ));
+        let Content::Poll { options, multiple: true, revoting: false, results: true, members_only: true, closed: false, .. } =
+            &content
+        else {
+            panic!("{content:?}")
+        };
+        assert_eq!(options.len(), 3);
+
+        // Without the flags: the type says it, and results follow a vote.
+        let old = |kind: Value, chosen: bool| json!({"@type": "messagePoll", "poll": {"type": kind,
+            "options": [{"text": {"text": "a"}, "is_chosen": chosen, "is_being_chosen": !chosen}]}});
+        let content = store.parse_content(&old(json!({"@type": "pollTypeRegular", "allow_multiple_answers": true}), true));
+        assert!(matches!(&content, Content::Poll { multiple: true, revoting: true, results: true, .. }));
+        let content = store.parse_content(&old(json!({"@type": "pollTypeQuiz"}), false));
+        let Content::Poll { options, multiple: false, revoting: false, results: false, .. } = &content else {
+            panic!("{content:?}")
+        };
+        assert!(options[0].choosing && !options[0].chosen);
+    }
+
+    #[test]
+    fn demo_poll_answers_come_back_as_results() {
+        let td = crate::td::Td::start_demo().0;
+        let request = |option_ids: Value| {
+            let answer = td.request(json!({"@type": "setPollAnswer", "chat_id": 20, "message_id": 5 * (1 << 20), "option_ids": option_ids}));
+            futures::executor::block_on(answer)
+        };
+        assert!(request(json!([])).is_ok());
+        assert!(request(json!([1])).is_ok());
+        assert!(request(json!([7])).is_err());
+    }
+
+    #[test]
+    fn single_choice_poll_votes_once_and_shows_results() {
+        let mut store = open_poll(poll(json!({}), &[]));
+        assert_eq!(store.find_message(10).unwrap().poll_votable(), Some(false));
+        // Not this chat's message, not an option.
+        assert!(store.poll_tap(6, 10, 1).is_none());
+        assert!(store.poll_tap(5, 10, 3).is_none());
+        assert!(store.poll_tap(5, 10, -1).is_none());
+        assert!(store.poll_submit(5, 10).is_none());
+        assert!(store.poll_retract(5, 10).is_none());
+        assert!(!store.poll_busy(5, 10));
+
+        assert_eq!(
+            store.poll_tap(5, 10, 1),
+            Some(json!({"@type": "setPollAnswer", "chat_id": 5, "message_id": 10, "option_ids": [1]}))
+        );
+        // A second tap while the first is on its way does nothing.
+        assert!(store.poll_busy(5, 10));
+        assert!(store.poll_tap(5, 10, 1).is_none());
+        assert!(store.poll_tap(5, 10, 2).is_none());
+
+        // TDLib reports the vote in flight, then the outcome.
+        let mut sending = poll(json!({}), &[]);
+        sending["poll"]["options"][1]["is_being_chosen"] = json!(true);
+        poll_update(&mut store, sending);
+        store.poll_finished(5, 10, true);
+        assert!(store.find_message(10).unwrap().poll_votable().is_none());
+        assert!(store.poll_tap(5, 10, 2).is_none());
+        assert!(!store.find_message(10).unwrap().poll_retractable());
+
+        let mut voted = poll(json!({"can_see_results": true, "total_voter_count": 4}), &[1]);
+        voted["poll"]["options"][1]["vote_percentage"] = json!(75);
+        poll_update(&mut store, voted);
+        let message = store.find_message(10).unwrap();
+        let Content::Poll { options, voters: 4, results: true, .. } = &message.content else { panic!() };
+        assert!(options[1].chosen && options[1].percent == 75);
+        // Answered: read-only until the vote is taken back.
+        assert!(message.poll_votable().is_none() && message.poll_retractable());
+        assert!(store.poll_tap(5, 10, 2).is_none());
+    }
+
+    #[test]
+    fn multiple_choice_poll_collects_ticks_until_submitted() {
+        let mut store = open_poll(poll(json!({"allows_multiple_answers": true}), &[]));
+        assert!(store.poll_submit(5, 10).is_none());
+        for option in [2, 0, 1, 1] {
+            assert!(store.poll_tap(5, 10, option).is_none());
+        }
+        assert_eq!(store.poll_draft(5, 10), [0, 2]);
+        assert!(!store.poll_busy(5, 10));
+
+        let request = store.poll_submit(5, 10).unwrap();
+        assert_eq!(request, json!({"@type": "setPollAnswer", "chat_id": 5, "message_id": 10, "option_ids": [0, 2]}));
+        // Nothing changes or is sent again while it is on its way.
+        assert!(store.poll_submit(5, 10).is_none());
+        assert!(store.poll_tap(5, 10, 1).is_none());
+        assert_eq!(store.poll_draft(5, 10), [0, 2]);
+
+        // A failed vote can be tried again as it was.
+        store.poll_finished(5, 10, false);
+        assert!(!store.poll_busy(5, 10));
+        assert_eq!(store.poll_submit(5, 10), Some(request));
+        store.poll_finished(5, 10, true);
+        assert!(store.poll_draft(5, 10).is_empty());
+
+        // Unticking everything leaves nothing to submit.
+        store.poll_tap(5, 10, 1);
+        store.poll_tap(5, 10, 1);
+        assert!(store.poll_submit(5, 10).is_none());
+    }
+
+    #[test]
+    fn closed_and_unsent_polls_are_read_only() {
+        let mut store = open_poll(poll(json!({"allows_multiple_answers": true}), &[]));
+        store.poll_tap(5, 10, 0);
+        assert_eq!(store.poll_draft(5, 10), [0]);
+        // Closing drops the ticks along with the chance to vote.
+        poll_update(&mut store, poll(json!({"allows_multiple_answers": true, "is_closed": true}), &[]));
+        assert!(store.poll_draft(5, 10).is_empty());
+        assert!(store.poll_tap(5, 10, 0).is_none());
+        assert!(store.poll_submit(5, 10).is_none());
+        assert!(store.poll_draft(5, 10).is_empty());
+
+        // A closed poll keeps our vote for good.
+        poll_update(&mut store, poll(json!({"is_closed": true}), &[1]));
+        assert!(store.poll_retract(5, 10).is_none());
+        assert!(!store.poll_busy(5, 10));
+
+        let mut pending = store.parse_message(&json!({"id": 11, "chat_id": 5, "content": poll(json!({}), &[]),
+            "sending_state": {"@type": "messageSendingStatePending"}}));
+        assert!(pending.poll_votable().is_none());
+        pending.sending = Sending::Sent;
+        assert_eq!(pending.poll_votable(), Some(false));
+    }
+
+    #[test]
+    fn votes_are_retracted_only_where_allowed() {
+        let mut store = open_poll(poll(json!({"allows_revoting": false}), &[1]));
+        assert!(store.poll_retract(5, 10).is_none());
+
+        poll_update(&mut store, poll(json!({}), &[1]));
+        assert!(store.poll_retract(6, 10).is_none());
+        assert_eq!(
+            store.poll_retract(5, 10),
+            Some(json!({"@type": "setPollAnswer", "chat_id": 5, "message_id": 10, "option_ids": []}))
+        );
+        assert!(store.poll_retract(5, 10).is_none());
+        // Refused: the vote stands and can be retracted again.
+        store.poll_finished(5, 10, false);
+        assert!(store.poll_retract(5, 10).is_some());
+        store.poll_finished(5, 10, true);
+
+        // Taken back: the poll can be answered afresh.
+        poll_update(&mut store, poll(json!({}), &[]));
+        assert!(store.poll_retract(5, 10).is_none());
+        assert!(store.poll_tap(5, 10, 0).is_some());
+    }
+
     #[test]
     fn pin_state_follows_updates() {
         let mut store = store();
@@ -3743,6 +4113,55 @@ mod tests {
         photo["is_secret"] = json!(true);
         apply(&mut store, json!({"@type": "updateMessageContent", "chat_id": 5, "message_id": 10, "new_content": photo}));
         assert!(store.chats[&5].preview_media.is_none());
+    }
+
+    #[test]
+    fn edits_replace_the_text_or_the_caption_where_it_stays() {
+        let mut store = store();
+        let new = json!({"@type": "formattedText", "text": "new"});
+        let empty = json!({"@type": "formattedText", "text": " "});
+        let mut parse = |content: Value| store.parse_message(&json!({"id": 7, "chat_id": 5, "is_outgoing": true, "content": content}));
+
+        let plain = parse(json!({"@type": "messageText", "text": {"text": "old"}}));
+        let request = plain.edit_request(new.clone()).unwrap();
+        assert_eq!((&request["@type"], &request["chat_id"], &request["message_id"]), (&json!("editMessageText"), &json!(5), &json!(7)));
+        assert_eq!(request["input_message_content"]["text"], new);
+        assert!(plain.edit_request(empty.clone()).is_none());
+
+        // A caption keeps its formatting and custom emoji while edited, and
+        // its place above the media when sent back.
+        let photo = json!({"@type": "messagePhoto", "show_caption_above_media": true, "photo": {"sizes": []}, "caption": {
+            "text": "bo ✨", "entities": [
+                entity(0, 2, "textEntityTypeBold"),
+                {"offset": 3, "length": 1, "type": {"@type": "textEntityTypeCustomEmoji", "custom_emoji_id": "44"}},
+            ]}});
+        let above = parse(photo.clone());
+        assert!(above.can_edit_text() && above.caption_above);
+        let source = above.markdown_source();
+        assert_eq!(source.text.as_ref(), "**bo** ✨");
+        assert_eq!(source.custom_emoji, vec![(7..10, 44)]);
+        let request = above.edit_request(new.clone()).unwrap();
+        assert_eq!(request["@type"], "editMessageCaption");
+        assert_eq!((&request["chat_id"], &request["message_id"]), (&json!(5), &json!(7)));
+        assert_eq!(request["caption"], new);
+        assert_eq!(request["show_caption_above_media"], true);
+        // A caption may be removed altogether.
+        assert_eq!(above.edit_request(empty.clone()).unwrap()["caption"], empty);
+
+        let below = parse(json!({"@type": "messageDocument", "document": {}, "caption": {"text": "old"}}));
+        assert_eq!(below.edit_request(new.clone()).unwrap()["show_caption_above_media"], false);
+
+        let sticker = parse(json!({"@type": "messageSticker", "sticker": {}}));
+        assert!(!sticker.can_edit_text() && sticker.edit_request(new).is_none());
+
+        // The place follows later edits made elsewhere.
+        let mut moved = photo;
+        store.apply_new_chat(&json!({"id": 5, "type": {"@type": "chatTypePrivate", "user_id": 5},
+            "last_message": {"chat_id": 5, "id": 10, "is_outgoing": true, "content": moved}}));
+        assert!(store.chats[&5].last.as_ref().unwrap().caption_above);
+        moved["show_caption_above_media"] = json!(false);
+        apply(&mut store, json!({"@type": "updateMessageContent", "chat_id": 5, "message_id": 10, "new_content": moved}));
+        assert!(!store.chats[&5].last.as_ref().unwrap().caption_above);
     }
 
     #[test]

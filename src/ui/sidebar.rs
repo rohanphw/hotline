@@ -1,8 +1,9 @@
 //! Left side: the folder rail, search, and the virtualized chat list.
 
+use crate::theme::px;
 use gpui::{
     AnyElement, Context, Div, ElementId, Focusable, FontWeight, MouseButton, MouseDownEvent, Rgba,
-    ObjectFit, SharedString, Window, div, img, prelude::*, px, uniform_list,
+    ObjectFit, SharedString, Window, div, img, prelude::*, uniform_list,
 };
 
 use super::{Hotline, Menu, MenuTarget, auth::drag_strip, motion, native_menu, widgets::*};

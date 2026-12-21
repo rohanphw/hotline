@@ -7,12 +7,14 @@ mod overlay;
 
 use std::{collections::HashMap, ops::Range, time::Duration};
 
-use gpui::{AnyWindowHandle, App, AppContext, Context, Entity, Focusable, ListOffset, ScrollHandle, SharedString, Subscription, Window, px};
+use crate::theme::px;
+use gpui::{AnyWindowHandle, App, AppContext, Context, Entity, Focusable, ListOffset, ScrollHandle, SharedString, Subscription, Window};
 use serde_json::{Value, json};
 
 use logic::TgLink;
 pub(super) use logic::{BottomBar, Gone};
 pub(super) use overlay::dialog_row;
+pub(super) const FIND_HEIGHT: f32 = 42.;
 
 use super::Hotline;
 use crate::{
@@ -20,10 +22,23 @@ use crate::{
     store::{Chat, ChatKind, ListKey, Membership, Message, Origin, Sender, Sending, Thread, preview_text},
 };
 
-/// One pinned message, as the bar under the header shows it.
+#[derive(Default)]
+struct SearchResults {
+    query: String,
+    ids: Vec<i64>,
+    current: usize,
+    total: usize,
+    next: i64,
+    loading: bool,
+    failed: bool,
+}
+
+/// A message summary for the pinned bar and pin list.
 pub(super) struct Pin {
     pub id: i64,
     pub text: SharedString,
+    pub sender: SharedString,
+    pub date: i64,
 }
 
 pub(super) struct MentionItem {
@@ -103,6 +118,10 @@ pub(super) struct Props {
     pub delete_all: bool,
 }
 
+/// Names picked from the member list for a text not sent yet, and that text.
+#[derive(Default)]
+pub(super) struct PickedMentions(Vec<logic::PendingMention>, String);
+
 pub struct State {
     window: AnyWindowHandle,
     /// Chat the per-chat state below belongs to.
@@ -112,6 +131,17 @@ pub struct State {
     pub(super) pinned: Vec<Pin>,
     pub(super) pinned_ix: usize,
     pinned_seq: u64,
+    /// How many messages are pinned, loaded or not.
+    pinned_total: usize,
+    /// Where the next page of pins starts; 0 once all are loaded.
+    pub(super) pinned_next: i64,
+    pub(super) pinned_more_busy: bool,
+    /// The list of all pinned messages is open.
+    pub(super) pins_open: bool,
+    find_input: Entity<TextInput>,
+    find_results: Option<SearchResults>,
+    find_seq: u64,
+    pub(super) pins_scroll: ScrollHandle,
     /// (Chat, topic) -> newest pinned message when the user hid the bar.
     pinned_hidden: HashMap<logic::PinPlace, i64>,
 
@@ -161,6 +191,17 @@ pub struct State {
 
 impl State {
     pub fn new(window: &mut Window, cx: &mut Context<Hotline>) -> Self {
+        let find_input = cx.new(|cx| TextInput::new(cx, "Search messages"));
+        let find_sub = cx.subscribe_in(&find_input, window, |this, _, event, window, cx| {
+            if this.convo.find_results.is_some() {
+                match event {
+                    InputEvent::Changed => this.find_messages(0, cx),
+                    InputEvent::Submit => this.step_find(true, cx),
+                    InputEvent::Escape => this.close_find(window, cx),
+                    InputEvent::UpWhenEmpty => {}
+                }
+            }
+        });
         let forward_search = cx.new(|cx| TextInput::new(cx, "Search chats"));
         let subscription = cx.subscribe_in(&forward_search, window, |this, _, event, window, cx| match event {
             InputEvent::Changed => this.forward_search_changed(cx),
@@ -180,6 +221,14 @@ impl State {
             pinned: Vec::new(),
             pinned_ix: 0,
             pinned_seq: 0,
+            pinned_total: 0,
+            pinned_next: 0,
+            pinned_more_busy: false,
+            pins_open: false,
+            find_input,
+            find_results: None,
+            find_seq: 0,
+            pins_scroll: ScrollHandle::new(),
             pinned_hidden: HashMap::new(),
             admins: HashMap::new(),
             pending_jump: None,
@@ -205,7 +254,7 @@ impl State {
             deleting_chat: None,
             opened_seq: 0,
             pinned_reload: None,
-            _subscriptions: vec![subscription],
+            _subscriptions: vec![subscription, find_sub],
         }
     }
 
@@ -215,6 +264,9 @@ impl State {
         self.pinned.clear();
         self.pinned_ix = 0;
         self.pinned_seq += 1;
+        self.forget_pinned_pages();
+        self.pins_open = false;
+        self.find_results = None;
         self.pinned_hidden.clear();
         self.admins.clear();
         self.pending_jump = None;
@@ -236,6 +288,13 @@ impl State {
         self.deleting_chat = None;
         self.opened_seq += 1;
         self.pinned_reload = None;
+    }
+
+    /// The pins are gone or about to be fetched afresh: so is their paging.
+    fn forget_pinned_pages(&mut self) {
+        self.pinned_total = 0;
+        self.pinned_next = 0;
+        self.pinned_more_busy = false;
     }
 }
 
@@ -297,6 +356,8 @@ impl Hotline {
                     let before = self.convo.pinned.len();
                     self.convo.pinned.retain(|p| !deleted.contains(&p.id));
                     if self.convo.pinned.len() != before {
+                        let gone = before - self.convo.pinned.len();
+                        self.convo.pinned_total = self.convo.pinned_total.saturating_sub(gone);
                         self.convo.pinned_ix = self.convo.pinned_ix.min(self.convo.pinned.len().saturating_sub(1));
                         cx.notify();
                     }
@@ -321,7 +382,7 @@ impl Hotline {
 
     /// Escape: close whatever this area has open. True if something closed.
     pub(super) fn convo_dismiss(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.convo.delete.take().is_some() || self.convo.invite.take().is_some() {
+        if self.convo.delete.take().is_some() || self.convo.invite.take().is_some() || std::mem::take(&mut self.convo.pins_open) {
             cx.notify();
             return true;
         }
@@ -361,7 +422,7 @@ impl Hotline {
 
     /// Whether the conversation on screen has pinned messages of its own: a
     /// chat's history or one forum topic, but not a comment thread.
-    fn pins_here(&self) -> bool {
+    pub(super) fn pins_here(&self) -> bool {
         self.shows_whole_chat() || self.shown_topic().is_some()
     }
 
@@ -377,6 +438,9 @@ impl Hotline {
         convo.pinned.clear();
         convo.pinned_ix = 0;
         convo.pinned_seq += 1;
+        convo.forget_pinned_pages();
+        convo.pins_open = false;
+        convo.find_results = None;
         convo.admins.clear();
         convo.mention = None;
         convo.mention_seq += 1;
@@ -448,7 +512,7 @@ impl Hotline {
 
     /// Whether one of this area's dialogs covers the window.
     pub(super) fn convo_overlay_open(&self) -> bool {
-        self.convo.delete.is_some() || self.convo.invite.is_some() || self.convo.forward.is_some()
+        self.convo.delete.is_some() || self.convo.invite.is_some() || self.convo.forward.is_some() || self.convo.pins_open
     }
 
     // -- membership ---------------------------------------------------------
@@ -649,41 +713,224 @@ impl Hotline {
 
     // -- pinned messages ----------------------------------------------------
 
-    fn load_pinned(&mut self, cx: &mut Context<Self>) {
-        let chat_id = self.convo.chat_id;
-        self.convo.pinned_seq += 1;
-        let seq = self.convo.pinned_seq;
+    fn message_summaries(&mut self, found: &Value) -> Vec<Pin> {
+        let me = Sender::User(self.store.me);
+        let mut page: Vec<Pin> = Vec::new();
+        for message in found["messages"].as_array().into_iter().flatten().filter(|m| m.is_object()) {
+            let message = self.store.parse_message(message);
+            let sender = if message.sender == me { "You".into() } else { self.store.sender_name(message.sender) };
+            page.push(Pin { id: message.id, text: preview_text(&message.content), sender, date: message.date });
+        }
+        page
+    }
+
+    pub(super) fn find_open(&self) -> bool {
+        self.convo.find_results.is_some()
+    }
+
+    pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pins_here() || self.navigation_blocked() || self.settings.open {
+            return;
+        }
+        let input = self.convo.find_input.clone();
+        if self.convo.find_results.is_none() {
+            self.convo.find_seq += 1;
+            input.update(cx, |field, cx| field.clear(cx));
+            self.convo.find_results = Some(SearchResults::default());
+        }
+        window.focus(&input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    pub(super) fn clear_find(&mut self) {
+        if self.convo.find_results.take().is_some() {
+            self.convo.find_seq += 1;
+            self.convo.jump_seq += 1;
+        }
+    }
+
+    pub(super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_find();
+        if self.convo.find_input.focus_handle(cx).is_focused(window) {
+            self.focus_composer(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn find_query(&self) -> Option<&str> {
+        self.convo.find_results.as_ref().map(|r| r.query.as_str()).filter(|q| !q.is_empty())
+    }
+
+    pub(super) fn current_match(&self) -> Option<i64> {
+        let r = self.convo.find_results.as_ref()?;
+        r.ids.get(r.current).copied()
+    }
+
+    fn step_find(&mut self, older: bool, cx: &mut Context<Self>) {
+        let Some(r) = &mut self.convo.find_results else { return };
+        if r.loading { return; }
+        if r.failed {
+            let from = r.next;
+            self.find_messages(from, cx);
+            return;
+        }
+        let Some(index) = logic::search_step(r.current, r.ids.len(), r.next != 0, older) else { return };
+        if let Some(&id) = r.ids.get(index) {
+            r.current = index;
+            self.jump_in_open(id, cx);
+        } else {
+            let from = r.next;
+            self.find_messages(from, cx);
+        }
+        cx.notify();
+    }
+
+    fn find_messages(&mut self, from: i64, cx: &mut Context<Self>) {
+        let query = self.convo.find_input.read(cx).text().trim().to_owned();
+        let Some(results) = &mut self.convo.find_results else { return };
+        if from == 0 {
+            *results = SearchResults { query: query.clone(), ..Default::default() };
+            self.convo.jump_seq += 1;
+        }
+        self.convo.find_seq += 1;
+        let seq = self.convo.find_seq;
+        results.loading = !query.is_empty();
+        results.failed = false;
+        cx.notify();
+        if query.is_empty() {
+            return;
+        }
+        let request = logic::history_search(self.convo.chat_id, self.shown_topic(), &query, from);
+        cx.spawn(async move |this, cx| {
+            if from == 0 {
+                cx.background_executor().timer(Duration::from_millis(220)).await;
+            }
+            let Ok(Some(response)) = this.update(cx, |this, _| {
+                (this.convo.find_seq == seq && this.convo.find_results.is_some())
+                    .then(|| this.store.td.request(request))
+            }) else { return };
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                if this.convo.find_seq != seq || this.convo.find_results.is_none() {
+                    return;
+                }
+                let Some(results) = &mut this.convo.find_results else { return };
+                results.loading = false;
+                match result {
+                    Ok(found) => {
+                        let before = results.ids.len();
+                        let ids = found["messages"].as_array().into_iter().flatten()
+                            .map(|message| int(&message["id"])).filter(|id| *id != 0);
+                        logic::merge_pinned(&mut results.ids, ids, |id| *id);
+                        results.next = if before == results.ids.len() { 0 } else { int(&found["next_from_message_id"]) };
+                        results.total = if results.next == 0 { results.ids.len() } else {
+                            logic::pinned_total(int(&found["total_count"]), results.ids.len())
+                        };
+                        results.current = if before < results.ids.len() { before } else { 0 };
+                        if let Some(&id) = results.ids.get(results.current) {
+                            this.jump_in_open(id, cx);
+                        }
+                    }
+                    Err(_) => results.failed = true,
+                }
+                cx.notify();
+            }).ok();
+        }).detach();
+    }
+
+    /// A page of the pinned messages on screen, from `from` towards older
+    /// ones (0 starts at the newest).
+    fn pinned_request(&self, from: i64) -> Value {
         let mut request = json!({
-            "@type": "searchChatMessages", "chat_id": chat_id, "query": "", "from_message_id": 0,
+            "@type": "searchChatMessages", "chat_id": self.convo.chat_id, "query": "", "from_message_id": from,
             "offset": 0, "limit": 50, "filter": {"@type": "searchMessagesFilterPinned"},
         });
         // In a forum topic, only what is pinned in that topic.
         if let Some(topic) = self.shown_topic() {
             request["topic_id"] = logic::thread_topic(0, topic);
         }
-        let response = self.store.td.request(request);
+        request
+    }
+
+    /// Take in a page of pinned messages: the first one (`fresh`) replaces
+    /// what was known, a later one adds to it. The pin on show stays on show.
+    fn take_pinned(&mut self, fresh: bool, found: &Value) {
+        let shown = self.convo.pinned.get(self.convo.pinned_ix).map(|p| p.id);
+        let mut pins = if fresh { Vec::new() } else { std::mem::take(&mut self.convo.pinned) };
+        let before = pins.len();
+        let page = self.message_summaries(found);
+        logic::merge_pinned(&mut pins, page, |p| p.id);
+        // A page that brought nothing new is the last one, whatever it says.
+        self.convo.pinned_next = if pins.len() == before { 0 } else { int(&found["next_from_message_id"]) };
+        self.convo.pinned_total = logic::pinned_total(int(&found["total_count"]), pins.len());
+        let ids: Vec<i64> = pins.iter().map(|p| p.id).collect();
+        self.convo.pinned_ix = logic::keep_pinned(shown, &ids);
+        self.convo.pinned = pins;
+    }
+
+    fn load_pinned(&mut self, cx: &mut Context<Self>) {
+        let chat_id = self.convo.chat_id;
+        self.convo.pinned_seq += 1;
+        // A page still on its way belongs to the list this one replaces.
+        self.convo.pinned_more_busy = false;
+        let seq = self.convo.pinned_seq;
+        let response = self.store.td.request(self.pinned_request(0));
         cx.spawn(async move |this, cx| {
             let Ok(found) = response.await else { return };
             this.update(cx, |this, cx| {
                 if this.convo.pinned_seq != seq || this.convo.chat_id != chat_id {
                     return;
                 }
-                let shown = this.convo.pinned.get(this.convo.pinned_ix).map(|p| p.id);
-                let mut pins: Vec<Pin> = Vec::new();
-                for message in found["messages"].as_array().into_iter().flatten().filter(|m| m.is_object()) {
-                    let message = this.store.parse_message(message);
-                    pins.push(Pin { id: message.id, text: preview_text(&message.content) });
-                }
-                pins.sort_by(|a, b| b.id.cmp(&a.id));
-                pins.dedup_by_key(|p| p.id);
-                let ids: Vec<i64> = pins.iter().map(|p| p.id).collect();
-                this.convo.pinned_ix = logic::keep_pinned(shown, &ids);
-                this.convo.pinned = pins;
+                this.take_pinned(true, &found);
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Fetch the pins after the ones loaded so far, if there are more.
+    pub(super) fn load_more_pinned(&mut self, cx: &mut Context<Self>) {
+        let from = self.convo.pinned_next;
+        if from == 0 || self.convo.pinned_more_busy || !self.pins_here() {
+            return;
+        }
+        self.convo.pinned_more_busy = true;
+        let (chat_id, seq) = (self.convo.chat_id, self.convo.pinned_seq);
+        let response = self.store.td.request(self.pinned_request(from));
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                // The pins were fetched afresh meanwhile, or another chat is open.
+                if this.convo.pinned_seq != seq || this.convo.chat_id != chat_id {
+                    return;
+                }
+                this.convo.pinned_more_busy = false;
+                match result {
+                    Ok(found) => this.take_pinned(false, &found),
+                    Err(error) => this.show_notice(error.to_string(), cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// How many messages are pinned here, loaded or not.
+    pub(super) fn pinned_count(&self) -> usize {
+        self.convo.pinned_total.max(self.convo.pinned.len())
+    }
+
+    /// Whether the header has room for the pinned preview; otherwise it is a
+    /// bar of its own under the header.
+    pub(super) fn pin_inline(&self, window: &Window) -> bool {
+        let width = window.viewport_size().width;
+        // The info panel beside the conversation takes its share.
+        let side = !self.settings.open && (self.manage.open.is_some() || self.info.open.is_some());
+        let roomy = width >= px(crate::theme::THREE_COLUMN_MIN);
+        logic::pin_inline(logic::conversation_width(f32::from(width) / crate::theme::scale(), side && roomy))
     }
 
     /// The chat and topic whose pins the bar shows.
@@ -708,7 +955,36 @@ impl Hotline {
         let Some((pin, ix, count)) = self.shown_pin() else { return };
         let id = pin.id;
         self.convo.pinned_ix = logic::next_pinned(ix, count);
+        // Nearly through the loaded ones: have the older ones ready.
+        if ix + 2 >= count {
+            self.load_more_pinned(cx);
+        }
         self.jump_to_message(self.convo.chat_id, id, cx);
+    }
+
+    /// The list of every pinned message, from the button beside the preview.
+    pub(super) fn open_pins(&mut self, cx: &mut Context<Self>) {
+        if self.shown_pin().is_none() {
+            return;
+        }
+        self.convo.pins_open = true;
+        self.convo.pins_scroll = ScrollHandle::new();
+        cx.notify();
+    }
+
+    pub(super) fn close_pins(&mut self, cx: &mut Context<Self>) {
+        self.convo.pins_open = false;
+        cx.notify();
+    }
+
+    /// A row of that list was picked: show the message, and it in the preview.
+    pub(super) fn pins_jump(&mut self, message_id: i64, cx: &mut Context<Self>) {
+        self.convo.pins_open = false;
+        if let Some(ix) = self.convo.pinned.iter().position(|p| p.id == message_id) {
+            self.convo.pinned_ix = ix;
+        }
+        self.jump_to_message(self.convo.chat_id, message_id, cx);
+        cx.notify();
     }
 
     /// Hide the bar until something newer is pinned.
@@ -722,7 +998,13 @@ impl Hotline {
 
     pub(super) fn unpin_shown(&mut self, cx: &mut Context<Self>) {
         let Some((pin, ..)) = self.shown_pin() else { return };
-        let request = json!({"@type": "unpinChatMessage", "chat_id": self.convo.chat_id, "message_id": pin.id});
+        let id = pin.id;
+        self.unpin_message(id, cx);
+    }
+
+    /// Unpin one of the pinned messages on screen.
+    pub(super) fn unpin_message(&mut self, message_id: i64, cx: &mut Context<Self>) {
+        let request = json!({"@type": "unpinChatMessage", "chat_id": self.convo.chat_id, "message_id": message_id});
         self.request_logged(request, cx);
     }
 
@@ -773,6 +1055,7 @@ impl Hotline {
     /// Jump within the conversation on screen (a chat or a comment thread).
     pub(super) fn jump_in_open(&mut self, message_id: i64, cx: &mut Context<Self>) {
         let Some(open) = &self.store.open else { return };
+        self.convo.jump_seq += 1;
         if let Some(ix) = open.index_of(message_id) {
             self.reveal(ix, message_id, false, cx);
             return;
@@ -785,7 +1068,6 @@ impl Hotline {
                 "offset": -25, "limit": 50, "only_local": false,
             }),
         };
-        self.convo.jump_seq += 1;
         let seq = self.convo.jump_seq;
         cx.spawn(async move |this, cx| {
             // TDLib may answer the first request with only what it has
@@ -1126,6 +1408,31 @@ impl Hotline {
         logic::merge_mentions(formatted, &self.convo.mention_text, &mentions)
     }
 
+    /// The same for an edit, which keeps the picked names: an edit Telegram
+    /// refuses stays in the composer to be sent again.
+    pub(super) fn convo_edited_text(&mut self, formatted: Value) -> Value {
+        self.convo.mention = None;
+        self.convo.mention_seq += 1;
+        logic::merge_mentions(formatted, &self.convo.mention_text, &self.convo.text_mentions)
+    }
+
+    /// Take the names picked in the composer's text out with it, so they can
+    /// come back when that text does.
+    pub(super) fn convo_take_mentions(&mut self) -> PickedMentions {
+        self.convo.mention = None;
+        self.convo.mention_seq += 1;
+        PickedMentions(std::mem::take(&mut self.convo.text_mentions), self.convo.mention_text.clone())
+    }
+
+    /// Put back names taken with `convo_take_mentions`, along with the text
+    /// they sit in, which the composer holds again.
+    pub(super) fn convo_restore_mentions(&mut self, picked: PickedMentions) {
+        self.convo.mention = None;
+        self.convo.mention_seq += 1;
+        self.convo.text_mentions = picked.0;
+        self.convo.mention_text = picked.1;
+    }
+
     /// Route a message being sent into the comment thread or forum topic on
     /// screen.
     pub(super) fn convo_decorate_send(&self, request: &mut Value) {
@@ -1398,7 +1705,7 @@ impl Hotline {
         let private = chat.is_some_and(|c| c.user_id().is_some());
         let basic = chat.is_some_and(|c| matches!(c.kind, ChatKind::BasicGroup { .. }));
         Props {
-            edit: sent && message.outgoing && message.is_text() && !chat.is_some_and(|c| c.is_channel()),
+            edit: sent && message.outgoing && message.can_edit_text() && !chat.is_some_and(|c| c.is_channel()),
             pin: sent && !message.is_service() && chat.is_some_and(|c| self.can_pin_here(c)),
             forward: sent && open && !message.is_service(),
             copy: open,
@@ -1418,6 +1725,20 @@ impl Hotline {
         self.secret_props(message.chat_id, props)
     }
 
+    /// Telegram's answer to `getMessageProperties`, as what a message allows.
+    pub(super) fn props_from(&self, found: &Value, message: &Message) -> Props {
+        let flag = |name: &str| found[name].as_bool().unwrap_or(false);
+        Props {
+            edit: flag("can_be_edited") && message.can_edit_text(),
+            pin: flag("can_be_pinned") && self.pins_here(),
+            forward: flag("can_be_forwarded"),
+            copy: flag("can_be_copied"),
+            reply: flag("can_be_replied"),
+            delete_self: flag("can_be_deleted_only_for_self"),
+            delete_all: flag("can_be_deleted_for_all_users"),
+        }
+    }
+
     /// Ask Telegram what the message under the context menu allows.
     pub(super) fn fetch_props(&mut self, message_id: i64, cx: &mut Context<Self>) {
         self.convo.props = None;
@@ -1432,16 +1753,7 @@ impl Hotline {
             this.update(cx, |this, cx| {
                 if !this.store.window_is(chat, epoch) { return; }
                 let Some(message) = this.store.find_message(message_id) else { return };
-                let flag = |name: &str| found[name].as_bool().unwrap_or(false);
-                let props = Props {
-                    edit: flag("can_be_edited") && message.is_text(),
-                    pin: flag("can_be_pinned") && this.pins_here(),
-                    forward: flag("can_be_forwarded"),
-                    copy: flag("can_be_copied"),
-                    reply: flag("can_be_replied"),
-                    delete_self: flag("can_be_deleted_only_for_self"),
-                    delete_all: flag("can_be_deleted_for_all_users"),
-                };
+                let props = this.props_from(&found, message);
                 this.convo.props = Some((message_id, props));
                 if this.menu.is_some() {
                     cx.notify();

@@ -128,7 +128,7 @@ impl Hotline {
             self.close_settings(cx);
         }
         let covered = (self.manage.open.is_some() || self.info.open.is_some())
-            && window.viewport_size().width < gpui::px(theme::THREE_COLUMN_MIN);
+            && window.viewport_size().width < crate::theme::px(theme::THREE_COLUMN_MIN);
         if !covered && self.store.open.as_ref().is_some_and(|o| o.topic_list) {
             self.topics_focus(window, cx);
         } else if !covered
@@ -182,7 +182,7 @@ impl Hotline {
         };
         if let Some(id) = selected {
             self.menu = Some(Menu {
-                position: gpui::point(gpui::px(theme::RAIL_WIDTH), gpui::px(96.)),
+                position: gpui::point(crate::theme::px(theme::RAIL_WIDTH), crate::theme::px(96.)),
                 target: MenuTarget::Chat(id),
             });
             cx.notify();

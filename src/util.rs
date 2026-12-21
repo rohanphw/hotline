@@ -45,10 +45,26 @@ pub fn same_day(a: i64, b: i64) -> bool {
     local(a).day_number == local(b).day_number
 }
 
-/// "14:05"
+thread_local! {
+    static TWELVE_HOUR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn set_twelve_hour(enabled: bool) {
+    TWELVE_HOUR.set(enabled);
+}
+
+fn time_of_day(t: Local) -> String {
+    if TWELVE_HOUR.get() {
+        let hour = (t.hour + 11) % 12 + 1;
+        let period = if t.hour < 12 { "AM" } else { "PM" };
+        format!("{hour}:{:02} {period}", t.minute)
+    } else {
+        format!("{:02}:{:02}", t.hour, t.minute)
+    }
+}
+
 pub fn clock(timestamp: i64) -> String {
-    let t = local(timestamp);
-    format!("{:02}:{:02}", t.hour, t.minute)
+    time_of_day(local(timestamp))
 }
 
 /// Compact time for the chat list: "14:05", "Mon", "12 Dec", "12.12.24".
@@ -60,7 +76,7 @@ pub fn list_time(timestamp: i64) -> String {
     let today = local(now());
     let age = today.day_number - t.day_number;
     if age <= 0 {
-        format!("{:02}:{:02}", t.hour, t.minute)
+        time_of_day(t)
     } else if age < 7 {
         WEEKDAYS[t.weekday as usize % 7].to_string()
     } else if t.year == today.year {
@@ -72,7 +88,7 @@ pub fn list_time(timestamp: i64) -> String {
 
 pub fn full_timestamp(timestamp: i64) -> String {
     let t = local(timestamp);
-    format!("{} {}, {} at {:02}:{:02}", MONTHS[t.month as usize - 1], t.day, t.year, t.hour, t.minute)
+    format!("{} {}, {} at {}", MONTHS[t.month as usize - 1], t.day, t.year, time_of_day(t))
 }
 
 /// Date separator in the message list: "Today", "Yesterday", "December 12".
@@ -195,6 +211,21 @@ pub fn extension(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clock_switches_at_midnight_and_noon_without_changing_durations() {
+        let mut t = local(0);
+        t.minute = 5;
+        for (hour, full, short) in [(0, "00:05", "12:05 AM"), (9, "09:05", "9:05 AM"),
+                                   (12, "12:05", "12:05 PM"), (23, "23:05", "11:05 PM")] {
+            t.hour = hour;
+            set_twelve_hour(true);
+            assert_eq!(time_of_day(t), short);
+            assert_eq!(duration(65), "1:05");
+            set_twelve_hour(false);
+            assert_eq!(time_of_day(t), full);
+        }
+    }
+
     use super::*;
 
     #[test]

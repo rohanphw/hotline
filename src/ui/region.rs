@@ -12,9 +12,10 @@
 //! Every region observes the root, so any `cx.notify()` on [`Hotline`] (a
 //! TDLib update, a click, a timer) still redraws all of them, exactly as before.
 
+use crate::theme::px;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, Render, StyleRefinement, Styled,
-    Subscription, WeakEntity, Window, div, px,
+    Subscription, WeakEntity, Window, div,
 };
 
 use super::{Hotline, widgets};

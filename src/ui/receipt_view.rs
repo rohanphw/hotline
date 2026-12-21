@@ -10,7 +10,8 @@ use crate::{
     store::{ReactionKind, Sender},
     theme, util,
 };
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, div, prelude::*, px};
+use crate::theme::px;
+use gpui::{AnyElement, Context, Div, FontWeight, SharedString, div, prelude::*};
 
 fn timestamp(date: i64) -> String {
     if date <= 0 {

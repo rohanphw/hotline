@@ -512,7 +512,7 @@ impl Hotline {
             return;
         }
         self.info_push(Screen::Chat(chat_id), cx);
-        if window.viewport_size().width >= gpui::px(theme::THREE_COLUMN_MIN) {
+        if window.viewport_size().width >= crate::theme::px(theme::THREE_COLUMN_MIN) {
             self.select_chat(chat_id, window, cx);
         }
     }
@@ -657,7 +657,7 @@ impl Hotline {
             return;
         }
         // In a narrow window the panel covers the conversation: get out of the way.
-        if window.viewport_size().width < gpui::px(theme::THREE_COLUMN_MIN) {
+        if window.viewport_size().width < crate::theme::px(theme::THREE_COLUMN_MIN) {
             self.close_info(cx);
         } else if let (Some(Screen::User { user_id, chat: None, .. }), Some(ChatKind::Private { user_id: with })) =
             (self.info.screen(), self.store.chats.get(&chat_id).map(|c| c.kind))

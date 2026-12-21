@@ -1,49 +1,53 @@
-# Hotline 0.3.4
+# Hotline 0.3.5
 
-See who read or reacted to a message, recognize photos in the chat list
-and choose when Hotline installs an update.
+Find a message without leaving the conversation, paste screenshots into an
+album, and edit an earlier message without losing the reply you were writing.
 
-## Message Info
+## Search and pinned messages
 
-Right-click a message you sent and choose **Message Info**. On macOS 14.4
-and later, the menu also shows a summary before you open the details.
+- Press **⌘F** or click the magnifying glass to search the current chat or
+  forum topic. A compact bar below the header shows the match count, and
+  matching text is highlighted in messages and captions.
+- Press **Enter** for older results and **Shift+Enter** for newer ones.
+  **Escape** closes search. You can keep scrolling and writing while it’s open.
+- The redesigned chat header groups chat details, pinned messages and actions.
+  When there’s more than one pin, click the list-and-pin button to browse all
+  pins and jump to a message.
 
-- **Private chats** show whether the message was read and the time it was
-  opened when Telegram shares it.
-- **Groups** show who read the message and when, where available. Forum
-  topics use their own read markers. Channel posts show view counts.
-- **Reactions** show names, emoji and timestamps when available. Choose
-  **Show more reactions** to load the next page.
+## Albums and attachments
 
-Telegram limits reader and reaction lists by chat, message age and privacy
-settings. A sent message has reached Telegram. [Telegram does not report
-delivery to individual devices](https://telegram.org/faq#q-what-do-the-check-marks-mean).
+- Paste a screenshot or copied Finder files with **⌘V**. Paste again in the
+  caption field to add more attachments while keeping your text.
+- Group photos and videos into albums of up to ten items, send them separately,
+  or choose **Send as files** to share the originals.
+- Supported videos, GIFs and audio now arrive as playable media. PDFs, JSON
+  and other documents stay files. If Telegram rejects part of a batch, the
+  preview keeps the rejected items so you can retry them separately.
+- Albums appear as a single grid. Standalone photos and videos lose the blue
+  outline. Pinch or double-click a photo to zoom, pan while enlarged, and
+  swipe between album items when the photo is fitted to the window.
 
-## Attachment previews
+## Writing, polls and notifications
 
-A small thumbnail now appears beside the caption in the chat list. A photo
-you send in a private chat gets up to two lines of caption without the
-extra “You” line or “Photo,” prefix.
+- Edit or remove a media caption. Finishing or cancelling an edit restores
+  your draft and reply. If an edit fails, the attempted changes stay in the
+  composer.
+- Use **⌘Z** to undo and **⇧⌘Z** to redo typing.
+- Vote in single- and multiple-choice polls, and retract a vote when the
+  poll allows it.
+- Muting or unmuting a chat preserves its custom notification sound,
+  preview and mention settings.
 
-Previews also support videos, GIFs, video notes, stickers and documents
-with thumbnails. Secret chats and spoiler media keep their images hidden
-in the chat list.
+## Display preferences
 
-## You decide when to update
+Use **⌘+** and **⌘−** to resize the interface, or **⌘0** to reset it.
+For AM/PM timestamps, turn on **Settings → General → Use 12-hour time**.
+Both preferences survive a restart.
 
-Starting with 0.3.4, automatic checks run shortly after launch and every
-30 minutes while Hotline is running. If a check is overdue when you return,
-Hotline catches up. A new version appears in a notification inside the app.
+## Install 0.3.5
 
-- **Update** downloads and verifies the offered version, then installs it
-  and restarts Hotline. Finish any active call before updating.
-- **Later** hides that version’s notification for the rest of the session.
-  You can still install it from **Settings → General**.
+Requires macOS 12 or later on Apple silicon. Choose **Update** when Hotline
+prompts you, or use **Settings → General → Check for updates**. To install
+manually, quit Hotline, open `Hotline-0.3.5.dmg` and drag Hotline into Applications.
 
-## Install 0.3.4
-
-Requires macOS 12 or later on Apple silicon. Use **Settings → General →
-Check for updates** in your current version. To install manually, quit
-Hotline, open `Hotline-0.3.4.dmg` and drag Hotline into Applications.
-
-[Full changelog from 0.3.3](https://github.com/rohanphw/hotline/compare/v0.3.3...v0.3.4)
+[Full changelog from 0.3.4](https://github.com/rohanphw/hotline/compare/v0.3.4...v0.3.5)

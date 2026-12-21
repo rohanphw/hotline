@@ -2,9 +2,10 @@
 
 use std::{ops::Range, path::PathBuf};
 
+use crate::theme::px;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, ElementId, Focusable, FontWeight, KeyDownEvent, ObjectFit, Rgba,
-    SharedString, Stateful, Window, deferred, div, img, prelude::*, px, uniform_list,
+    SharedString, Stateful, Window, deferred, div, img, prelude::*, uniform_list,
 };
 
 use super::{Check, Field, Link, Page, PhotoFor, Row, model};

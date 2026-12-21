@@ -1,7 +1,8 @@
 //! Private bot commands and TDLib's active chat reply keyboard.
 use std::collections::HashMap;
 
-use gpui::{AnyElement, Context, Div, SharedString, Stateful, div, prelude::*, px};
+use crate::theme::px;
+use gpui::{AnyElement, Context, Div, SharedString, Stateful, div, prelude::*};
 use serde_json::{Value, json};
 
 use super::{Hotline, convo::BottomBar, inline::https_url, widgets::*};

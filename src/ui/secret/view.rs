@@ -1,9 +1,10 @@
 //! Drawing for secret chats: the bars that replace the composer, the timer in
 //! the header, the rows of the info panel, and the key and timer sheets.
 
+use crate::theme::px;
 use gpui::{
     AnyElement, Context, Div, ElementId, FontWeight, MouseButton, MouseDownEvent, Rgba, SharedString, Stateful, div,
-    prelude::*, px,
+    prelude::*,
 };
 
 use super::{

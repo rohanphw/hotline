@@ -110,6 +110,7 @@ enum Confirm {
 enum Toggle {
     AutoUpdate,
     ReduceMotion,
+    TwelveHour,
     Banners,
     DockBadge,
     DockBounce,
@@ -536,6 +537,7 @@ impl Hotline {
         let scope = |ix: usize| self.settings.scopes.get(ix).and_then(|s| s.data.as_ref());
         Some(match toggle {
             Toggle::AutoUpdate => self.prefs.auto_update,
+            Toggle::TwelveHour => self.prefs.twelve_hour,
             Toggle::ReduceMotion => self.prefs.reduce_motion,
             Toggle::Banners => self.prefs.banners,
             Toggle::DockBadge => self.prefs.dock_badge,
@@ -554,6 +556,10 @@ impl Hotline {
         self.settings.toggled = Some((toggle, self.settings.toggle_seq));
         match toggle {
             Toggle::AutoUpdate => self.prefs.auto_update = value,
+            Toggle::TwelveHour => {
+                self.prefs.twelve_hour = value;
+                crate::util::set_twelve_hour(value);
+            }
             Toggle::ReduceMotion => {
                 self.prefs.reduce_motion = value;
                 motion::set_reduced(value);

@@ -1,7 +1,8 @@
 //! Local UI lock. TDLib stays connected, but no chat or settings views are
 //! mounted while locked. Only macOS evaluates the user's credentials.
 use super::*;
-use gpui::{AnyElement, FontWeight, px};
+use crate::theme::px;
+use gpui::{AnyElement, FontWeight};
 use std::{fs, io, path::Path, time::SystemTime};
 
 pub(super) const DELAYS: &[(u64, &str)] = &[(1, "1 minute"), (5, "5 minutes"), (15, "15 minutes"), (60, "1 hour"), (0, "Never")];

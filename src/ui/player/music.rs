@@ -4,7 +4,8 @@
 
 use std::path::PathBuf;
 
-use gpui::{AnyElement, Context, ElementId, FontWeight, ObjectFit, Rgba, SharedString, div, img, prelude::*, px};
+use crate::theme::px;
+use gpui::{AnyElement, Context, ElementId, FontWeight, ObjectFit, Rgba, SharedString, div, img, prelude::*};
 use serde_json::{Value, json};
 
 use super::{

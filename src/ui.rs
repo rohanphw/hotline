@@ -64,7 +64,7 @@ use crate::{
 
 actions!(
     hotline,
-    [Quit, LockApp, FocusSearch, NextChat, PreviousChat, Dismiss, HideApp, Minimize, LogOut, OpenSettings, CheckForUpdates, NewChat, ChatInfo, FocusChats, FocusComposer, NextFolder, PreviousFolder, ChatMenu]
+    [FindMessages, ZoomIn, ZoomOut, ResetZoom, Quit, LockApp, FocusSearch, NextChat, PreviousChat, Dismiss, HideApp, Minimize, LogOut, OpenSettings, CheckForUpdates, NewChat, ChatInfo, FocusChats, FocusComposer, NextFolder, PreviousFolder, ChatMenu]
 );
 
 pub fn bind_keys(cx: &mut App) {
@@ -80,6 +80,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-}", NextFolder, None),
         KeyBinding::new("cmd-{", PreviousFolder, None),
         KeyBinding::new("shift-f10", ChatMenu, None),
+        KeyBinding::new("cmd-f", FindMessages, None),
         KeyBinding::new("cmd-k", FocusSearch, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-n", NewChat, None),
@@ -90,7 +91,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-tab", PreviousChat, None),
         KeyBinding::new("escape", Dismiss, None),
         KeyBinding::new("cmd-w", lifecycle::CloseWindow, None),
-        KeyBinding::new("cmd-0", lifecycle::ShowWindow, None),
+        KeyBinding::new("cmd-=", ZoomIn, None),
+        KeyBinding::new("cmd-+", ZoomIn, None),
+        KeyBinding::new("cmd-shift-=", ZoomIn, None),
+        KeyBinding::new("cmd--", ZoomOut, None),
+        KeyBinding::new("cmd-0", ResetZoom, None),
     ]);
 }
 
@@ -185,10 +190,138 @@ impl Swipe {
         self.fired = true;
         Some(self.dx > 0.)
     }
+
+    /// The gesture was used for something else (panning a zoomed photo):
+    /// what is left of it, momentum included, does not navigate.
+    fn spend(&mut self, now: Instant) {
+        *self = Swipe { fired: true, last: Some(now), ..Swipe::default() };
+    }
+}
+
+/// What the composer held before an edit borrowed it.
+#[derive(Default)]
+struct Unsent {
+    draft: crate::store::RichText,
+    reply_to: Option<i64>,
+    reply_quote: Option<Value>,
+    mentions: convo::PickedMentions,
+}
+
+/// Bookkeeping for the edit in the composer (`Hotline::editing`).
+#[derive(Default)]
+struct EditState {
+    /// Given back to the composer when the edit ends, however it ends.
+    unsent: Option<Unsent>,
+    /// The submit Telegram has not answered yet.
+    pending: Option<u64>,
+    seq: u64,
+}
+
+impl EditState {
+    /// An edit takes the composer, setting aside what it held. Going from
+    /// one edit straight to another passes None and keeps what was set aside
+    /// first: the composer held no draft in between.
+    fn begin(&mut self, unsent: Option<Unsent>) {
+        if unsent.is_some() {
+            self.unsent = unsent;
+        }
+        self.pending = None;
+    }
+
+    /// A ticket for sending the edit, or None while one is on its way.
+    fn submit(&mut self) -> Option<u64> {
+        if self.pending.is_some() {
+            return None;
+        }
+        self.seq += 1;
+        self.pending = Some(self.seq);
+        self.pending
+    }
+
+    /// An answer arrived. True if it is for the edit still in the composer,
+    /// which may then be submitted again.
+    fn settle(&mut self, ticket: u64) -> bool {
+        let current = self.pending == Some(ticket);
+        if current {
+            self.pending = None;
+        }
+        current
+    }
+
+    /// The edit is over; what the composer gets back.
+    fn end(&mut self) -> Unsent {
+        self.pending = None;
+        self.unsent.take().unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zoom_shortcuts_parse_as_command_keys() {
+        for (binding, key) in [("cmd-+", "+"), ("cmd-=", "="), ("cmd--", "-"), ("cmd-0", "0")] {
+            let stroke = gpui::Keystroke::parse(binding).unwrap();
+            assert!(stroke.modifiers.platform);
+            assert_eq!(stroke.key, key);
+        }
+    }
+
+    #[test]
+    fn mute_only_changes_the_mute_override() {
+        let mut expected = json!({
+            "@type": "chatNotificationSettings", "use_default_mute_for": true, "mute_for": 60,
+            "use_default_sound": false, "sound_id": "42", "use_default_show_preview": false,
+            "show_preview": false, "disable_mention_notifications": true, "mute_stories": true,
+        });
+        let muted = mute_settings(expected.clone(), true).unwrap();
+        expected["use_default_mute_for"] = json!(false);
+        expected["mute_for"] = json!(366 * 86_400);
+        assert_eq!(muted, expected);
+        expected["mute_for"] = json!(0);
+        assert_eq!(mute_settings(muted, false).unwrap(), expected);
+        assert!(mute_settings(Value::Null, true).is_none());
+        assert!(mute_settings(json!({"@type": "error"}), false).is_none());
+    }
+
+    #[test]
+    fn an_edit_gives_back_the_unsent_draft_and_is_sent_once() {
+        let unsent = |text: &str, reply: i64| Unsent {
+            draft: crate::store::RichText { custom_emoji: vec![(0..3, 9)], ..crate::store::RichText::plain(text.to_string()) },
+            reply_to: Some(reply),
+            reply_quote: Some(json!({"text": {"text": text}})),
+            ..Unsent::default()
+        };
+        let mut edit = EditState::default();
+        edit.begin(Some(unsent("✨ draft", 4)));
+        // On to another message without leaving edit mode: the draft is still the first one.
+        edit.begin(None);
+        let ticket = edit.submit().unwrap();
+        assert_eq!(edit.submit(), None, "a second Enter waits for the answer");
+        // Refused: the same edit may be sent again, and only then.
+        assert!(edit.settle(ticket));
+        assert!(!edit.settle(ticket));
+        let retry = edit.submit().unwrap();
+        assert_ne!(retry, ticket);
+        assert!(!edit.settle(ticket), "an answer to the first try");
+        assert!(edit.settle(retry));
+        let back = edit.end();
+        assert_eq!((back.draft.text.as_ref(), back.reply_to), ("✨ draft", Some(4)));
+        assert_eq!(back.draft.custom_emoji, vec![(0..3, 9)]);
+        assert_eq!(back.reply_quote.unwrap()["text"]["text"], "✨ draft");
+
+        // Left by switching chats, with the answer still on its way: the next
+        // edit starts clean and that answer is not its own.
+        edit.begin(Some(unsent("first", 1)));
+        let stale = edit.submit().unwrap();
+        edit.begin(Some(unsent("second", 2)));
+        let fresh = edit.submit().unwrap();
+        assert!(!edit.settle(stale));
+        assert!(edit.settle(fresh));
+        assert_eq!(edit.end().reply_to, Some(2));
+        // Nothing set aside: an empty composer, not a stale draft.
+        assert!(edit.end().draft.is_empty());
+    }
+
     #[test]
     fn drafts_and_captions_keep_only_valid_custom_emoji_after_trimming() {
         let text = emoji_text("  😀✨ ", &[(0..1, 2), (3..4, 3), (6..9, 4), (9..10, 5), (10..17, 6)]);
@@ -218,6 +351,42 @@ mod tests {
             assert_eq!(content[field][field]["path"], name);
             assert_eq!(content["caption"]["text"], "caption");
         }
+    }
+
+    #[test]
+    fn media_attachments_use_native_tdlib_objects() {
+        let caption = emoji_text("caption", &[]);
+        for (name, kind, field, wrapper) in [
+            ("clip.MP4", "inputMessageVideo", "video", "inputVideo"),
+            ("clip.mov", "inputMessageVideo", "video", "inputVideo"),
+            ("loop.gif", "inputMessageAnimation", "animation", "inputAnimation"),
+            ("song.mp3", "inputMessageAudio", "audio", "inputAudio"),
+            ("song.m4a", "inputMessageAudio", "audio", "inputAudio"),
+        ] {
+            let content = super::attachment_content(std::path::Path::new(name), caption.clone());
+            assert_eq!(content["@type"], kind, "{name}");
+            assert_eq!(content[field]["@type"], wrapper, "{name}");
+            assert_eq!(content[field][field], json!({"@type": "inputFileLocal", "path": name}));
+            assert_eq!(content[field]["duration"], 0, "{name}");
+            assert_eq!(content["caption"], caption);
+            // Sending as a file keeps the same path in a plain document.
+            let file = super::document_content(std::path::Path::new(name), caption.clone());
+            assert_eq!(file["@type"], "inputMessageDocument");
+            assert_eq!(file["document"]["document"]["path"], name);
+            assert_eq!(file["caption"], caption);
+        }
+        let video = super::attachment_content(std::path::Path::new("clip.mp4"), caption.clone());
+        assert_eq!(video["video"]["supports_streaming"], true);
+        assert_eq!(video["video"]["added_sticker_file_ids"], json!([]));
+        assert_eq!(video["has_spoiler"], false);
+        let audio = super::attachment_content(std::path::Path::new("song.mp3"), caption);
+        assert_eq!(audio["audio"]["title"], "");
+        for name in ["report.pdf", "data.json", "notes.txt", "archive.zip"] {
+            assert_eq!(super::attachment_kind(std::path::Path::new(name)), super::AttachmentKind::Document);
+        }
+        assert!(super::AttachmentKind::Photo.albumable() && super::AttachmentKind::Video.albumable());
+        assert!(!super::AttachmentKind::Animation.albumable() && !super::AttachmentKind::Audio.albumable());
+        assert_eq!(stories::av_facts(std::path::Path::new("/nonexistent/clip.mp4")), None);
     }
 
     use super::*;
@@ -252,6 +421,20 @@ mod tests {
     fn small_or_diagonal_movement_is_ignored() {
         assert!(run(&[(6., 0.); 8]).is_empty());
         assert!(run(&[(10., 9.); 3]).is_empty());
+    }
+
+    #[test]
+    fn a_spent_gesture_never_swipes_but_the_next_one_can() {
+        let mut swipe = Swipe::default();
+        let start = Instant::now();
+        swipe.spend(start);
+        // The rest of the pan and its momentum.
+        for ix in 1..40u64 {
+            assert_eq!(swipe.feed(15., 0., false, start + Duration::from_millis(ix * 8)), None);
+        }
+        let later = start + Duration::from_secs(2);
+        let fired: Vec<bool> = (0..12u64).filter_map(|ix| swipe.feed(15., 0., ix == 0, later + Duration::from_millis(ix * 8))).collect();
+        assert_eq!(fired, vec![true]);
     }
 
     #[test]
@@ -332,6 +515,7 @@ pub struct Hotline {
     selection: Option<selection::Selection>,
     menu_request: u64,
     editing: Option<i64>,
+    edit: EditState,
     at_bottom: bool,
     last_typing_sent: Option<Instant>,
     typing_timer: bool,
@@ -409,9 +593,9 @@ impl Hotline {
         let first_name = input(cx, "First name");
         let last_name = input(cx, "Last name (optional)");
         let search = input(cx, "Search");
-        let composer = cx.new(|cx| TextInput::new(cx, "Message").multiline(10).markdown());
+        let composer = cx.new(|cx| TextInput::new(cx, "Message").multiline(10).markdown().files());
 
-        let caption = cx.new(|cx| TextInput::new(cx, "Add a caption").multiline(3));
+        let caption = cx.new(|cx| TextInput::new(cx, "Add a caption").multiline(3).files());
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe_in(&caption, window, |this, _, event, _, cx| match event {
             InputEvent::Submit => this.confirm_attachments(cx),
@@ -489,6 +673,8 @@ impl Hotline {
 
         let prefs = Prefs::load();
         motion::set_reduced(prefs.reduce_motion);
+        util::set_twelve_hour(prefs.twelve_hour);
+        theme::set_zoom(prefs.zoom_percent);
         motion::set_window_active(window.is_window_active());
         stickers::set_loop(prefs.loop_stickers);
         stickers::install(cx);
@@ -551,6 +737,7 @@ impl Hotline {
             selection: None,
             menu_request: 0,
             editing: None,
+            edit: EditState::default(),
             at_bottom: true,
             last_typing_sent: None,
             typing_timer: false,
@@ -903,6 +1090,21 @@ impl Hotline {
         .detach();
     }
 
+    fn change_zoom(&mut self, step: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let percent = if step == 0 { 100 } else { theme::zoom_percent(i64::from(self.prefs.zoom_percent) + step) };
+        if percent == self.prefs.zoom_percent {
+            return;
+        }
+        self.prefs.zoom_percent = percent;
+        self.prefs.save();
+        theme::set_zoom(percent);
+        if let Some(open) = &self.store.open {
+            open.list.remeasure();
+        }
+        window.refresh();
+        cx.notify();
+    }
+
     // -- trackpad swipes ----------------------------------------------------
 
     /// Feed a scroll event to the swipe recognizer. A deliberate two-finger
@@ -911,8 +1113,14 @@ impl Hotline {
     fn track_swipe(&mut self, event: &gpui::ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
         let gpui::ScrollDelta::Pixels(delta) = event.delta else { return };
         let started = event.touch_phase == gpui::TouchPhase::Started;
+        // A zoomed photo moves under the fingers; that gesture (and its
+        // momentum) never navigates, even if the photo is fitted meanwhile.
+        if !self.app_lock.locked && !self.call_in_front() && self.pan_viewer_photo(delta, window, cx) {
+            self.swipe.spend(Instant::now());
+            return;
+        }
         if let Some(back) = self.swipe.feed(f32::from(delta.x), f32::from(delta.y), started, Instant::now()) {
-            let over_sidebar = f32::from(event.position.x) < theme::GAP * 3. + theme::RAIL_WIDTH + theme::SIDEBAR_WIDTH;
+            let over_sidebar = event.position.x < theme::px(theme::GAP * 3. + theme::RAIL_WIDTH + theme::SIDEBAR_WIDTH);
             self.swiped(back, over_sidebar, window, cx);
         }
     }
@@ -930,6 +1138,10 @@ impl Hotline {
             return;
         }
         if self.stories_swiped(back, cx) {
+            return;
+        }
+        // In an album the swipe steps through it; nothing behind moves.
+        if self.media_viewer_swiped(back, cx) {
             return;
         }
         if self.viewer.is_some() || self.menu.is_some() || self.secret.sheet.is_some() || self.picker_is_open() {
@@ -973,7 +1185,7 @@ impl Hotline {
         let ready = self.store.auth == Auth::Ready;
         // In a narrow window the side panel covers the conversation, and
         // with it the conversation's own notice.
-        let roomy = window.viewport_size().width >= gpui::px(theme::THREE_COLUMN_MIN);
+        let roomy = window.viewport_size().width >= crate::theme::px(theme::THREE_COLUMN_MIN);
         let covered = !roomy && (self.info.open.is_some() || self.manage.open.is_some());
         if ready && self.settings.open || ready && self.store.open.is_some() && !covered {
             return None;
@@ -984,23 +1196,23 @@ impl Hotline {
     fn notice_overlay(&self) -> Option<gpui::AnyElement> {
         let text = self.notice.clone()?;
         let toast = div()
-            .max_w(gpui::px(460.))
-            .px(gpui::px(16.))
-            .py(gpui::px(8.))
-            .rounded(gpui::px(theme::RADIUS_TOAST))
+            .max_w(crate::theme::px(460.))
+            .px(crate::theme::px(16.))
+            .py(crate::theme::px(8.))
+            .rounded(crate::theme::px(theme::RADIUS_TOAST))
             .bg(theme::RAISED)
             .border_1()
             .border_color(theme::EDGE)
             .shadow_lg()
-            .text_size(gpui::px(13.))
+            .text_size(crate::theme::px(13.))
             .child(text);
         Some(
             div()
                 .absolute()
-                .top(gpui::px(70.))
+                .top(crate::theme::px(70.))
                 .left_0()
                 .w_full()
-                .px(gpui::px(16.))
+                .px(crate::theme::px(16.))
                 .flex()
                 .justify_center()
                 .child(motion::appear(
@@ -1283,6 +1495,7 @@ impl Hotline {
     }
 
     fn close_chat(&mut self, cx: &mut Context<Self>) {
+        self.clear_find();
         self.recorder_cancel(cx);
         self.save_draft(cx);
         self.store.close_chat();
@@ -1409,6 +1622,10 @@ impl Hotline {
 
     fn send_composed(&mut self, effect: Option<i64>, cx: &mut Context<Self>) {
         let Some(chat_id) = self.store.open.as_ref().map(|o| o.chat_id) else { return };
+        if let Some(message_id) = self.editing {
+            self.submit_edit(message_id, cx);
+            return;
+        }
         let input = self.composer.read(cx);
         if input.text().trim().is_empty() {
             return;
@@ -1420,32 +1637,90 @@ impl Hotline {
             "clear_draft": true,
         });
 
-        if let Some(message_id) = self.editing.take() {
-            self.request_logged(
-                json!({
-                    "@type": "editMessageText", "chat_id": chat_id, "message_id": message_id,
-                    "input_message_content": content,
-                }),
-                cx,
-            );
-        } else {
-            let mut request = json!({
-                "@type": "sendMessage", "chat_id": chat_id, "input_message_content": content,
-            });
-            if let Some(reply) = self.reply_to.take() {
-                request["reply_to"] = reply_target(reply, self.reply_quote.take().as_ref());
-            }
-            if let Some(id) = effect {
-                request["options"] = picker::effect_options(id);
-            }
-            self.convo_decorate_send(&mut request);
-            self.secret_decorate_send(&mut request);
-            self.request_logged(request, cx);
-            self.scroll_to_bottom(cx);
+        let mut request = json!({
+            "@type": "sendMessage", "chat_id": chat_id, "input_message_content": content,
+        });
+        if let Some(reply) = self.reply_to.take() {
+            request["reply_to"] = reply_target(reply, self.reply_quote.take().as_ref());
         }
+        if let Some(id) = effect {
+            request["options"] = picker::effect_options(id);
+        }
+        self.convo_decorate_send(&mut request);
+        self.secret_decorate_send(&mut request);
+        self.request_logged(request, cx);
+        self.scroll_to_bottom(cx);
         self.last_typing_sent = None;
         self.composer.update(cx, |input, cx| input.clear(cx));
         cx.notify();
+    }
+
+    /// Send the edit in the composer. It stays there, still an edit, until
+    /// Telegram accepts it: a refused one can be fixed and sent again.
+    fn submit_edit(&mut self, message_id: i64, cx: &mut Context<Self>) {
+        let Some((chat_id, epoch)) = self.store.open.as_ref().map(|o| (o.chat_id, o.epoch)) else { return };
+        let (raw, emoji) = {
+            let input = self.composer.read(cx);
+            (input.text().clone(), input.custom_emoji().to_vec())
+        };
+        let unchanged = match self.store.find_message(message_id) {
+            Some(message) => {
+                let source = message.markdown_source();
+                source.text == raw && source.custom_emoji == emoji
+            }
+            None => {
+                self.show_notice("That message is no longer available.", cx);
+                return;
+            }
+        };
+        // Telegram refuses an edit that changes nothing.
+        if unchanged {
+            self.end_edit(cx);
+            cx.notify();
+            return;
+        }
+        let text = self.convo_edited_text(format_with_emoji(&raw, &emoji));
+        let Some(request) = self.store.find_message(message_id).and_then(|m| m.edit_request(text)) else { return };
+        // One answer at a time: a second Enter must not send the edit twice.
+        let Some(ticket) = self.edit.submit() else { return };
+        let td = self.store.td.clone();
+        let response = td.request(request);
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                // After a switch of chat or topic, or another edit, the
+                // composer holds something this answer has no say over.
+                let current = this.edit.settle(ticket)
+                    && this.editing == Some(message_id)
+                    && std::sync::Arc::ptr_eq(&td, &this.store.td)
+                    && this.store.window_is(chat_id, epoch);
+                match result {
+                    // Typed on while it was sent: that is a further edit.
+                    Ok(_) if current && *this.composer.read(cx).text() == raw
+                        && this.composer.read(cx).custom_emoji() == emoji => {
+                        this.end_edit(cx);
+                        cx.notify();
+                    }
+                    Ok(_) => {}
+                    Err(error) => this.show_notice(error.to_string(), cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Leave edit mode, giving the composer back the draft and reply it held
+    /// before the edit.
+    fn end_edit(&mut self, cx: &mut Context<Self>) {
+        if self.editing.take().is_none() {
+            return;
+        }
+        let unsent = self.edit.end();
+        self.reply_to = unsent.reply_to;
+        self.reply_quote = unsent.reply_quote;
+        self.composer.update(cx, |input, cx| input.set_draft(unsent.draft, cx));
+        self.convo_restore_mentions(unsent.mentions);
     }
 
     fn pick_files(&mut self, cx: &mut Context<Self>) {
@@ -1499,7 +1774,8 @@ impl Hotline {
 
     fn start_reply(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
-        self.editing = None;
+        // Replying ends an edit: the reply is for the draft that returns.
+        self.end_edit(cx);
         self.selection = None;
         self.reply_quote = None;
         self.reply_to = Some(message_id);
@@ -1509,10 +1785,34 @@ impl Hotline {
 
     fn start_edit(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        // Only what the menu offers, however the request got here.
+        if self.store.find_message(message_id).is_some_and(|m| self.message_props(m).edit) {
+            self.begin_edit(message_id, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Put a message's text (or caption) in the composer to be edited. The
+    /// caller has checked that the message may be.
+    fn begin_edit(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(message) = self.store.find_message(message_id) else { return };
         let text = message.markdown_source();
-        self.reply_to = None;
-        self.reply_quote = None;
+        let unsent = self.editing.is_none().then(|| {
+            // Telegram keeps the draft too, in case the edit is never left.
+            self.save_draft(cx);
+            let input = self.composer.read(cx);
+            let draft = crate::store::RichText {
+                custom_emoji: input.custom_emoji().to_vec(),
+                ..crate::store::RichText::plain(input.text().clone())
+            };
+            Unsent {
+                draft,
+                reply_to: self.reply_to.take(),
+                reply_quote: self.reply_quote.take(),
+                mentions: self.convo_take_mentions(),
+            }
+        });
+        self.edit.begin(unsent);
         self.selection = None;
         self.editing = Some(message_id);
         self.composer.update(cx, |input, cx| input.set_draft(text, cx));
@@ -1520,26 +1820,53 @@ impl Hotline {
         cx.notify();
     }
 
-    fn edit_last_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let kind = self.store.open.as_ref().and_then(|open| self.store.chats.get(&open.chat_id)).map(|c| c.kind);
-        if kind.is_some_and(|kind| !self.secret_allows(kind, secret::Feature::Edit)) {
+    /// Up in an empty composer: edit the newest message that allows it. The
+    /// guess that picks the message is checked with Telegram first, as the
+    /// menu's Edit is.
+    fn edit_last_message(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
             return;
         }
-        let last = self.store.open.as_ref().and_then(|open| {
-            open.messages.iter().rev().find(|m| m.outgoing && m.is_text()).map(|m| m.id)
-        });
-        if let Some(message_id) = last {
-            self.start_edit(message_id, window, cx);
-        }
+        let Some(open) = &self.store.open else { return };
+        let (chat_id, epoch) = (open.chat_id, open.epoch);
+        let Some(message) = open.messages.iter().rev().find(|m| self.message_props(m).edit) else { return };
+        let message_id = message.id;
+        let td = self.store.td.clone();
+        let response = td.request(json!({
+            "@type": "getMessageProperties", "chat_id": message.chat_id, "message_id": message_id,
+        }));
+        cx.spawn(async move |this, cx| {
+            let Ok(found) = response.await else { return };
+            this.update(cx, |this, cx| {
+                this.in_window(cx, move |this, window, cx| {
+                    // Still the same empty composer the arrow was pressed in.
+                    if !std::sync::Arc::ptr_eq(&td, &this.store.td)
+                        || !this.store.window_is(chat_id, epoch)
+                        || this.editing.is_some()
+                        || !this.composer.read(cx).is_empty()
+                    {
+                        return;
+                    }
+                    let Some(message) = this.store.find_message(message_id) else { return };
+                    if this.secret_props(message.chat_id, this.props_from(&found, message)).edit {
+                        this.begin_edit(message_id, window, cx);
+                    }
+                });
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn cancel_compose_mode(&mut self, cx: &mut Context<Self>) {
-        if self.editing.take().is_some() {
-            self.composer.update(cx, |input, cx| input.clear(cx));
-        }
-        self.reply_to = None;
-        self.reply_quote = None;
         self.selection = None;
+        if self.editing.is_some() {
+            // The draft comes back, and with it the reply it was written as.
+            self.end_edit(cx);
+        } else {
+            self.reply_to = None;
+            self.reply_quote = None;
+        }
         cx.notify();
     }
 
@@ -1603,24 +1930,27 @@ impl Hotline {
         self.menu = None;
         let Some(chat) = self.store.chats.get(&chat_id) else { return };
         let mute = !self.store.is_muted(chat);
-        self.request_logged(
-            json!({
-                "@type": "setChatNotificationSettings", "chat_id": chat_id,
-                "notification_settings": {
-                    "@type": "chatNotificationSettings",
-                    "use_default_mute_for": false,
-                    "mute_for": if mute { 366 * 86_400 } else { 0 },
-                    "use_default_sound": true,
-                    "use_default_show_preview": true,
-                    "use_default_mute_stories": true,
-                    "use_default_story_sound": true,
-                    "use_default_show_story_poster": true,
-                    "use_default_disable_pinned_message_notifications": true,
-                    "use_default_disable_mention_notifications": true,
-                },
-            }),
-            cx,
-        );
+        let td = self.store.td.clone();
+        let response = td.request(json!({"@type": "getChat", "chat_id": chat_id}));
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                if !std::sync::Arc::ptr_eq(&td, &this.store.td) {
+                    return;
+                }
+                let mut chat = match result {
+                    Ok(chat) => chat,
+                    Err(error) => return this.show_notice(error.to_string(), cx),
+                };
+                let Some(settings) = mute_settings(chat["notification_settings"].take(), mute) else {
+                    return this.show_notice("Couldn’t load notification settings.", cx);
+                };
+                this.request_logged(json!({
+                    "@type": "setChatNotificationSettings", "chat_id": chat_id,
+                    "notification_settings": settings,
+                }), cx);
+            }).ok();
+        }).detach();
         cx.notify();
     }
 
@@ -1730,6 +2060,8 @@ impl Hotline {
                 self.restore_settings_focus(window, cx);
             }
         } else if self.close_picker(window, cx) || self.recorder_dismiss(cx) {
+        } else if self.find_open() {
+            self.close_find(window, cx);
         } else if self.topics_dismiss(window, cx) || self.convo_dismiss(cx) {
         } else if self.manage.open.is_some() {
             self.close_manage(cx);
@@ -1761,24 +2093,103 @@ impl Hotline {
     }
 }
 
+/// How Telegram shows a local file when it is sent as media.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AttachmentKind {
+    Photo,
+    Video,
+    Animation,
+    Audio,
+    Document,
+}
+
+impl AttachmentKind {
+    /// Photos and videos can share an album.
+    fn albumable(self) -> bool {
+        matches!(self, AttachmentKind::Photo | AttachmentKind::Video)
+    }
+}
+
+fn attachment_kind(path: &std::path::Path) -> AttachmentKind {
+    match util::extension(&path.to_string_lossy()).as_str() {
+        "jpg" | "jpeg" | "png" | "webp" | "heic" => AttachmentKind::Photo,
+        "mp4" | "m4v" | "mov" => AttachmentKind::Video,
+        "gif" => AttachmentKind::Animation,
+        "mp3" | "m4a" | "aac" | "flac" | "wav" => AttachmentKind::Audio,
+        _ => AttachmentKind::Document,
+    }
+}
+
+/// A local file sent as it is, whatever it holds.
+fn document_content(path: &std::path::Path, caption: Value) -> Value {
+    json!({
+        "@type": "inputMessageDocument",
+        "document": {"@type": "inputDocument", "document": {"@type": "inputFileLocal", "path": path.to_string_lossy()}},
+        "caption": caption,
+    })
+}
+
+/// A local file sent the way Telegram shows its kind: a photo, video, GIF or
+/// track; anything else as a document.
 fn attachment_content(path: &std::path::Path, caption: Value) -> Value {
-    let name = path.to_string_lossy();
-    let file = json!({"@type": "inputFileLocal", "path": name});
-    match util::extension(&name).as_str() {
-        "jpg" | "jpeg" | "png" | "webp" | "heic" => {
+    let file = json!({"@type": "inputFileLocal", "path": path.to_string_lossy()});
+    match attachment_kind(path) {
+        AttachmentKind::Photo => {
             let (width, height) = stories::photo_dimensions(path).unwrap_or_default();
             json!({
                 "@type": "inputMessagePhoto",
-                "photo": {"@type": "inputPhoto", "photo": file, "width": width, "height": height},
+                "photo": {"@type": "inputPhoto", "photo": file, "added_sticker_file_ids": [], "width": width, "height": height},
+                "caption": caption,
+                "show_caption_above_media": false,
+                "has_spoiler": false,
+            })
+        }
+        AttachmentKind::Video => {
+            let (width, height, duration) = stories::av_facts(path).unwrap_or_default();
+            json!({
+                "@type": "inputMessageVideo",
+                "video": {
+                    "@type": "inputVideo", "video": file, "start_timestamp": 0, "added_sticker_file_ids": [],
+                    "duration": duration, "width": width, "height": height, "supports_streaming": true,
+                },
+                "caption": caption,
+                "show_caption_above_media": false,
+                "has_spoiler": false,
+            })
+        }
+        AttachmentKind::Animation => {
+            let (width, height) = stories::photo_dimensions(path).unwrap_or_default();
+            json!({
+                "@type": "inputMessageAnimation",
+                "animation": {
+                    "@type": "inputAnimation", "animation": file, "added_sticker_file_ids": [],
+                    "duration": 0, "width": width, "height": height,
+                },
+                "caption": caption,
+                "show_caption_above_media": false,
+                "has_spoiler": false,
+            })
+        }
+        AttachmentKind::Audio => {
+            let (_, _, duration) = stories::av_facts(path).unwrap_or_default();
+            json!({
+                "@type": "inputMessageAudio",
+                "audio": {"@type": "inputAudio", "audio": file, "duration": duration, "title": "", "performer": ""},
                 "caption": caption,
             })
         }
-        _ => json!({
-            "@type": "inputMessageDocument",
-            "document": {"@type": "inputDocument", "document": file},
-            "caption": caption,
-        }),
+        AttachmentKind::Document => document_content(path, caption),
     }
+}
+
+// TDLib replaces the whole object, including per-chat exceptions.
+fn mute_settings(mut settings: Value, mute: bool) -> Option<Value> {
+    if settings["@type"] != "chatNotificationSettings" {
+        return None;
+    }
+    settings["use_default_mute_for"] = json!(false);
+    settings["mute_for"] = json!(if mute { 366 * 86_400 } else { 0 });
+    Some(settings)
 }
 
 fn notification_tag(chat_id: i64, topic: i32) -> String {
@@ -1885,8 +2296,8 @@ impl Render for Hotline {
             .size_full()
             .bg(theme::BG)
             .text_color(theme::TEXT)
-            .text_size(gpui::px(14.))
-            .line_height(gpui::px(20.))
+            .text_size(crate::theme::px(14.))
+            .line_height(crate::theme::px(20.))
             .font_family(".SystemUIFont")
             .track_focus(&self.focus)
             .when(self.app_lock.enabled, |root| root
@@ -1913,12 +2324,18 @@ impl Render for Hotline {
                     cx.propagate();
                 }
             }))
+            // Files and images pasted into the composer, which passes them on.
+            .on_action(cx.listener(|this, _: &crate::input::Paste, window, cx| this.paste_files(window, cx)))
             .on_key_down(cx.listener(Self::navigate))
             .on_action(cx.listener(|this, _: &FocusChats, window, cx| this.focus_chats(window, cx)))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| this.focus_composer(window, cx)))
             .on_action(cx.listener(|this, _: &NextFolder, window, cx| this.step_folder(false, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousFolder, window, cx| this.step_folder(true, window, cx)))
             .on_action(cx.listener(|this, _: &ChatMenu, window, cx| this.chat_menu(window, cx)))
+            .on_action(cx.listener(|this, _: &FindMessages, w, cx| this.open_find(w, cx)))
+            .on_action(cx.listener(|this, _: &ZoomIn, w, cx| this.change_zoom(10, w, cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, w, cx| this.change_zoom(-10, w, cx)))
+            .on_action(cx.listener(|this, _: &ResetZoom, w, cx| this.change_zoom(0, w, cx)))
             .on_action(cx.listener(|_, _: &Quit, _, cx| {
                 cx.quit();
             }))
@@ -1959,12 +2376,12 @@ impl Render for Hotline {
                     // Floating rounded panels on the black canvas. Each column is
                     // its own cached view (see `region`), so a hover or animation
                     // in one column doesn't redraw the others.
-                    let gap = gpui::px(theme::GAP);
+                    let gap = crate::theme::px(theme::GAP);
                     // Chat info and group management share one side panel.
                     let side = !self.settings.open && (self.manage.open.is_some() || self.info.open.is_some());
                     // In a wide window the side panel is a third column;
                     // otherwise it takes the conversation's place.
-                    let roomy = window.viewport_size().width >= gpui::px(theme::THREE_COLUMN_MIN);
+                    let roomy = window.viewport_size().width >= crate::theme::px(theme::THREE_COLUMN_MIN);
                     let root = root
                         .flex()
                         .p(gap)
@@ -2020,7 +2437,7 @@ impl Render for Hotline {
         // Keep a narrow drag target above full-window overlays without
         // intercepting their controls or the traffic lights.
         let root = root.when(ready && self.navigation_blocked(), |root| {
-            let strip = div().id("overlay-drag").absolute().top_0().left_0().w_full().h(gpui::px(theme::GAP))
+            let strip = div().id("overlay-drag").absolute().top_0().left_0().w_full().h(crate::theme::px(theme::GAP))
                 .child(auth::drag_strip().h_full().occlude());
             root.child(gpui::deferred(strip).with_priority(4))
         });

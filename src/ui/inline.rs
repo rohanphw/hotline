@@ -1,6 +1,7 @@
 //! Inline Telegram bot keyboards attached to individual messages.
 
-use gpui::{ClipboardItem, Context, Div, FontWeight, PromptLevel, Window, div, http_client::Url, prelude::*, px};
+use crate::theme::px;
+use gpui::{ClipboardItem, Context, Div, FontWeight, PromptLevel, Window, div, http_client::Url, prelude::*};
 use serde_json::{Value, json};
 
 use super::{

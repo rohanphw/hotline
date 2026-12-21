@@ -718,6 +718,41 @@ impl Demo {
                 }
                 (new, updates)
             }
+            // An album: its items one after another, sharing an album id.
+            "sendMessageAlbum" => {
+                drop(state);
+                let (mut sent, mut updates): (Vec<Value>, Vec<Value>) = (vec![], vec![]);
+                let mut album = Value::Null;
+                for (ix, content) in request["input_message_contents"].as_array().into_iter().flatten().enumerate() {
+                    let mut one = json!({"@type": "sendMessage", "chat_id": chat_id, "input_message_content": content});
+                    for key in ["topic_id", "options"].into_iter().chain((ix == 0).then_some("reply_to")) {
+                        if !request[key].is_null() {
+                            one[key] = request[key].clone();
+                        }
+                    }
+                    let (mut message, mut more) = self.handle(&one);
+                    if album.is_null() {
+                        album = json!(message["id"].as_i64().unwrap_or(0).to_string());
+                    }
+                    message["media_album_id"] = album.clone();
+                    for update in &mut more {
+                        for key in ["message", "last_message"] {
+                            if update[key].is_object() {
+                                update[key]["media_album_id"] = album.clone();
+                            }
+                        }
+                    }
+                    let mut state = self.state.lock().unwrap();
+                    if let Some((_, messages)) = state.history.iter_mut().find(|(id, _)| *id == chat_id)
+                        && let Some(stored) = messages.iter_mut().find(|m| m["id"] == message["id"])
+                    {
+                        stored["media_album_id"] = album.clone();
+                    }
+                    sent.push(message);
+                    updates.extend(more);
+                }
+                (json!({"@type": "messages", "total_count": sent.len(), "messages": sent}), updates)
+            }
             "editMessageText" => {
                 let message_id = request["message_id"].as_i64().unwrap_or(0);
                 let content = json!({"@type": "messageText", "text": request["input_message_content"]["text"]});
@@ -728,6 +763,26 @@ impl Demo {
                     }
                 }
                 (ok, vec![
+                    json!({"@type": "updateMessageContent", "chat_id": chat_id, "message_id": message_id, "new_content": content}),
+                    json!({"@type": "updateMessageEdited", "chat_id": chat_id, "message_id": message_id, "edit_date": now()}),
+                ])
+            }
+            "editMessageCaption" => {
+                let message_id = request["message_id"].as_i64().unwrap_or(0);
+                let found = state.history.iter_mut().find(|(id, _)| *id == chat_id).and_then(|(_, messages)| {
+                    messages.iter_mut().find(|m| m["id"] == message_id && m["content"]["caption"].is_object())
+                });
+                let Some(m) = found else {
+                    return (json!({"@type": "error", "code": 400, "message": "Message can't be edited"}), vec![]);
+                };
+                // Only the caption and its place change; the media stays.
+                m["content"]["caption"] = request["caption"].clone();
+                if matches!(m["content"]["@type"].as_str(), Some("messagePhoto" | "messageVideo" | "messageAnimation")) {
+                    m["content"]["show_caption_above_media"] = json!(request["show_caption_above_media"] == true);
+                }
+                m["edit_date"] = json!(now());
+                let content = m["content"].clone();
+                (m.clone(), vec![
                     json!({"@type": "updateMessageContent", "chat_id": chat_id, "message_id": message_id, "new_content": content}),
                     json!({"@type": "updateMessageEdited", "chat_id": chat_id, "message_id": message_id, "edit_date": now()}),
                 ])
@@ -784,6 +839,34 @@ impl Demo {
                 }
                 info["reactions"] = json!({"can_get_added_reactions": chat_id == 20, "reactions": reactions});
                 (ok, vec![json!({"@type": "updateMessageInteractionInfo", "chat_id": chat_id, "message_id": message_id, "interaction_info": info})])
+            }
+            "setPollAnswer" => {
+                let message_id = request["message_id"].as_i64().unwrap_or(0);
+                let Some(message) = state.history.iter_mut().find(|(id, _)| *id == chat_id)
+                    .and_then(|(_, messages)| messages.iter_mut().find(|m| m["id"] == message_id))
+                else { return (failure("Message not found"), vec![]) };
+                let poll = &mut message["content"]["poll"];
+                let picked: Vec<usize> = request["option_ids"].as_array().into_iter().flatten()
+                    .filter_map(|v| v.as_u64()).map(|v| v as usize).collect();
+                let mut options = poll["options"].as_array().cloned().unwrap_or_default();
+                if poll["is_closed"] == true || options.is_empty() || picked.iter().any(|ix| *ix >= options.len()) {
+                    return (failure("POLL_ANSWER_INVALID"), vec![]);
+                }
+                // Everyone else's votes, worked back from the percentages.
+                let before = poll["total_voter_count"].as_i64().unwrap_or(0);
+                let voted = options.iter().any(|o| o["is_chosen"] == true);
+                let total = before - voted as i64 + !picked.is_empty() as i64;
+                for (ix, option) in options.iter_mut().enumerate() {
+                    let others = (option["vote_percentage"].as_i64().unwrap_or(0) * before + 50) / 100
+                        - (option["is_chosen"] == true) as i64;
+                    let count = others.max(0) + picked.contains(&ix) as i64;
+                    option["is_chosen"] = json!(picked.contains(&ix));
+                    option["vote_percentage"] = json!(if total > 0 { (count * 100 + total / 2) / total } else { 0 });
+                }
+                poll["options"] = json!(options);
+                poll["total_voter_count"] = json!(total);
+                let content = message["content"].clone();
+                (ok, vec![json!({"@type": "updateMessageContent", "chat_id": chat_id, "message_id": message_id, "new_content": content})])
             }
             // -- settings ---------------------------------------------------
             // Other people's profiles are described by the info panel's demo data.
