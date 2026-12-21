@@ -594,8 +594,6 @@ impl Hotline {
                         .py(px(4.))
                         .rounded(px(theme::RADIUS_INSET))
                         .bg(theme::hexa(0x3b8bff, 0.1))
-                        .border_l_2()
-                        .border_color(theme::ACCENT)
                         .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(theme::ACCENT).child(label))
                         .child(div().truncate().text_size(px(13.)).text_color(theme::TEXT_DIM).child(quote.map(|s| SharedString::from(s.replace('\n', " "))).unwrap_or_else(|| preview_text(&message.content)))),
                 )
@@ -971,8 +969,6 @@ impl Hotline {
                     .py(px(4.))
                     .rounded(px(theme::RADIUS_INSET - 2.))
                     .bg(tint)
-                    .border_l_2()
-                    .border_color(accent)
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.85))
                     .active(|s| s.opacity(0.7))
