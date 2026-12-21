@@ -1036,31 +1036,11 @@ impl Hotline {
             .when(refused, |b| b.cursor_default())
             .on_click(cx.listener(|this, _, _, cx| this.post_story(cx)));
 
-        let dialog = div()
-            .id("story-composer")
-            .track_focus(&self.stories.focus).tab_group()
-            .occlude()
-            .w(px(420.))
-            .max_w_full()
-            .max_h_full()
-            .p(px(20.))
+        let fields = div()
+            .flex_none()
             .flex()
             .flex_col()
             .gap(px(14.))
-            .rounded(px(theme::RADIUS_PANEL))
-            .bg(theme::SURFACE)
-            .border_1()
-            .border_color(theme::EDGE)
-            .shadow_2xl()
-            .overflow_y_scroll()
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_size(px(16.)).child("New Story"))
-                    .child(icon_button("story-composer-close", ic::CLOSE, 30.).on_click(cx.listener(|this, _, _, cx| this.close_composer(cx)))),
-            )
             .child(preview)
             .child(
                 div()
@@ -1078,8 +1058,36 @@ impl Hotline {
             .children(status.map(|(text, bad)| {
                 div().text_size(px(12.5)).line_height(px(17.)).text_color(if bad { theme::DANGER } else { theme::TEXT_DIM }).child(text)
             }))
-            .children(composer.error.clone().map(|e| div().text_size(px(12.5)).line_height(px(17.)).text_color(theme::DANGER).child(e)))
-            .child(post);
+            .children(composer.error.clone().map(|e| div().text_size(px(12.5)).line_height(px(17.)).text_color(theme::DANGER).child(e)));
+
+        let dialog = div()
+            .id("story-composer")
+            .track_focus(&self.stories.focus).tab_group()
+            .occlude()
+            .w(px(420.))
+            .max_w_full()
+            .max_h_full()
+            .p(px(20.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .rounded(px(theme::RADIUS_PANEL))
+            .bg(theme::SURFACE)
+            .border_1()
+            .border_color(theme::EDGE)
+            .shadow_2xl()
+            .overflow_hidden()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_size(px(16.)).child("New Story"))
+                    .child(icon_button("story-composer-close", ic::CLOSE, 30.).on_click(cx.listener(|this, _, _, cx| this.close_composer(cx)))),
+            )
+            .child(div().id("story-fields").min_h_0().overflow_y_scroll().flex().flex_col().child(fields))
+            .child(post.flex_none());
 
         let scrim = div()
             .id("story-composer-scrim")

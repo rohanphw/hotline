@@ -73,11 +73,7 @@ impl Hotline {
             self.drop_hover = false;
         }
         // Files can only be dropped where there is a composer to take them.
-        let accepts_files = self.store.open.as_ref().is_some_and(|open| {
-            open.thread.as_ref().is_none_or(|t| t.topic != 0)
-                && !open.topic_list
-                && self.store.chats.get(&open.chat_id).is_some_and(|chat| self.bottom_bar(chat) == convo::BottomBar::Composer)
-        });
+        let accepts_files = self.accepts_files();
         if !accepts_files {
             self.drop_hover = false;
         }
@@ -291,7 +287,7 @@ impl Hotline {
                                 .justify_center()
                                 .child(icon(ic::ATTACH, 28., theme::ACCENT)),
                         )
-                        .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child("Drop to send"))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child("Drop to preview"))
                         .child(div().text_size(px(13.)).text_color(theme::TEXT_DIM).child(target)),
                 ),
                 "drop-in",
@@ -639,7 +635,7 @@ impl Hotline {
                     .items_end()
                     .gap(px(8.))
                     .children(self.bot_controls(chat, cx))
-                    .when(!in_thread, |row| {
+                    .when(!in_thread && self.editing.is_none(), |row| {
                         row.child(icon_button("attach", ic::ATTACH, 40.).on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))))
                     })
                     .child(
@@ -1535,6 +1531,7 @@ impl Hotline {
                 let chat = store.chats.get(&message.chat_id)?;
                 // What Telegram allows for this message (a guess until it answers).
                 let props = self.message_props(message);
+                let chat_id = message.chat_id;
                 let can_copy = props.copy && !message.copy_text().is_empty();
                 let can_edit = props.edit;
                 let can_delete = props.delete_all || props.delete_self;
@@ -1561,6 +1558,7 @@ impl Hotline {
                             .on_click(cx.listener(move |this, _, _, cx| this.react(id, emoji.clone(), cx)))
                     }))))
                     .when(can_react, |p| p.child(div().h(px(1.)).mx(px(4.)).my(px(4.)).bg(theme::hexa(0xffffff, 0.07))))
+                    .when(message.can_resend, |p| p.child(menu_item("resend", ic::SEND, "Resend", false).on_click(cx.listener(move |this, _, _, cx| this.resend_message(chat_id, id, cx)))))
                     .when(can_reply, |p| p.child(menu_item("reply", ic::REPLY, "Reply", false).on_click(cx.listener(move |this, _, window, cx| this.start_reply(id, window, cx)))))
                     .when(can_copy, |p| p.child(menu_item("copy", ic::COPY, "Copy Text", false).on_click(cx.listener(move |this, _, _, cx| this.copy_message(id, cx)))))
                     .when(can_edit, |p| p.child(menu_item("edit", ic::EDIT, "Edit", false).on_click(cx.listener(move |this, _, window, cx| this.start_edit(id, window, cx)))))

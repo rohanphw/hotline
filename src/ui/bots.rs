@@ -44,22 +44,43 @@ fn button_text(button: &Value) -> Option<&str> {
     button["text"].as_str().filter(|s| !s.trim().is_empty())
 }
 
-fn control(id: &'static str, label: &'static str) -> Stateful<Div> {
+struct BotTooltip(&'static str);
+
+impl Render for BotTooltip {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded(px(8.))
+            .bg(theme::RAISED)
+            .border_1()
+            .border_color(theme::EDGE)
+            .px(px(10.))
+            .py(px(5.))
+            .text_size(px(12.))
+            .text_color(theme::TEXT)
+            .child(self.0)
+    }
+}
+
+fn control(id: &'static str, path: &'static str, label: &'static str, selected: bool) -> Stateful<Div> {
+    icon_button(id, path, 40.)
+        .when(selected, |button| button.bg(theme::ACCENT_SOFT))
+        .tooltip(move |_, cx| cx.new(|_| BotTooltip(label)).into())
+}
+
+fn command_row(id: impl Into<gpui::ElementId>, title: impl Into<SharedString>, detail: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
         .map(tab_button)
-        .flex_none()
-        .h(px(40.))
-        .px(px(10.))
         .flex()
         .items_center()
-        .rounded_full()
-        .bg(theme::FIELD)
-        .text_color(theme::ACCENT)
-        .text_size(px(13.))
+        .gap(px(12.))
+        .h(px(36.))
+        .px(px(10.))
+        .rounded(px(theme::RADIUS_MENU_ITEM))
         .cursor_pointer()
-        .hover(|s| s.bg(theme::RAISED))
-        .child(label)
+        .hover(|s| s.bg(theme::FIELD))
+        .child(div().text_color(theme::ACCENT).child(title.into()))
+        .child(div().truncate().text_color(theme::TEXT_DIM).child(detail.into()))
 }
 
 impl Hotline {
@@ -214,39 +235,47 @@ impl Hotline {
             return controls;
         }
         let id = chat.id;
+        let menu_open = self.bots.menu.is_some();
         if self
             .bot_info(chat)
             .is_some_and(|i| !i.commands.is_empty() || i.menu.as_ref().is_some_and(|(_, url)| https_url(url)))
             && self.composer.read(cx).is_empty()
         {
             controls.push(
-                control("bot-menu", "Menu")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let Some(open) = this.store.open.as_ref().filter(|o| o.chat_id == id) else {
-                            return;
-                        };
-                        this.bots.menu = (this.bots.menu != Some(open.epoch)).then_some(open.epoch);
-                        this.bots.dismissed = None;
-                        this.focus_composer(window, cx);
-                        cx.notify();
-                    }))
-                    .into_any_element(),
+                control(
+                    "bot-menu",
+                    if menu_open { ic::CLOSE } else { "icons/bot-menu.svg" },
+                    if menu_open { "Close bot menu" } else { "Open bot menu" },
+                    menu_open,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let Some(open) = this.store.open.as_ref().filter(|o| o.chat_id == id) else {
+                        return;
+                    };
+                    this.bots.menu = (this.bots.menu != Some(open.epoch)).then_some(open.epoch);
+                    this.bots.dismissed = None;
+                    this.focus_composer(window, cx);
+                    cx.notify();
+                }))
+                .into_any_element(),
             );
         }
         if let Some(&(mid, ref markup)) = self.keyboard() {
             let force = markup["@type"] == "replyMarkupForceReply";
-            let shown = self.bots.shown(id, mid, markup);
+            let shown = !force && !menu_open && self.bots.shown(id, mid, markup);
             if !force || self.reply_to != Some(mid) {
                 controls.push(
                     control(
                         "bot-keyboard",
+                        if force { ic::REPLY } else { "icons/keyboard.svg" },
                         if force {
-                            "Reply"
+                            "Reply to bot"
                         } else if shown {
-                            "Hide"
+                            "Hide bot keyboard"
                         } else {
-                            "Keys"
+                            "Show bot keyboard"
                         },
+                        shown,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if !this.bot_can_send(id) || !this.keyboard().is_some_and(|(msg, _)| *msg == mid) {
@@ -278,9 +307,7 @@ impl Hotline {
         {
             let url = url.clone();
             rows.push(
-                control("bot-web", "Open in browser ↗")
-                    .gap(px(10.))
-                    .child(div().truncate().child(label.clone()))
+                command_row("bot-web", "Open in browser ↗", label.clone())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.bot_can_send(id) {
                             this.bots.menu = None;
@@ -299,19 +326,7 @@ impl Hotline {
         {
             let command = format!("/{name}");
             rows.push(
-                div()
-                    .id(("bot-command", ix))
-                    .map(tab_button)
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .h(px(36.))
-                    .px(px(10.))
-                    .rounded(px(theme::RADIUS_MENU_ITEM))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme::FIELD))
-                    .child(div().text_color(theme::ACCENT).child(command.clone()))
-                    .child(div().truncate().text_color(theme::TEXT_DIM).child(description.clone()))
+                command_row(("bot-command", ix), command.clone(), description.clone())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.bot_can_send(id)
                             || !this

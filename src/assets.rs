@@ -33,6 +33,8 @@ fn icon(name: &str) -> Option<&'static str> {
     Some(match name {
         "search" => stroke!(r#"<circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/>"#),
         "send" => solid!(r#"<path d="M3.4 20.4 21.8 12.5a.55.55 0 0 0 0-1L3.4 3.6a.55.55 0 0 0-.75.66L4.9 11l9.1 1-9.1 1-2.25 6.74a.55.55 0 0 0 .75.66Z"/>"#),
+        "bot-menu" => stroke!(r#"<path d="M4 6h16M4 12h16M4 18h16"/>"#),
+        "keyboard" => stroke!(r#"<rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M9 15h6"/>"#),
         "attach" => stroke!(r#"<path d="m21 11.5-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.9-8.9a3.7 3.7 0 0 1 5.2 5.2l-8.9 8.9a1.85 1.85 0 0 1-2.6-2.6l8.2-8.2"/>"#),
         "check" => stroke!(r#"<path d="m5 12.5 4.5 4.5L19 7.5"/>"#),
         "checks" => stroke!(r#"<path d="m1.5 12.5 4.5 4.5 9.5-9.5"/><path d="m11.5 16 1 1 9.5-9.5"/>"#),

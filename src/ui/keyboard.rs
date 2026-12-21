@@ -48,7 +48,7 @@ fn row(ids: &[i64], cursor: Option<i64>, step: isize) -> Option<usize> {
 impl Hotline {
     pub(super) fn sync_modal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let call = self.call_in_front();
-        let dialog = self.secret.sheet.is_some() || self.convo_overlay_open() || self.topics_overlay_open();
+        let dialog = self.attachments.is_some() || self.secret.sheet.is_some() || self.convo_overlay_open() || self.topics_overlay_open();
         let keys = &mut self.keyboard;
         for (visible, handle, saved) in [
             (call, &keys.call, &mut keys.call_return),
@@ -90,6 +90,7 @@ impl Hotline {
             || self.stories.composer.is_some()
             || self.viewer.is_some()
             || self.menu.is_some()
+            || self.attachments.is_some()
             || self.secret.sheet.is_some()
             || self.create.open
             || self.convo_overlay_open()
@@ -235,6 +236,7 @@ impl Hotline {
                     || self.picker_is_open()
                     || self.topics_overlay_open()
                     || self.convo_overlay_open()
+                    || self.attachments.is_some()
                     || self.secret.sheet.is_some())
         {
             self.move_focus(key == "up" || mods.shift, window, cx);

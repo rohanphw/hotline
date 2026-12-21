@@ -35,7 +35,16 @@
   Protected and secret chats only offer Show Message.
 - Animated emoji statuses appear beside names when available.
 
+- Review files before sending from the paperclip or a drag and drop. Edit
+  the caption, check the destination or remove individual attachments.
+- Right-click a failed text or media message and choose Resend when
+  Telegram allows a retry.
+
 ## Fixed
+
+- Forwarding keeps recipient rows spaced apart as the list scrolls.
+  Screen sharing and story creation keep controls visible in small windows.
+- Bot menus and reply keyboards use compact icons beside the paperclip.
 
 - Photos and documents, including JSON files and PDFs, use the file format
   TDLib expects. Photo previews preserve their aspect ratio, including

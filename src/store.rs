@@ -659,6 +659,7 @@ pub struct Message {
     pub reactions: Vec<Reaction>,
     pub views: i32,
     pub sending: Sending,
+    pub can_resend: bool,
     /// Mentions us (or replies to us) and hasn't been read yet.
     pub mention: bool,
     /// Author's name on a signed channel post.
@@ -685,6 +686,13 @@ pub struct Message {
 }
 
 impl Message {
+    pub fn resend_request(&self) -> Option<Value> {
+        self.can_resend.then(|| json!({
+            "@type": "resendMessages", "chat_id": self.chat_id, "message_ids": [self.id],
+            "quote": null, "paid_message_star_count": 0,
+        }))
+    }
+
     pub fn is_service(&self) -> bool {
         matches!(self.content, Content::Service(_))
     }
@@ -2374,11 +2382,18 @@ impl Store {
         } else {
             None
         };
+        let state = &v["sending_state"];
+        let sending = match st(&state["@type"]) {
+            "messageSendingStatePending" => Sending::Pending,
+            "messageSendingStateFailed" => Sending::Failed,
+            _ => Sending::Sent,
+        };
+        let outgoing = boolean(&v["is_outgoing"]);
         let mut message = Message {
             id: int(&v["id"]),
             chat_id: int(&v["chat_id"]),
             sender: Sender::parse(&v["sender_id"]),
-            outgoing: boolean(&v["is_outgoing"]),
+            outgoing,
             date: int(&v["date"]),
             edited: int(&v["edit_date"]) > 0,
             channel_post: boolean(&v["is_channel_post"]),
@@ -2389,11 +2404,13 @@ impl Store {
             forward_origin,
             reactions,
             views,
-            sending: match st(&v["sending_state"]["@type"]) {
-                "messageSendingStatePending" => Sending::Pending,
-                "messageSendingStateFailed" => Sending::Failed,
-                _ => Sending::Sent,
-            },
+            sending,
+            can_resend: outgoing
+                && sending == Sending::Failed
+                && boolean(&state["can_retry"])
+                && !boolean(&state["need_another_sender"])
+                && !boolean(&state["need_another_reply_quote"])
+                && int(&state["required_paid_message_star_count"]) == 0,
             mention: boolean(&v["contains_unread_mention"]),
             signature: st(&v["author_signature"]).to_string().into(),
             album: int(&v["media_album_id"]),
@@ -3327,6 +3344,54 @@ mod tests {
 
         store.reset_window();
         assert!(open_ids(&store).is_empty() && store.open.as_ref().unwrap().at_tail);
+    }
+
+    #[test]
+    fn resend_uses_the_failed_message_id_for_text_and_media() {
+        let mut store = store();
+        store.open_chat(5);
+        for kind in ["messageText", "messagePhoto", "messageDocument"] {
+            let mut update = incoming(10, 5, 0);
+            let message = &mut update["message"];
+            message["content"] = json!({"@type": kind});
+            message["is_outgoing"] = json!(true);
+            message["sending_state"] = json!({"@type": "messageSendingStatePending"});
+            apply(&mut store, update.clone());
+            assert!(!store.find_message(10).unwrap().can_resend);
+
+            update["@type"] = json!("updateMessageSendFailed");
+            update["old_message_id"] = json!(10);
+            update["message"]["id"] = json!(11);
+            update["message"]["sending_state"] = json!({"@type": "messageSendingStateFailed", "can_retry": true});
+            apply(&mut store, update);
+            assert_eq!(store.find_message(11).unwrap().resend_request(), Some(json!({
+                "@type": "resendMessages", "chat_id": 5, "message_ids": [11],
+                "quote": null, "paid_message_star_count": 0,
+            })));
+            apply(&mut store, json!({"@type": "updateDeleteMessages", "chat_id": 5, "message_ids": [11]}));
+            assert!(open_ids(&store).is_empty());
+        }
+    }
+
+    #[test]
+    fn resend_requires_an_outgoing_failure_retryable_without_extra_input() {
+        let mut store = store();
+        let mut message = incoming(10, 5, 0)["message"].clone();
+        message["sending_state"] = json!({"@type": "messageSendingStateFailed", "can_retry": true});
+        assert!(store.parse_message(&message).resend_request().is_none());
+        message["is_outgoing"] = json!(true);
+        for (key, value) in [
+            ("can_retry", json!(false)),
+            ("need_another_sender", json!(true)),
+            ("need_another_reply_quote", json!(true)),
+            ("required_paid_message_star_count", json!(5)),
+            ("@type", json!("messageSendingStatePending")),
+            ("@type", Value::Null),
+        ] {
+            let mut restricted = message.clone();
+            restricted["sending_state"][key] = value;
+            assert!(store.parse_message(&restricted).resend_request().is_none());
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Root view: owns all state, pumps TDLib updates, and routes user intent.
 
+mod attachments;
 mod auth;
 mod bots;
 mod call;
@@ -353,6 +354,8 @@ pub struct Hotline {
     menu: Option<Menu>,
     viewer: Option<SharedString>,
     drop_hover: bool,
+    attachments: Option<attachments::Preview>,
+    caption: Entity<TextInput>,
 
     /// The window's columns, as cached views.
     regions: region::Regions,
@@ -385,7 +388,13 @@ impl Hotline {
         let search = input(cx, "Search");
         let composer = cx.new(|cx| TextInput::new(cx, "Message").multiline(10).markdown());
 
+        let caption = cx.new(|cx| TextInput::new(cx, "Add a caption").multiline(3));
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(&caption, window, |this, _, event, _, cx| match event {
+            InputEvent::Submit => this.confirm_attachments(cx),
+            InputEvent::Escape => this.cancel_attachments(cx),
+            _ => {}
+        }));
         subscriptions.push(cx.on_focus_lost(window, |this, window, cx| {
             if window.focused(cx).is_none_or(|h| !h.is_rendered(window)) {
                 window.focus(&this.focus, cx);
@@ -538,6 +547,8 @@ impl Hotline {
             menu: None,
             viewer: None,
             drop_hover: false,
+            attachments: None,
+            caption,
             regions: region::Regions::default(),
             _subscriptions: subscriptions,
         }
@@ -714,6 +725,7 @@ impl Hotline {
                     let (td, updates) = Td::start();
                     self.store = Store::new(td);
                     self.bots = bots::Bots::default();
+                    self.cancel_attachments(cx);
                     self.results = None;
                     self.loading_lists.clear();
                     self.exhausted_lists.clear();
@@ -889,7 +901,7 @@ impl Hotline {
             if back {
                 self.dismiss(window, cx);
             }
-        } else if self.create.open || self.convo_overlay_open() || self.topics_overlay_open() {
+        } else if self.attachments.is_some() || self.create.open || self.convo_overlay_open() || self.topics_overlay_open() {
             // A dialog is in front: the swipe is not for what is behind it.
         } else if self.settings.open {
             if back {
@@ -1393,25 +1405,6 @@ impl Hotline {
         cx.notify();
     }
 
-    fn send_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        let Some(chat_id) = self.store.open.as_ref().map(|o| o.chat_id) else { return };
-        let input = self.composer.read(cx);
-        let mut caption = emoji_text(input.text(), input.custom_emoji());
-        for path in paths.into_iter().filter(|p| p.is_file()) {
-            let content = attachment_content(&path, std::mem::replace(&mut caption, json!({"@type": "formattedText", "text": ""})));
-            let mut request = json!({
-                "@type": "sendMessage", "chat_id": chat_id, "input_message_content": content,
-            });
-            if let Some(reply) = self.reply_to.take() {
-                request["reply_to"] = json!({"@type": "inputMessageReplyToMessage", "message_id": reply});
-            }
-            self.convo_decorate_send(&mut request);
-            self.request_logged(request, cx);
-        }
-        self.composer.update(cx, |input, cx| input.clear(cx));
-        self.scroll_to_bottom(cx);
-    }
-
     fn pick_files(&mut self, cx: &mut Context<Self>) {
         let Some(open) = &self.store.open else { return };
         let (chat_id, epoch) = (open.chat_id, open.epoch);
@@ -1420,13 +1413,13 @@ impl Hotline {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Send".into()),
+            prompt: Some("Preview".into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = paths.await {
                 this.update(cx, |this, cx| {
                     if std::sync::Arc::ptr_eq(&td, &this.store.td) && this.store.window_is(chat_id, epoch) {
-                        this.send_files(paths, cx);
+                        this.preview_attachments(paths, cx);
                     } else {
                         this.show_notice("Conversation changed. Choose the files again.", cx);
                     }
@@ -1439,7 +1432,7 @@ impl Hotline {
 
     fn dropped(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
         self.drop_hover = false;
-        self.send_files(paths.paths().to_vec(), cx);
+        self.preview_attachments(paths.paths().to_vec(), cx);
     }
 
     // -- message actions ----------------------------------------------------
@@ -1670,6 +1663,8 @@ impl Hotline {
         } else if self.menu.take().is_some() {
             self.restore_popup_focus(window, cx);
             cx.notify();
+        } else if self.attachments.is_some() {
+            self.cancel_attachments(cx);
         } else if self.secret_dismiss(cx) {
         } else if self.create.open {
             self.close_create(cx);
@@ -1822,6 +1817,9 @@ impl Render for Hotline {
         let frame = frame_log::begin();
         let ready = self.store.auth == Auth::Ready;
         self.track_motion();
+        if self.attachments.as_ref().is_some_and(|p| !p.matches(&self.store, self.reply_to)) {
+            self.cancel_attachments(cx);
+        }
         self.sync_modal_focus(window, cx);
         // An id here would make GPUI track pressed state across the entire
         // window and refresh every cached region on mouse down and up.
@@ -1920,6 +1918,7 @@ impl Render for Hotline {
             .children(self.render_topics_overlay(window, cx))
             .children(self.render_create(window, cx))
             .children(self.render_secret_sheet(cx))
+            .children(self.render_attachments(window, cx))
             .children(self.render_root_notice(window))
             .children(self.render_menu(window, cx))
             .child(self.regions.overlay_pulse(cx))

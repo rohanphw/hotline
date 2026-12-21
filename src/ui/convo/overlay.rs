@@ -521,6 +521,7 @@ impl Hotline {
             Some(
                 div()
                     .id(ElementId::NamedInteger("forward-to".into(), chat_id as u64))
+                    .flex_none()
                     .h(px(52.))
                     .px(px(8.))
                     .gap(px(11.))
@@ -556,6 +557,7 @@ impl Hotline {
                 .map(|(ix, topic)| {
                     div()
                         .id(ElementId::NamedInteger("forward-topic".into(), topic as u64))
+                        .flex_none()
                         .h(px(44.))
                         .px(px(12.))
                         .gap(px(10.))
@@ -576,6 +578,7 @@ impl Hotline {
                 rows.push(
                     div()
                         .id("forward-more-topics")
+                        .flex_none()
                         .p(px(12.))
                         .cursor_pointer()
                         .child("Load more topics")
@@ -601,17 +604,30 @@ impl Hotline {
                 .child(text)
                 .into_any_element()
         } else {
-            div().id("forward-list").max_h(px(364.)).overflow_y_scroll().px(px(8.)).pb(px(8.)).flex().flex_col().children(rows).into_any_element()
+            div()
+                .id("forward-list")
+                .min_h_0()
+                .max_h(px(364.))
+                .overflow_y_scroll()
+                .track_scroll(&forward.scroll)
+                .px(px(8.))
+                .flex()
+                .flex_col()
+                .children(rows)
+                .into_any_element()
         };
 
         let card = div()
             .w(px(400.))
+            .max_h(window.viewport_size().height - px(40.))
+            .pb(px(8.))
             .flex()
             .flex_col()
             .when(forward.sending, |card| card.opacity(0.7))
             .child(
                 div()
                     .h(px(52.))
+                    .flex_none()
                     .pl(px(18.))
                     .pr(px(10.))
                     .flex()
@@ -622,13 +638,14 @@ impl Hotline {
                             .flex()
                             .items_center()
                             .gap(px(4.))
+                            .min_w_0()
                             .when(forward.forum.is_some(), |title| {
                                 title.child(
                                     icon_button("forward-back", ic::CHEVRON_LEFT, 28.)
                                         .on_click(cx.listener(|this, _, _, cx| this.forward_back(cx))),
                                 )
                             })
-                            .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(match forward.forum {
+                            .child(div().truncate().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(match forward.forum {
                                 Some(forum) => store.chats.get(&forum).map(|c| c.title.clone()).unwrap_or_else(|| "Choose a topic".into()),
                                 None if forward.ids.len() == 1 => "Forward message".into(),
                                 None => SharedString::from("Forward messages"),
@@ -637,7 +654,7 @@ impl Hotline {
                     .child(icon_button("forward-close", ic::CLOSE, 32.).on_click(cx.listener(|this, _, window, cx| this.close_forward(window, cx)))),
             )
             .child(
-                div().px(px(12.)).pb(px(10.)).child(
+                div().flex_none().px(px(12.)).pb(px(10.)).child(
                     div()
                         .h(px(38.))
                         .px(px(12.))
@@ -653,7 +670,7 @@ impl Hotline {
                 ),
             )
             .when_some(forward.error.clone(), |card, error| {
-                card.child(div().px(px(18.)).pb(px(8.)).text_size(px(13.)).text_color(theme::DANGER).child(error))
+                card.child(div().flex_none().px(px(18.)).pb(px(8.)).text_size(px(13.)).text_color(theme::DANGER).child(error))
             })
             .child(body)
             // Arrow keys move through the list while the search field has focus.

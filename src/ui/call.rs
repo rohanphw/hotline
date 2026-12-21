@@ -855,6 +855,7 @@ pub(super) fn screen_picker(sources: &[CaptureSource], group: bool, cx: &mut Con
         let key = source.key.clone();
         div()
             .id(("screen-source", ix))
+            .flex_none()
             .map(crate::ui::widgets::tab_button)
             .h(px(38.))
             .px(px(12.))
@@ -873,12 +874,15 @@ pub(super) fn screen_picker(sources: &[CaptureSource], group: bool, cx: &mut Con
         .absolute()
         .left_0()
         .right_0()
+        .top(px(52.))
         .bottom(px(150.))
         .flex()
+        .items_end()
         .justify_center()
         .child(motion::appear(
             div()
                 .id("screen-picker")
+                .max_h_full()
                 .occlude()
                 .w(px(320.))
                 .p(px(8.))
@@ -893,6 +897,7 @@ pub(super) fn screen_picker(sources: &[CaptureSource], group: bool, cx: &mut Con
                 .child(
                     div()
                         .px(px(12.))
+                        .flex_none()
                         .pt(px(6.))
                         .pb(px(8.))
                         .flex()
@@ -902,7 +907,7 @@ pub(super) fn screen_picker(sources: &[CaptureSource], group: bool, cx: &mut Con
                             this.close_screen_picker(group, cx);
                         }))),
                 )
-                .child(div().id("screen-sources").max_h(px(300.)).overflow_y_scroll().flex().flex_col().gap(px(2.)).children(rows)),
+                .child(div().id("screen-sources").min_h_0().max_h(px(300.)).overflow_y_scroll().flex().flex_col().gap(px(2.)).children(rows)),
             "screen-picker-in",
             motion::FAST,
             6.,

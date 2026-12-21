@@ -7,7 +7,7 @@ mod overlay;
 
 use std::{collections::HashMap, ops::Range, time::Duration};
 
-use gpui::{AnyWindowHandle, App, AppContext, Context, Entity, Focusable, ListOffset, SharedString, Subscription, Window, px};
+use gpui::{AnyWindowHandle, App, AppContext, Context, Entity, Focusable, ListOffset, ScrollHandle, SharedString, Subscription, Window, px};
 use serde_json::{Value, json};
 
 use logic::TgLink;
@@ -51,6 +51,7 @@ pub(super) struct Forward {
     base: Vec<i64>,
     results: Option<Vec<i64>>,
     selected: usize,
+    scroll: ScrollHandle,
     seq: u64,
     sending: bool,
     error: Option<SharedString>,
@@ -1445,6 +1446,22 @@ impl Hotline {
         .detach();
     }
 
+    pub(super) fn resend_message(&mut self, chat_id: i64, message_id: i64, cx: &mut Context<Self>) {
+        self.menu = None;
+        cx.notify();
+        let Some(request) = self.store.find_message(message_id).filter(|m| m.chat_id == chat_id).and_then(Message::resend_request) else {
+            return;
+        };
+        let response = self.store.td.request(request);
+        cx.spawn(async move |this, cx| {
+            // TDLib replaces the failed bubble via updates. A null entry means it declined the retry.
+            if !response.await.is_ok_and(|result| result["messages"][0].is_object()) {
+                this.update(cx, |this, cx| this.show_notice("Couldn’t resend this message.", cx)).ok();
+            }
+        })
+        .detach();
+    }
+
     /// Context menu "Delete": ask how, when there is a choice to make.
     pub(super) fn delete_asking(&mut self, message_id: i64, cx: &mut Context<Self>) {
         self.menu = None;
@@ -1532,6 +1549,7 @@ impl Hotline {
             base,
             results: None,
             selected: 0,
+            scroll: ScrollHandle::new(),
             seq: 0,
             sending: false,
             error: None,
@@ -1560,6 +1578,7 @@ impl Hotline {
         let Some(forward) = self.convo.forward.as_mut() else { return };
         forward.seq += 1;
         forward.selected = 0;
+        forward.scroll.scroll_to_item(0);
         forward.error = None;
         // Choosing a topic: the search narrows the topics.
         if forward.forum.is_some() {
@@ -1611,6 +1630,7 @@ impl Hotline {
         let count = topics.unwrap_or(forward.shown().len()) as isize;
         if count > 0 {
             forward.selected = (forward.selected as isize + delta).clamp(0, count - 1) as usize;
+            forward.scroll.scroll_to_item(forward.selected);
             cx.notify();
         }
     }
@@ -1645,6 +1665,7 @@ impl Hotline {
         forward.forum = Some(chat_id);
         forward.topic_query.clear();
         forward.selected = 0;
+        forward.scroll.scroll_to_item(0);
         forward.error = None;
         self.convo.forward_search.update(cx, |input, cx| input.clear(cx));
         self.topics_pick(chat_id, "", cx);
@@ -1657,6 +1678,7 @@ impl Hotline {
         forward.forum = None;
         forward.topic_query.clear();
         forward.selected = 0;
+        forward.scroll.scroll_to_item(0);
         forward.error = None;
         self.convo.forward_search.update(cx, |input, cx| input.clear(cx));
         cx.notify();
