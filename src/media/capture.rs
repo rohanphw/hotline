@@ -119,7 +119,7 @@ impl Video {
 /// Give up on a recording. Stopping the hardware blocks for a moment, so it
 /// happens on another thread; the unfinished file is deleted there.
 pub fn discard<T: Send + 'static>(recording: T) {
-    std::thread::spawn(move || drop(recording));
+    std::thread::spawn(move || objc2::rc::autoreleasepool(|_| drop(recording)));
 }
 
 /// A fresh file name for a recording in `directory` (which is created).
@@ -144,7 +144,7 @@ pub fn sweep(directory: &Path, days: u64) {
             .ok()
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age > limit);
-        let ours = matches!(entry.path().extension().and_then(|e| e.to_str()), Some("ogg" | "mp4" | "jpg"));
+        let ours = matches!(entry.path().extension().and_then(|e| e.to_str()), Some("ogg" | "mp4" | "jpg" | "webp"));
         if old && ours {
             std::fs::remove_file(entry.path()).ok();
         }

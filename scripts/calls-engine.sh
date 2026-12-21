@@ -61,15 +61,17 @@ if [ ! -f "$out/lib/libdav1d.a" ]; then
   meson install -C "$src/dav1d/build" >/dev/null
 fi
 
-if [ ! -f "$out/lib/libavcodec.a" ]; then
-  step "ffmpeg (minimal, LGPL: software H.264 decoding only)"
+if [ ! -f "$out/lib/.broadcast-codecs" ]; then
+  step "ffmpeg (minimal, LGPL: call and broadcast decoding)"
   checkout https://github.com/FFmpeg/FFmpeg.git "$src/ffmpeg" "$FFMPEG_REV"
   ( cd "$src/ffmpeg"
     ./configure --prefix="$out" --disable-programs --disable-doc --disable-network \
       --disable-autodetect --disable-everything --disable-iamf --enable-static --disable-shared \
-      --enable-decoder=h264 --enable-parser=h264 >/dev/null
+      --enable-decoder=h264,hevc,vp8,vp9,opus,aac --enable-parser=h264,hevc,vp8,vp9,opus,aac \
+      --enable-demuxer=ogg,mov,matroska,mpegts >/dev/null
     make -j"$jobs" >/dev/null
     make install >/dev/null )
+  touch "$out/lib/.broadcast-codecs"
 fi
 
 if [ ! -f "$out/lib/librnnoise.a" ]; then

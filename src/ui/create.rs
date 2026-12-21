@@ -9,7 +9,7 @@ mod view;
 use std::time::Duration;
 
 use gpui::{
-    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, PathPromptOptions, ScrollStrategy, SharedString,
+    App, ClipboardItem, Context, Entity, FocusHandle, PathPromptOptions, ScrollStrategy, SharedString,
     Subscription, UniformListScrollHandle, Window, prelude::*,
 };
 use serde_json::Value;
@@ -31,6 +31,8 @@ enum Page {
     ChannelType,
     ChannelMembers,
     Contact,
+    /// People to start a secret chat with.
+    SecretPeople,
 }
 
 impl Page {
@@ -43,12 +45,13 @@ impl Page {
             Page::ChannelType => "Channel Type",
             Page::ChannelMembers => "Add Subscribers",
             Page::Contact => "New Contact",
+            Page::SecretPeople => "New Secret Chat",
         }
     }
 
     /// Pages that are a searchable list of people.
     fn lists_people(self) -> bool {
-        matches!(self, Page::Start | Page::GroupMembers | Page::ChannelMembers)
+        matches!(self, Page::Start | Page::GroupMembers | Page::ChannelMembers | Page::SecretPeople)
     }
 
     /// Pages where people are ticked rather than opened.
@@ -344,7 +347,7 @@ impl State {
     /// The text fields of the current page, in tab order.
     fn fields(&self) -> &'static [Field] {
         match self.page {
-            Page::Start | Page::GroupMembers | Page::ChannelMembers => &[Field::Search],
+            Page::Start | Page::GroupMembers | Page::ChannelMembers | Page::SecretPeople => &[Field::Search],
             Page::GroupDetails => &[Field::GroupTitle],
             Page::ChannelDetails => &[Field::ChannelTitle, Field::ChannelAbout],
             Page::ChannelType if self.public => &[Field::Username],
@@ -365,7 +368,7 @@ impl State {
 }
 
 impl Hotline {
-    pub(super) fn open_create(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.create.open {
             return;
         }
@@ -374,6 +377,7 @@ impl Hotline {
         self.create.clear_fields(cx);
         self.create.pending_open = None;
         self.create.refocus_app = false;
+        self.keyboard.create_return = window.focused(cx);
         self.create.open = true;
         self.create.open_seq += 1;
         self.load_contacts(cx);
@@ -387,7 +391,7 @@ impl Hotline {
         }
         match self.create.page {
             Page::Start => self.create_dismiss(cx),
-            Page::GroupMembers | Page::ChannelDetails | Page::Contact => self.create_go(Page::Start, cx),
+            Page::GroupMembers | Page::ChannelDetails | Page::Contact | Page::SecretPeople => self.create_go(Page::Start, cx),
             Page::GroupDetails => self.create_go(Page::GroupMembers, cx),
             Page::ChannelMembers => self.create_go(Page::ChannelType, cx),
             // The channel already exists; leaving shows it.
@@ -538,7 +542,9 @@ impl Hotline {
         let (users, me) = (&self.store.users, self.store.me);
         let query = create.query(cx);
         let picking = create.page.picks_people();
-        let no_bots = create.page == Page::ChannelMembers;
+        // Secret chats can't be had with bots, nor with groups.
+        let secret = create.page == Page::SecretPeople;
+        let no_bots = create.page == Page::ChannelMembers || secret;
 
         let contacts = create.contacts.as_deref().unwrap_or(&[]);
         let people = model::filter_people(contacts, &create.found, users, me, &query);
@@ -555,7 +561,7 @@ impl Hotline {
                     }
                     Row::Person(user)
                 }
-                None if picking => continue,
+                None if picking || secret => continue,
                 None => Row::Chat(*chat_id),
             };
             if !global.contains(&row) {
@@ -676,7 +682,12 @@ impl Hotline {
         self.create.error = None;
         cx.notify();
         let seq = self.create.opening_seq;
-        self.create_request(model::private_chat(user_id), cx, move |this, result, cx| {
+        let request = if self.create.page == Page::SecretPeople {
+            Self::new_secret_chat_request(user_id)
+        } else {
+            model::private_chat(user_id)
+        };
+        self.create_request(request, cx, move |this, result, cx| {
             // The dialog moved to another page meanwhile: not wanted any more.
             if this.create.opening_seq != seq {
                 return;
@@ -722,7 +733,7 @@ impl Hotline {
         let first = self.create.rows.iter().copied().find(|row| !matches!(row, Row::Header(_)));
         let typed = !self.create.query(cx).is_empty();
         match self.create.page {
-            Page::Start => {
+            Page::Start | Page::SecretPeople => {
                 if let Some(row) = first.filter(|_| typed) {
                     self.create_activate(row, cx);
                 }
@@ -742,7 +753,7 @@ impl Hotline {
             return;
         }
         match self.create.page {
-            Page::Start => {}
+            Page::Start | Page::SecretPeople => {}
             Page::GroupMembers => self.create_go(Page::GroupDetails, cx),
             Page::GroupDetails => self.create_group(cx),
             Page::ChannelDetails => self.create_channel(cx),
@@ -752,19 +763,13 @@ impl Hotline {
         }
     }
 
-    /// Tab and Shift-Tab move between the page's fields.
+    /// Keep traversal inside the dialog, including actions and search results.
     fn create_tab(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let fields = self.create.fields();
-        if fields.is_empty() {
-            return;
+        let previous = window.focused(cx);
+        if backwards { window.focus_prev(cx); } else { window.focus_next(cx); }
+        if !self.create.focus.contains_focused(window, cx) {
+            window.focus(previous.as_ref().unwrap_or(&self.create.focus), cx);
         }
-        let focused = fields.iter().position(|field| self.create.input(*field).focus_handle(cx).is_focused(window));
-        let next = match focused {
-            Some(ix) if backwards => (ix + fields.len() - 1) % fields.len(),
-            Some(ix) => (ix + 1) % fields.len(),
-            None => 0,
-        };
-        window.focus(&self.create.input(fields[next]).focus_handle(cx), cx);
         cx.notify();
     }
 

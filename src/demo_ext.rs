@@ -3,19 +3,43 @@
 
 use serde_json::Value;
 
+mod calls;
 mod convo;
 mod create;
 mod info;
 mod manage;
+mod media;
 mod recorder;
+mod secret;
+mod stories;
+mod topics;
+pub mod stickers;
 
+pub use calls::handle as handle_calls;
 pub use recorder::recorded;
+pub use secret::{CHAT as SECRET_CHAT, history as secret_history, initial_updates as secret_initial_updates};
+pub use topics::{initial_updates as topics_initial_updates, seed as topics_seed};
 
 /// Chats created in the demo (by `create`) get ids from here up; the
 /// canned demo chats are all below.
 const FIRST_CREATED_ID: i64 = 200;
 
 pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
+    // Secret chats answer only about themselves, before anyone else.
+    if let Some(answer) = secret::handle(request) {
+        return Some(answer);
+    }
+    // Stories answer only their own requests, whoever posted them.
+    if let Some(answer) = stories::handle(request) {
+        return Some(answer);
+    }
+    // The demo forum answers for itself.
+    if let Some(answer) = topics::handle(request) {
+        return Some(answer);
+    }
+    if let Some(answer) = stickers::handle(request) {
+        return Some(answer);
+    }
     let kind = request["@type"].as_str().unwrap_or("");
     // A request about a chat goes to whoever owns that chat first.
     let target = ["chat_id", "supergroup_id", "basic_group_id"]
@@ -68,4 +92,5 @@ pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
         .or_else(|| manage::handle(request))
         .or_else(|| create::handle(request))
         .or_else(|| convo::handle(request))
+        .or_else(|| media::handle(request))
 }

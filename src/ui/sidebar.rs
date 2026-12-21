@@ -74,6 +74,7 @@ impl Hotline {
                         let color: Rgba = if selected { theme::ACCENT } else { theme::TEXT_DIM };
                         div()
                             .id(("rail-item", ix))
+                            .map(crate::ui::widgets::tab_button)
                             .h(px(58.))
                             .flex_none()
                             .relative()
@@ -196,13 +197,19 @@ impl Hotline {
                     .unwrap_or_else(|| "Chats".into()),
             },
         };
-        let title = div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(title);
+        let title = div().max_w(px(246.)).truncate().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(title);
         // "New chat" sits at the right edge of the header.
         let compose = div().absolute().right(px(10.)).top(px(8.)).child(
             // Occluded, so pressing it doesn't start dragging the window.
             icon_button("new-chat", ic::EDIT, 32.).occlude().on_click(cx.listener(|this, _, window, cx| this.open_create(window, cx))),
         );
-        let header = drag_strip().h(px(48.)).relative().flex().items_center().justify_center().child(compose).child(
+        let header = drag_strip().h(px(48.)).relative().flex().items_center().justify_center().child(compose)
+            .when(self.app_lock.enabled, |header| header.child(
+                div().absolute().left(px(10.)).top(px(8.)).child(
+                    icon_button("lock-hotline", ic::LOCK, 32.).occlude()
+                        .on_click(cx.listener(|this, _, _, cx| this.lock_now(cx))),
+                ),
+            )).child(
             // While the connection is being established the title breathes.
             // Not while simply offline: that can last for hours, and a
             // repeating animation repaints the whole time.
@@ -213,7 +220,16 @@ impl Hotline {
             },
         );
 
-        let search = div().px(px(12.)).pb(px(10.)).flex_none().child(
+        let search = div().px(px(12.)).pb(px(10.)).flex_none()
+            .capture_action(cx.listener(|this, _: &crate::input::Down, window, cx| {
+                this.focus_chats(window, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &crate::input::Up, window, cx| {
+                this.focus_chats(window, cx);
+                cx.stop_propagation();
+            }))
+            .child(
             div()
                 .h(px(36.))
                 .pl(px(13.))
@@ -234,6 +250,7 @@ impl Hotline {
                     field.child(
                         div()
                             .id("clear-search")
+                            .map(crate::ui::widgets::tab_button)
                             .size(px(18.))
                             .flex_none()
                             .rounded_full()
@@ -253,6 +270,7 @@ impl Hotline {
                 }),
         );
 
+        let selected = if self.keyboard.list.is_focused(window) { self.selected_row() } else { None };
         let list: AnyElement = if count == 0 {
             let loading = !searching && self.loading_lists.contains(&self.list_key);
             let message = if searching {
@@ -288,7 +306,7 @@ impl Hotline {
                             this.store.chat_list(key).get(range.clone()).map(|s| s.to_vec()).unwrap_or_default()
                         }
                     };
-                    ids.into_iter().map(|id| this.render_chat_row(id, cx)).collect::<Vec<_>>()
+                    ids.into_iter().map(|id| this.render_chat_row(id, selected == Some(id), cx)).collect::<Vec<_>>()
                 }),
             )
             .track_scroll(&self.chats_scroll)
@@ -307,11 +325,15 @@ impl Hotline {
             .pb(px(6.))
             .child(header)
             .child(search)
-            .child(list)
+            .children(self.render_story_strip(cx))
+            .child(div().id("chat-list").flex().flex_1().min_h_0().flex_col()
+                .track_focus(&self.keyboard.list)
+                .when(count == 0, |list| list.focus_visible(|s| s.border_1().border_color(theme::ACCENT)))
+                .child(list))
             .into_any_element()
     }
 
-    fn render_chat_row(&self, chat_id: i64, cx: &mut Context<Self>) -> AnyElement {
+    fn render_chat_row(&self, chat_id: i64, selected: bool, cx: &mut Context<Self>) -> AnyElement {
         let store = &self.store;
         let row = div()
             .id(ElementId::NamedInteger("chat".into(), chat_id as u64))
@@ -329,7 +351,6 @@ impl Hotline {
         let pinned = chat.is_pinned(self.list_key) && self.results.is_none();
         let title: SharedString = if saved { "Saved Messages".into() } else { chat.title.clone() };
         let dim: Rgba = theme::TEXT_DIM;
-        let (premium, verified) = store.chat_badges(chat);
 
         let online = !saved
             && chat
@@ -354,7 +375,6 @@ impl Hotline {
         let kind_icon = match chat.kind {
             ChatKind::Channel { .. } => Some(ic::MEGAPHONE),
             ChatKind::Supergroup { .. } | ChatKind::BasicGroup { .. } => Some(ic::GROUP),
-            ChatKind::Secret { .. } => Some(ic::LOCK),
             ChatKind::Private { user_id } if store.users.get(&user_id).is_some_and(|u| u.is_bot) => Some(ic::BOT),
             _ => None,
         };
@@ -368,19 +388,23 @@ impl Hotline {
         });
         let time = chat.last.as_ref().map(|m| util::list_time(m.date)).unwrap_or_default();
 
+        // Secret chats: a green lock and title, as in the official apps.
+        let secret = matches!(chat.kind, ChatKind::Secret { .. });
         let top = div()
             .flex()
             .items_center()
             .gap(px(5.))
+            .when(secret, |line| line.child(icon(ic::LOCK, 13., super::secret::GREEN)))
             .child(
                 div()
                     .min_w_0()
                     .truncate()
                     .text_size(px(15.))
                     .font_weight(FontWeight::SEMIBOLD)
+                    .when(secret, |title| title.text_color(super::secret::GREEN))
                     .child(title),
             )
-            .children(name_badges(premium, verified, 14.))
+            .children(name_badges(store, store.chat_badges(chat), 14.))
             .when_some(kind_icon, |line, path| line.child(icon(path, 13., theme::TEXT_FAINT)))
             .when(muted, |line| line.child(icon(ic::MUTE, 13., theme::TEXT_FAINT)))
             .child(div().flex_1())
@@ -394,7 +418,15 @@ impl Hotline {
         } else if !chat.draft.is_empty() && !active {
             div()
                 .child(line().text_color(theme::DANGER).child("Draft"))
-                .child(line().text_color(dim).child(chat.draft.clone()))
+                .child(line().text_color(dim).child(chat.draft.text.clone()))
+        } else if let Some(topic) = self.topic_of_last_message(chat) {
+            // In a forum: the topic, then who wrote what in it.
+            let text: SharedString = if chat.preview_sender.is_empty() {
+                chat.preview.clone()
+            } else {
+                format!("{}: {}", chat.preview_sender, chat.preview).into()
+            };
+            div().child(line().child(topic)).child(line().text_color(dim).child(text))
         } else if chat.preview_sender.is_empty() {
             div().child(div().max_h(px(36.)).overflow_hidden().line_clamp(2).text_ellipsis().text_color(dim).child(chat.preview.clone()))
         } else {
@@ -471,8 +503,10 @@ impl Hotline {
                 .flex()
                 .items_center()
                 .cursor_pointer()
+                .id("chat-row-hover")
                 .when(!active, |inner| inner.hover(|s| s.bg(theme::HOVER)))
                 .children(highlight)
+                .when(selected, |inner| inner.child(div().absolute().inset_0().rounded(px(theme::RADIUS_ROW)).border_2().border_color(theme::ACCENT)))
                 .child(picture)
                 .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.)).child(top).child(bottom)),
         )

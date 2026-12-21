@@ -483,6 +483,7 @@ impl Hotline {
         let link = |id: &'static str, glyph: &'static str, color: u32, title: &'static str, value: SharedString, page: Page, cx: &mut Context<Self>| {
             row()
                 .id(id)
+                .map(crate::ui::widgets::tab_button)
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::hexa(0xffffff, 0.03)))
                 .child(icon_tile(glyph, theme::hex(color), 28.))

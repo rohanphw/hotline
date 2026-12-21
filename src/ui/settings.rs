@@ -113,6 +113,8 @@ enum Toggle {
     Banners,
     DockBadge,
     DockBounce,
+    LoopStickers,
+    CallSounds,
     ScopeEnabled(usize),
     ScopePreview(usize),
 }
@@ -249,7 +251,7 @@ impl State {
 }
 
 impl Hotline {
-    pub(super) fn open_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.open {
             return;
         }
@@ -257,6 +259,8 @@ impl Hotline {
         // they would swallow Escape without anything visibly closing.
         self.close_manage_fully(cx);
         self.close_info(cx);
+        self.keyboard.settings_return = window.focused(cx);
+        window.focus(&self.focus, cx);
         self.settings.open = true;
         self.close_password_form(cx);
         self.clear_password_inputs(cx);
@@ -268,6 +272,11 @@ impl Hotline {
 
     /// Escape inside Settings: leave an open form, then a sub-page, then Settings.
     pub(super) fn settings_escape(&mut self, cx: &mut Context<Self>) {
+        if self.app_lock.choosing {
+            self.app_lock.choosing = false;
+            cx.notify();
+            return;
+        }
         if self.close_password_form(cx) || self.close_folder_picker(cx) {
             return;
         }
@@ -279,6 +288,7 @@ impl Hotline {
 
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.close_password_form(cx);
+        self.app_lock.choosing = false;
         self.settings.open = false;
         self.settings.confirm = None;
         cx.notify();
@@ -287,6 +297,7 @@ impl Hotline {
     fn select_settings_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.settings.confirm = None;
         self.settings.toggled = None;
+        self.app_lock.choosing = false;
         if self.settings.page == page {
             // Already here: refresh what is shown, but keep unsaved profile edits.
             if page != Page::Profile {
@@ -307,6 +318,8 @@ impl Hotline {
             Page::Profile => self.load_profile(cx),
             Page::Notifications => (0..model::SCOPES.len()).for_each(|ix| self.load_scope(ix, cx)),
             Page::Privacy => {
+                self.app_lock.available = !self.demo && crate::local_auth::touch_id_available();
+                self.app_lock.error = None;
                 (0..model::PRIVACY.len()).for_each(|ix| self.load_privacy(ix, cx));
                 self.load_blocked(cx);
                 self.load_password_state(cx);
@@ -527,6 +540,8 @@ impl Hotline {
             Toggle::Banners => self.prefs.banners,
             Toggle::DockBadge => self.prefs.dock_badge,
             Toggle::DockBounce => self.prefs.dock_bounce,
+            Toggle::LoopStickers => self.prefs.loop_stickers,
+            Toggle::CallSounds => self.prefs.call_sounds,
             Toggle::ScopeEnabled(ix) => model::scope_enabled(scope(ix)?),
             Toggle::ScopePreview(ix) => model::scope_preview(scope(ix)?),
         })
@@ -549,6 +564,16 @@ impl Hotline {
                 self.refresh_dock_badge();
             }
             Toggle::DockBounce => self.prefs.dock_bounce = value,
+            Toggle::LoopStickers => {
+                self.prefs.loop_stickers = value;
+                super::stickers::set_loop(value);
+            }
+            Toggle::CallSounds => {
+                self.prefs.call_sounds = value;
+                if !value {
+                    crate::media::tones::stop();
+                }
+            }
             Toggle::ScopeEnabled(ix) | Toggle::ScopePreview(ix) => {
                 self.change_scope(ix, toggle, value, cx);
                 cx.notify();

@@ -333,7 +333,7 @@ impl Hotline {
         let body = match screen {
             Screen::Members(chat_id) => self.members_screen(chat_id, cx),
             _ => {
-                let sections = match screen {
+                let mut sections = match screen {
                     Screen::Chat(chat_id) => self.chat_page(chat_id, cx),
                     Screen::User { user_id, .. } => self.user_page(user_id, cx),
                     Screen::Add(chat_id) => self.add_page(chat_id, cx),
@@ -341,6 +341,14 @@ impl Hotline {
                     Screen::Restrict { user_id, .. } => self.restrict_page(user_id, cx),
                     Screen::Members(_) => Vec::new(),
                 };
+                // Stories kept on the profile, under the header and actions.
+                let profile = match screen {
+                    Screen::Chat(id) | Screen::User { user_id: id, .. } => id,
+                    _ => 0,
+                };
+                if let Some(row) = self.render_profile_stories(profile, cx) {
+                    sections.insert(sections.len().min(2), row);
+                }
                 let content = div()
                     .w_full()
                     .max_w(px(CONTENT_WIDTH))
@@ -374,8 +382,7 @@ impl Hotline {
         &self,
         picture: Div,
         name: SharedString,
-        premium: bool,
-        verified: bool,
+        badges: crate::store::NameBadges,
         subtitle: SharedString,
         lively: bool,
     ) -> AnyElement {
@@ -402,7 +409,7 @@ impl Hotline {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(name),
                     )
-                    .children(name_badges(premium, verified, 16.)),
+                    .children(name_badges(&self.store, badges, 16.)),
             )
             .child(
                 div()
@@ -550,11 +557,7 @@ impl Hotline {
                                     .items_center()
                                     .gap(px(4.))
                                     .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name.clone()))
-                                    .children(name_badges(
-                                        user.is_some_and(|u| u.premium),
-                                        user.is_some_and(|u| u.verified),
-                                        13.,
-                                    ))
+                                    .children(name_badges(store, user.map(|u| u.badges()).unwrap_or_default(), 13.))
                                     .when(user_id == store.me && !name.eq_ignore_ascii_case("you"), |line| {
                                         line.child(div().flex_none().text_size(px(12.)).text_color(theme::TEXT_FAINT).child("you"))
                                     }),
@@ -630,7 +633,6 @@ impl Hotline {
         let role = group.and_then(|g| g.role.as_ref());
         let defaults = group.map(|g| g.defaults).unwrap_or_default();
         let muted = store.is_muted(chat);
-        let (_, verified) = store.chat_badges(chat);
 
         // Header
         let count = match chat.kind {
@@ -660,10 +662,9 @@ impl Hotline {
             subtitle = format!("{subtitle}, {online} online");
         }
         let mut out = vec![self.info_header(
-            avatar(store, chat.photo, chat.accent, &chat.title, 92.),
+            self.story_ring(chat_id, avatar(store, chat.photo, chat.accent, &chat.title, 92.), 92., cx),
             chat.title.clone(),
-            false,
-            verified,
+            store.chat_badges(chat),
             subtitle.into(),
             false,
         )];
@@ -995,10 +996,9 @@ impl Hotline {
             user.map(|u| util::last_seen(u.status)).unwrap_or_default().into()
         };
         let mut out = vec![self.info_header(
-            avatar(store, user.and_then(|u| u.photo), user.map(|u| u.accent).unwrap_or(0), &name, 92.),
+            self.story_ring(user_id, avatar(store, user.and_then(|u| u.photo), user.map(|u| u.accent).unwrap_or(0), &name, 92.), 92., cx),
             name.clone(),
-            user.is_some_and(|u| u.premium) && !myself,
-            user.is_some_and(|u| u.verified),
+            user.map(|u| u.badges()).unwrap_or_default(),
             subtitle,
             online,
         )];
@@ -1021,6 +1021,16 @@ impl Hotline {
                     if muted { "Unmute" } else { "Mute" },
                     false,
                     cx.listener(move |this, _, _, cx| this.toggle_mute(id, cx)),
+                ));
+            }
+            if !myself && !is_bot && !secret {
+                let label = if self.secret_starting(user_id) { "Starting…" } else { "Secret Chat" };
+                actions.push(quick_action(
+                    "info-secret-chat",
+                    ic::LOCK,
+                    label,
+                    false,
+                    cx.listener(move |this, _, _, cx| this.start_secret_chat(user_id, cx)),
                 ));
             }
             out.push(div().w_full().flex().justify_center().gap(px(8.)).children(actions).into_any_element());
@@ -1049,13 +1059,8 @@ impl Hotline {
                 cx,
             ));
         }
-        if secret {
-            details.push(
-                row()
-                    .child(icon(ic::LOCK, 17., theme::ONLINE))
-                    .child(titled("Secret chat", Some("End-to-end encrypted on this device".into())))
-                    .into_any_element(),
-            );
+        if let Some(chat_id) = chat_id.filter(|_| secret) {
+            details.extend(self.secret_info_rows(chat_id, cx));
         }
         let retry = cx.listener(|this, _, _, cx| {
             if let Some(Screen::User { user_id, chat, via }) = this.info.screen() {
@@ -1169,7 +1174,7 @@ impl Hotline {
                     "info-delete-chat",
                     ic::TRASH,
                     "Delete chat",
-                    Some("Removes the conversation from your chat list"),
+                    Some(if secret { "Ends the secret chat and removes it from this Mac" } else { "Removes the conversation from your chat list" }),
                     "Delete",
                     Some(Confirm::DeleteChat),
                     true,

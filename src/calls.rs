@@ -55,6 +55,57 @@ pub enum Event {
     RemoteMedia { audio: bool, video: bool },
     /// A new video frame is available from `Session::remote_frame` / `local_frame`.
     Frame,
+    /// Screen sharing stopped on its own (the screen or window went away).
+    ScreenEnded,
+}
+
+/// A screen or window that can be shared.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaptureSource {
+    /// What `Session::set_screen` / `GroupSession::start_screen` take.
+    pub key: String,
+    /// The window's title; empty for a whole screen.
+    pub title: String,
+    pub window: bool,
+}
+
+impl CaptureSource {
+    /// How the source reads in the picker. `screens` is how many screens there are.
+    pub fn label(&self, index: usize, screens: usize) -> String {
+        match (self.window, screens) {
+            (true, _) => self.title.clone(),
+            (false, 0 | 1) => "Entire screen".into(),
+            (false, _) => format!("Screen {}", index + 1),
+        }
+    }
+}
+
+/// The endpoint under which our own screen share's frames arrive in a group call.
+pub const SCREEN_ENDPOINT: &str = "#screen";
+
+pub use engine::{capture_sources, screen_access};
+
+/// TDLib requests for video chats and screen sharing, built in one place so
+/// the demo backend's tests use the very same shapes.
+pub mod requests {
+    use serde_json::{Value, json};
+
+    /// Start a video chat in a group or channel right away.
+    pub fn create_video_chat(chat_id: i64) -> Value {
+        json!({"@type": "createVideoChat", "chat_id": chat_id, "title": "", "start_date": 0, "is_rtmp_stream": false})
+    }
+
+    /// Ask Telegram to carry our screen share, with the engine's join payload.
+    pub fn screen_sharing(call_id: i32, audio_source: u32, payload: &str) -> Value {
+        // TDLib's audio source ids are the same 32 bits, read as signed.
+        json!({"@type": "startGroupCallScreenSharing", "group_call_id": call_id,
+               "audio_source_id": audio_source as i32, "payload": payload})
+    }
+
+    /// A video chat title as Telegram takes it: trimmed, at most 64 characters.
+    pub fn clean_title(title: &str) -> String {
+        title.trim().chars().take(64).collect()
+    }
 }
 
 /// One relay or STUN/TURN server from `callStateReady`.
@@ -138,6 +189,10 @@ pub enum GroupEvent {
     JoinPayload { audio_source: u32, json: String },
     /// New audio levels or video frames are waiting to be read.
     Activity,
+    /// What to send to Telegram to start screen sharing.
+    ScreenPayload { audio_source: u32, json: String },
+    /// Screen sharing stopped on its own.
+    ScreenEnded,
 }
 
 /// A participant's video stream to receive.
@@ -180,6 +235,15 @@ mod engine {
         signal_bars: extern "C" fn(*mut c_void, c_int),
         frame: extern "C" fn(*mut c_void, c_int, *mut c_void),
         stopped: extern "C" fn(*mut c_void),
+        screen_ended: extern "C" fn(*mut c_void),
+    }
+
+    #[repr(C)]
+    struct HcCaptureSource {
+        key: [c_char; 64],
+        title: [c_char; 192],
+        is_window: c_int,
+        id: i64,
     }
 
     #[repr(C)]
@@ -221,8 +285,33 @@ mod engine {
         fn hc_call_receive_signaling(call: *mut HcCall, data: *const u8, len: usize);
         fn hc_call_set_muted(call: *mut HcCall, muted: c_int);
         fn hc_call_set_video(call: *mut HcCall, enabled: c_int);
+        fn hc_call_set_screen(call: *mut HcCall, source_key: *const c_char, camera: c_int);
         fn hc_call_relay_id(call: *mut HcCall) -> i64;
+        fn hc_screen_access(request: c_int) -> c_int;
+        fn hc_capture_sources(out: *mut HcCaptureSource, capacity: usize) -> usize;
         fn hc_call_stop(call: *mut HcCall);
+    }
+
+    /// Whether the app may record the screen; `request` shows macOS's prompt
+    /// if the user has not decided yet.
+    pub fn screen_access(request: bool) -> bool {
+        unsafe { hc_screen_access(request as c_int) != 0 }
+    }
+
+    /// Screens, then titled windows, that can be shared.
+    pub fn capture_sources() -> Vec<super::CaptureSource> {
+        const CAPACITY: usize = 64;
+        let mut raw: Vec<HcCaptureSource> = Vec::with_capacity(CAPACITY);
+        let count = unsafe { hc_capture_sources(raw.as_mut_ptr(), CAPACITY) }.min(CAPACITY);
+        unsafe { raw.set_len(count) };
+        let text = |chars: &[c_char]| unsafe { CStr::from_ptr(chars.as_ptr()) }.to_string_lossy().into_owned();
+        raw.iter()
+            .map(|source| super::CaptureSource {
+                key: text(&source.key),
+                title: text(&source.title),
+                window: source.is_window != 0,
+            })
+            .collect()
     }
 
     pub fn versions() -> (Vec<String>, i32) {
@@ -274,6 +363,10 @@ mod engine {
         if !shared.frame_queued.swap(true, Ordering::AcqRel) {
             let _ = shared.events.try_send(Event::Frame);
         }
+    }
+
+    extern "C" fn on_screen_ended(ctx: *mut c_void) {
+        let _ = shared(ctx).events.try_send(Event::ScreenEnded);
     }
 
     extern "C" fn on_stopped(ctx: *mut c_void) {
@@ -351,6 +444,7 @@ mod engine {
                 signal_bars: on_signal_bars,
                 frame: on_frame,
                 stopped: on_stopped,
+                screen_ended: on_screen_ended,
             };
             if !cfg!(test) {
                 unsafe { hc_request_access(video as c_int) };
@@ -378,6 +472,16 @@ mod engine {
                 *self.shared.local.lock().unwrap() = None;
             }
             unsafe { hc_call_set_video(self.raw, enabled as c_int) }
+        }
+
+        /// Send a screen or window instead of the camera; `None` stops sharing
+        /// and puts the camera back as `camera` says.
+        pub fn set_screen(&self, source: Option<&str>, camera: bool) {
+            if source.is_none() && !camera {
+                *self.shared.local.lock().unwrap() = None;
+            }
+            let key = CString::new(source.unwrap_or("")).unwrap_or_default();
+            unsafe { hc_call_set_screen(self.raw, key.as_ptr(), camera as c_int) }
         }
 
         /// The relay the call ended up using, reported to Telegram on hang-up.
@@ -425,6 +529,8 @@ mod engine {
         resolve: extern "C" fn(*mut c_void, u32) -> i64,
         frame: extern "C" fn(*mut c_void, *const c_char, *mut c_void),
         stopped: extern "C" fn(*mut c_void),
+        screen_payload: extern "C" fn(*mut c_void, u32, *const c_char),
+        screen_ended: extern "C" fn(*mut c_void),
     }
 
     #[repr(C)]
@@ -452,11 +558,16 @@ mod engine {
     unsafe extern "C" {
         fn hc_group_start(events: *const HcGroupEvents, log_path: *const c_char, silent: c_int) -> *mut HcGroup;
         fn hc_group_emit_join_payload(group: *mut HcGroup);
+        fn hc_group_stream_part(group: *mut HcGroup, timestamp: i64, duration: i32, audio: *const u8, audio_size: usize,
+                                video: *const u8, video_size: usize);
         fn hc_group_set_join_response(group: *mut HcGroup, json: *const c_char);
         fn hc_group_set_muted(group: *mut HcGroup, muted: c_int);
         fn hc_group_set_video(group: *mut HcGroup, enabled: c_int);
         fn hc_group_set_video_channels(group: *mut HcGroup, channels: *const HcVideoChannel, count: usize);
         fn hc_group_participants_changed(group: *mut HcGroup);
+        fn hc_group_screen_start(group: *mut HcGroup, source_key: *const c_char);
+        fn hc_group_screen_set_join_response(group: *mut HcGroup, json: *const c_char);
+        fn hc_group_screen_stop(group: *mut HcGroup);
         fn hc_group_stop(group: *mut HcGroup);
     }
 
@@ -469,6 +580,8 @@ mod engine {
         /// Latest frame per video endpoint ("" is our camera).
         frames: Mutex<HashMap<String, Frame>>,
         activity_queued: AtomicBool,
+        /// Our screen is being shared: its preview frames are wanted.
+        sharing: AtomicBool,
     }
 
     impl GroupShared {
@@ -513,8 +626,21 @@ mod engine {
         let frame = Frame(unsafe { CFRetained::from_raw(pixels) });
         let endpoint = unsafe { CStr::from_ptr(endpoint) }.to_string_lossy().into_owned();
         let shared = group_shared(ctx);
+        // A frame of a share that has just been stopped, still on its way.
+        if endpoint == super::SCREEN_ENDPOINT && !shared.sharing.load(Ordering::Acquire) {
+            return;
+        }
         shared.frames.lock().unwrap().insert(endpoint, frame);
         shared.activity();
+    }
+
+    extern "C" fn group_screen_payload(ctx: *mut c_void, audio_source: u32, json: *const c_char) {
+        let json = unsafe { CStr::from_ptr(json) }.to_string_lossy().into_owned();
+        let _ = group_shared(ctx).events.try_send(GroupEvent::ScreenPayload { audio_source, json });
+    }
+
+    extern "C" fn group_screen_ended(ctx: *mut c_void) {
+        let _ = group_shared(ctx).events.try_send(GroupEvent::ScreenEnded);
     }
 
     extern "C" fn group_stopped(ctx: *mut c_void) {
@@ -536,6 +662,7 @@ mod engine {
                 levels: Mutex::new(HashMap::new()),
                 frames: Mutex::new(HashMap::new()),
                 activity_queued: AtomicBool::new(false),
+                sharing: AtomicBool::new(false),
             });
             let ctx = Arc::into_raw(shared.clone()) as *mut c_void;
             let table = HcGroupEvents {
@@ -546,6 +673,8 @@ mod engine {
                 resolve: group_resolve,
                 frame: group_frame,
                 stopped: group_stopped,
+                screen_payload: group_screen_payload,
+                screen_ended: group_screen_ended,
             };
             let log_path = CString::new(std::env::var("HOTLINE_CALL_LOG").unwrap_or_default()).unwrap_or_default();
             if !cfg!(test) {
@@ -562,6 +691,13 @@ mod engine {
         /// Ask for a join payload; it arrives as `GroupEvent::JoinPayload`.
         pub fn request_join_payload(&self) {
             unsafe { hc_group_emit_join_payload(self.raw) }
+        }
+
+        /// Queue a broadcast segment on the media engine's decoder thread.
+        pub fn stream_part(&self, timestamp: i64, duration: i32, audio: &[u8], video: &[u8]) {
+            unsafe {
+                hc_group_stream_part(self.raw, timestamp, duration, audio.as_ptr(), audio.len(), video.as_ptr(), video.len())
+            }
         }
 
         /// Hand over Telegram's answer to our join request.
@@ -582,6 +718,30 @@ mod engine {
                 self.shared.frames.lock().unwrap().remove("");
             }
             unsafe { hc_group_set_video(self.raw, enabled as c_int) }
+        }
+
+        /// Start sharing a screen or window; the join payload arrives as
+        /// `GroupEvent::ScreenPayload`.
+        pub fn start_screen(&self, source: &str) {
+            if let Ok(key) = CString::new(source) {
+                self.shared.sharing.store(true, Ordering::Release);
+                unsafe { hc_group_screen_start(self.raw, key.as_ptr()) }
+            }
+        }
+
+        /// Hand over Telegram's answer to `startGroupCallScreenSharing`.
+        pub fn set_screen_response(&self, json: &str) {
+            if let Ok(json) = CString::new(json) {
+                unsafe { hc_group_screen_set_join_response(self.raw, json.as_ptr()) }
+            }
+        }
+
+        pub fn stop_screen(&self) {
+            // Frames still in flight are dropped from here on, so the
+            // preview is not brought back by one arriving late.
+            self.shared.sharing.store(false, Ordering::Release);
+            unsafe { hc_group_screen_stop(self.raw) }
+            self.shared.frames.lock().unwrap().remove(super::SCREEN_ENDPOINT);
         }
 
         /// Tell the engine who is behind each audio source.
@@ -623,7 +783,9 @@ mod engine {
                 .collect();
             {
                 let wanted: std::collections::HashSet<&str> = channels.iter().map(|c| c.endpoint.as_str()).collect();
-                self.shared.frames.lock().unwrap().retain(|endpoint, _| endpoint.is_empty() || wanted.contains(endpoint.as_str()));
+                self.shared.frames.lock().unwrap().retain(|endpoint, _| {
+                    endpoint.is_empty() || endpoint == super::SCREEN_ENDPOINT || wanted.contains(endpoint.as_str())
+                });
             }
             unsafe { hc_group_set_video_channels(self.raw, raw.as_ptr(), raw.len()) }
         }
@@ -737,10 +899,18 @@ mod engine {
 
     use serde_json::Value;
 
-    use super::{Event, Frame, GroupEvent, VideoChannel};
+    use super::{CaptureSource, Event, Frame, GroupEvent, VideoChannel};
 
     pub fn versions() -> (Vec<String>, i32) {
         (vec!["13.0.0".into()], 92)
+    }
+
+    pub fn screen_access(_: bool) -> bool {
+        false
+    }
+
+    pub fn capture_sources() -> Vec<CaptureSource> {
+        Vec::new()
     }
 
     /// Stand-in for builds without the media engine; never constructed.
@@ -751,10 +921,14 @@ mod engine {
             None
         }
         pub fn request_join_payload(&self) {}
+        pub fn stream_part(&self, _: i64, _: i32, _: &[u8], _: &[u8]) {}
         pub fn set_join_response(&self, _: &str) {}
         pub fn set_muted(&self, _: bool) {}
         pub fn set_video(&self, _: bool) {}
         pub fn set_sources(&self, _: HashMap<u32, i64>) {}
+        pub fn start_screen(&self, _: &str) {}
+        pub fn set_screen_response(&self, _: &str) {}
+        pub fn stop_screen(&self) {}
         pub fn set_video_channels(&self, _: &[VideoChannel]) {}
         pub fn levels(&self) -> HashMap<u32, (f32, bool)> {
             HashMap::new()
@@ -774,6 +948,7 @@ mod engine {
         pub fn receive_signaling(&self, _: &[u8]) {}
         pub fn set_muted(&self, _: bool) {}
         pub fn set_video(&self, _: bool) {}
+        pub fn set_screen(&self, _: Option<&str>, _: bool) {}
         pub fn relay_id(&self) -> i64 {
             0
         }
@@ -809,5 +984,26 @@ mod tests {
         assert_eq!(servers[2].host, "fe80::1");
         assert_eq!((servers[3].turn, servers[3].login.as_str()), (false, ""));
         assert_eq!((servers[4].turn, servers[4].login.as_str(), servers[4].password.as_str()), (true, "u", "p"));
+    }
+
+    #[test]
+    fn video_chat_requests_match_tdlib() {
+        let create = requests::create_video_chat(-100);
+        assert_eq!(create, json!({"@type": "createVideoChat", "chat_id": -100, "title": "", "start_date": 0, "is_rtmp_stream": false}));
+        // Engine source ids above i32::MAX travel as negative numbers.
+        let share = requests::screen_sharing(5, 0xffff_fff0, "{\"ufrag\":\"x\"}");
+        assert_eq!(share["audio_source_id"], -16);
+        assert_eq!((share["@type"].as_str(), share["group_call_id"].as_i64()), (Some("startGroupCallScreenSharing"), Some(5)));
+        assert_eq!(requests::clean_title("  Friday sync \n"), "Friday sync");
+        assert_eq!(requests::clean_title(&"é".repeat(80)).chars().count(), 64);
+    }
+
+    #[test]
+    fn capture_sources_are_labelled_for_the_picker() {
+        let screen = CaptureSource { key: "desktop_capturer_screen_1".into(), title: String::new(), window: false };
+        let window = CaptureSource { key: "desktop_capturer_window_9".into(), title: "Notes".into(), window: true };
+        assert_eq!(screen.label(0, 1), "Entire screen");
+        assert_eq!(screen.label(1, 2), "Screen 2");
+        assert_eq!(window.label(3, 2), "Notes");
     }
 }

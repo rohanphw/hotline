@@ -2083,7 +2083,7 @@ dependencies = [
 
 [[package]]
 name = "hotline"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2091,6 +2091,7 @@ dependencies = [
  "block2 0.6.2",
  "cpal",
  "dirs 7.0.0",
+ "flate2",
  "futures",
  "gpui",
  "gpui_platform",
@@ -2106,8 +2107,12 @@ dependencies = [
  "opus",
  "opusic-sys",
  "qrcode",
+ "raw-window-handle",
  "serde_json",
+ "sha2",
  "smallvec",
+ "tempfile",
+ "tiny-skia",
  "unicode-segmentation",
  "ureq",
 ]

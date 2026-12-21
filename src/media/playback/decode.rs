@@ -1,4 +1,5 @@
-//! Turning audio files into 48 kHz mono samples.
+//! Turning audio files into 48 kHz samples: mono for voice messages,
+//! interleaved stereo for music.
 //!
 //! Telegram voice messages are Opus in an Ogg container, which the system
 //! frameworks cannot open, so those are unpacked and decoded here (libopus is
@@ -33,8 +34,8 @@ impl std::fmt::Display for DecodeError {
     }
 }
 
-/// Receives decoded samples (48 kHz, mono) in order. Returning false stops
-/// the decoder early.
+/// Receives decoded samples (48 kHz; mono, or interleaved left/right when
+/// stereo was asked for) in order. Returning false stops the decoder early.
 pub type Sink<'a> = &'a mut dyn FnMut(&[i16]) -> bool;
 
 fn is_ogg(path: &Path) -> std::io::Result<bool> {
@@ -49,9 +50,32 @@ pub fn total_samples(path: &Path) -> Option<u64> {
     if is_ogg(path).ok()? { opus_total(path) } else { system::total(path) }
 }
 
-/// Decode a whole file, handing samples to `sink` as they are produced.
+/// Decode a whole file to mono, handing samples to `sink` as they are produced.
 pub fn decode(path: &Path, sink: Sink) -> Result<(), DecodeError> {
-    if is_ogg(path).map_err(|e| DecodeError::Io(e.to_string()))? { decode_opus(path, sink) } else { system::decode(path, sink) }
+    decode_channels(path, 1, sink)
+}
+
+/// Decode a whole file to `channels` (1, or 2 for interleaved stereo; a mono
+/// file is then the same on both sides).
+pub fn decode_channels(path: &Path, channels: usize, sink: Sink) -> Result<(), DecodeError> {
+    decode_from(path, channels, 0, sink)
+}
+
+/// Decode from `from` (in 48 kHz frames) to the end. The system reader
+/// jumps there directly; Opus is decoded from the start and the audio
+/// before `from` dropped (there is no index to jump with).
+pub fn decode_from(path: &Path, channels: usize, from: u64, sink: Sink) -> Result<(), DecodeError> {
+    let channels = channels.clamp(1, 2);
+    if is_ogg(path).map_err(|e| DecodeError::Io(e.to_string()))? {
+        let mut skip = from as usize * channels;
+        decode_opus(path, channels, &mut |chunk| {
+            let dropped = skip.min(chunk.len());
+            skip -= dropped;
+            chunk.len() == dropped || sink(&chunk[dropped..])
+        })
+    } else {
+        system::decode(path, channels, from, sink)
+    }
 }
 
 // -- Ogg Opus ----------------------------------------------------------------
@@ -103,7 +127,7 @@ fn opus_total(path: &Path) -> Option<u64> {
     Some(end.saturating_sub(head.pre_skip)).filter(|total| *total < RATE as u64 * 86_400)
 }
 
-fn decode_opus(path: &Path, sink: Sink) -> Result<(), DecodeError> {
+fn decode_opus(path: &Path, wanted: usize, sink: Sink) -> Result<(), DecodeError> {
     let mut file = File::open(path).map_err(|e| DecodeError::Io(e.to_string()))?;
     let end = last_granule(&mut file);
     file.seek(SeekFrom::Start(0)).map_err(|e| DecodeError::Io(e.to_string()))?;
@@ -125,7 +149,7 @@ fn decode_opus(path: &Path, sink: Sink) -> Result<(), DecodeError> {
     let mut remaining = end.map(|end| end.saturating_sub(head.pre_skip)).unwrap_or(u64::MAX);
     // The longest Opus packet is 120 ms.
     let mut pcm = vec![0i16; 5760 * channels];
-    let mut mono = Vec::with_capacity(5760);
+    let mut mixed = Vec::with_capacity(5760 * 2);
     let mut seen_tags = false;
     let mut decoded_any = false;
 
@@ -164,12 +188,16 @@ fn decode_opus(path: &Path, sink: Sink) -> Result<(), DecodeError> {
         }
         remaining = remaining.saturating_sub(keep as u64);
         let kept = &pcm[drop * channels..(drop + keep) * channels];
-        let delivered = if channels == 1 {
+        let delivered = if channels == wanted {
             sink(kept)
+        } else if channels == 2 {
+            mixed.clear();
+            mixed.extend(kept.chunks_exact(2).map(|pair| ((pair[0] as i32 + pair[1] as i32) / 2) as i16));
+            sink(&mixed)
         } else {
-            mono.clear();
-            mono.extend(kept.chunks_exact(2).map(|pair| ((pair[0] as i32 + pair[1] as i32) / 2) as i16));
-            sink(&mono)
+            mixed.clear();
+            mixed.extend(kept.iter().flat_map(|s| [*s, *s]));
+            sink(&mixed)
         };
         if !delivered {
             break;
@@ -180,35 +208,49 @@ fn decode_opus(path: &Path, sink: Sink) -> Result<(), DecodeError> {
 
 // -- everything else, through the system ------------------------------------
 
-/// Linear resampler that keeps its place between chunks.
+/// Linear resampler that keeps its place between chunks. Works on
+/// interleaved frames of one or two channels.
 struct Resampler {
-    /// Input samples consumed per output sample.
+    /// Input frames consumed per output frame.
     step: f64,
-    /// Position of the next output sample, relative to the start of the
-    /// chunk about to be fed (-1 is the last sample of the previous chunk).
+    /// Position of the next output frame, relative to the start of the
+    /// chunk about to be fed (-1 is the last frame of the previous chunk).
     at: f64,
-    last: f32,
+    last: [f32; 2],
+    channels: usize,
 }
 
 impl Resampler {
+    #[cfg(test)]
     fn new(from: f64) -> Self {
-        Resampler { step: from / RATE as f64, at: 0., last: 0. }
+        Resampler::with_channels(from, 1)
+    }
+
+    fn with_channels(from: f64, channels: usize) -> Self {
+        Resampler { step: from / RATE as f64, at: 0., last: [0.; 2], channels: channels.clamp(1, 2) }
     }
 
     fn feed(&mut self, input: &[f32], out: &mut Vec<i16>) {
-        if input.is_empty() {
+        let channels = self.channels;
+        let frames = input.len() / channels;
+        if frames == 0 {
             return;
         }
-        let sample = |ix: isize| if ix < 0 { self.last } else { input[ix as usize] };
-        while self.at < (input.len() - 1) as f64 {
+        let last = self.last;
+        let sample = |frame: isize, channel: usize| if frame < 0 { last[channel] } else { input[frame as usize * channels + channel] };
+        while self.at < (frames - 1) as f64 {
             let base = self.at.floor();
             let t = (self.at - base) as f32;
-            let value = sample(base as isize) * (1. - t) + sample(base as isize + 1) * t;
-            out.push((value.clamp(-1., 1.) * 32767.) as i16);
+            for channel in 0..channels {
+                let value = sample(base as isize, channel) * (1. - t) + sample(base as isize + 1, channel) * t;
+                out.push((value.clamp(-1., 1.) * 32767.) as i16);
+            }
             self.at += self.step;
         }
-        self.at -= input.len() as f64;
-        self.last = input[input.len() - 1];
+        self.at -= frames as f64;
+        for channel in 0..channels {
+            self.last[channel] = input[(frames - 1) * channels + channel];
+        }
     }
 }
 
@@ -261,9 +303,13 @@ mod system {
         })
     }
 
-    pub fn decode(path: &Path, sink: Sink) -> Result<(), DecodeError> {
+    pub fn decode(path: &Path, wanted: usize, from: u64, sink: Sink) -> Result<(), DecodeError> {
         autoreleasepool(|_| {
             let reader = open(path).ok_or(DecodeError::Unsupported)?;
+            if from > 0 {
+                let position = ((from as f64 * reader.rate / RATE as f64).round() as i64).min(reader.frames.max(0));
+                let _: () = unsafe { msg_send![&*reader.file, setFramePosition: position] };
+            }
             const CHUNK: u32 = 16_384;
             let buffer: Option<Retained<AnyObject>> = unsafe {
                 msg_send![
@@ -273,34 +319,45 @@ mod system {
                 ]
             };
             let buffer = buffer.ok_or(DecodeError::Unsupported)?;
-            let mut resampler = Resampler::new(reader.rate);
-            let mut mixed = Vec::with_capacity(CHUNK as usize);
-            let mut out = Vec::with_capacity(CHUNK as usize * 2);
+            let mut resampler = Resampler::with_channels(reader.rate, wanted);
+            let mut mixed = Vec::with_capacity(CHUNK as usize * wanted);
+            let mut out = Vec::with_capacity(CHUNK as usize * 2 * wanted);
             let mut decoded_any = false;
             loop {
-                let ok: bool =
-                    unsafe { msg_send![&*reader.file, readIntoBuffer: &*buffer, error: ptr::null_mut::<*mut AnyObject>()] };
-                let frames: u32 = unsafe { msg_send![&*buffer, frameLength] };
-                if !ok || frames == 0 {
-                    break;
-                }
-                // The reader's working format is float, one buffer per channel.
-                let planes: *const *mut f32 = unsafe { msg_send![&*buffer, floatChannelData] };
-                if planes.is_null() {
-                    return Err(DecodeError::Unsupported);
-                }
-                mixed.clear();
-                mixed.resize(frames as usize, 0f32);
-                for channel in 0..reader.channels {
-                    let plane = unsafe { std::slice::from_raw_parts(*planes.add(channel) as *const f32, frames as usize) };
-                    for (sum, sample) in mixed.iter_mut().zip(plane) {
-                        *sum += sample / reader.channels as f32;
+                // A chunk at a time, released as it goes: the decoder may
+                // run as long as the track plays.
+                let more = autoreleasepool(|_| -> Result<bool, DecodeError> {
+                    let ok: bool =
+                        unsafe { msg_send![&*reader.file, readIntoBuffer: &*buffer, error: ptr::null_mut::<*mut AnyObject>()] };
+                    let frames: u32 = unsafe { msg_send![&*buffer, frameLength] };
+                    if !ok || frames == 0 {
+                        return Ok(false);
                     }
-                }
-                out.clear();
-                resampler.feed(&mixed, &mut out);
-                decoded_any = true;
-                if !sink(&out) {
+                    // The reader's working format is float, one buffer per channel.
+                    let planes: *const *mut f32 = unsafe { msg_send![&*buffer, floatChannelData] };
+                    if planes.is_null() {
+                        return Err(DecodeError::Unsupported);
+                    }
+                    mixed.clear();
+                    let plane = |channel: usize| unsafe { std::slice::from_raw_parts(*planes.add(channel) as *const f32, frames as usize) };
+                    if wanted == 2 {
+                        // Left and right as they are (a mono file on both sides).
+                        let (left, right) = (plane(0), plane(if reader.channels > 1 { 1 } else { 0 }));
+                        mixed.extend(left.iter().zip(right).flat_map(|(l, r)| [*l, *r]));
+                    } else {
+                        mixed.resize(frames as usize, 0f32);
+                        for channel in 0..reader.channels {
+                            for (sum, sample) in mixed.iter_mut().zip(plane(channel)) {
+                                *sum += sample / reader.channels as f32;
+                            }
+                        }
+                    }
+                    out.clear();
+                    resampler.feed(&mixed, &mut out);
+                    decoded_any = true;
+                    Ok(sink(&out))
+                })?;
+                if !more {
                     break;
                 }
             }
@@ -462,6 +519,70 @@ mod tests {
         let path = demo("note.jpg");
         assert_eq!(decode(&path, &mut |_| true), Err(DecodeError::Unsupported));
         assert!(matches!(decode(Path::new("/nonexistent/voice.oga"), &mut |_| true), Err(DecodeError::Io(_))));
+    }
+
+    #[test]
+    fn stereo_is_kept_or_made() {
+        // A stereo file: left and right differ.
+        let mut samples = Vec::new();
+        decode_channels(&demo("track1.m4a"), 2, &mut |chunk| {
+            samples.extend_from_slice(chunk);
+            true
+        })
+        .unwrap();
+        assert_eq!(samples.len() % 2, 0);
+        let frames = samples.len() / 2;
+        assert!(frames.abs_diff(12 * RATE as usize) < 4800, "{frames}");
+        assert_eq!(total_samples(&demo("track1.m4a")).map(|t| (t as usize).abs_diff(frames) < 64), Some(true));
+        assert!(samples.chunks(2).skip(RATE as usize).take(1000).any(|f| f[0] != f[1]));
+        // A mono voice message comes out the same on both sides.
+        let mut voice = Vec::new();
+        decode_channels(&demo("voice2.oga"), 2, &mut |chunk| {
+            voice.extend_from_slice(chunk);
+            true
+        })
+        .unwrap();
+        assert_eq!(voice.len(), 2 * 222_720);
+        assert!(voice.chunks(2).all(|f| f[0] == f[1]));
+    }
+
+    #[test]
+    fn decoding_can_start_part_way_in() {
+        for (name, channels) in [("voice1.oga", 1), ("track1.m4a", 2)] {
+            let path = demo(name);
+            let mut whole = Vec::new();
+            decode_channels(&path, channels, &mut |chunk| {
+                whole.extend_from_slice(chunk);
+                true
+            })
+            .unwrap();
+            let from = 2 * RATE as usize;
+            let mut rest = Vec::new();
+            decode_from(&path, channels, from as u64, &mut |chunk| {
+                rest.extend_from_slice(chunk);
+                true
+            })
+            .unwrap();
+            let expected = &whole[from * channels..];
+            // Same length, give or take resampler rounding.
+            assert!(rest.len().abs_diff(expected.len()) <= 64 * channels, "{name}: {} vs {}", rest.len(), expected.len());
+            // And the same audio: compare a stretch a second further on.
+            let at = RATE as usize * channels;
+            let error: f64 = (0..2000).map(|i| (rest[at + i] as f64 - expected[at + i] as f64).abs()).sum::<f64>() / 2000.;
+            assert!(error < 300., "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn stereo_resampling_keeps_the_sides_apart() {
+        let mut resampler = Resampler::with_channels(44_100., 2);
+        let mut out = Vec::new();
+        let input: Vec<f32> = (0..4410).flat_map(|_| [0.5f32, -0.25]).collect();
+        for _ in 0..10 {
+            resampler.feed(&input, &mut out);
+        }
+        assert!((out.len() / 2).abs_diff(48_000) <= 2, "{}", out.len());
+        assert!(out.chunks(2).skip(1).all(|f| (f[0] - 16383).abs() <= 1 && (f[1] + 8191).abs() <= 1));
     }
 
     #[test]

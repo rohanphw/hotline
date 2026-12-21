@@ -109,6 +109,7 @@ pub enum InputEvent {
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
+    custom_emoji: Vec<(Range<usize>, i64)>,
     placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -195,11 +196,42 @@ impl Laid {
 
 const MASK: &str = "•";
 
+/// Keep the identity of each picked emoji through edits, even beside an
+/// identical, manually typed fallback. Editing the emoji removes its entity.
+fn edit_emoji(emoji: &mut Vec<(Range<usize>, i64)>, edit: Range<usize>, inserted: usize) {
+    emoji.retain_mut(|(span, _)| {
+        if span.start >= edit.end {
+            span.start = span.start - edit.len() + inserted;
+            span.end = span.end - edit.len() + inserted;
+            true
+        } else {
+            span.end <= edit.start
+        }
+    });
+}
+
 impl TextInput {
+    pub fn insert_custom_emoji(&mut self, emoji: &str, id: i64, cx: &mut Context<Self>) {
+        let at = self.selected_range.start;
+        self.replace_range(self.selected_range.clone(), emoji, cx);
+        self.custom_emoji.push((at..at + emoji.len(), id));
+        self.custom_emoji.sort_by_key(|(range, _)| range.start);
+    }
+
+    pub fn set_draft(&mut self, draft: crate::store::RichText, cx: &mut Context<Self>) {
+        self.set_text(draft.text, cx);
+        self.custom_emoji = draft.custom_emoji;
+    }
+
+    pub fn custom_emoji(&self) -> &[(Range<usize>, i64)] {
+        &self.custom_emoji
+    }
+
     pub fn new(cx: &mut Context<Self>, placeholder: impl Into<SharedString>) -> Self {
         TextInput {
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_stop(true),
             content: SharedString::default(),
+            custom_emoji: Vec::new(),
             placeholder: placeholder.into(),
             selected_range: 0..0,
             selection_reversed: false,
@@ -262,6 +294,15 @@ impl TextInput {
                 range.start + n..range.end + n,
             )
         };
+        if wrapped_outside || wrapped_inside {
+            let start = new_range.start;
+            let end = new_range.end + 2 * n;
+            edit_emoji(&mut self.custom_emoji, end - n..end, 0);
+            edit_emoji(&mut self.custom_emoji, start..start + n, 0);
+        } else {
+            edit_emoji(&mut self.custom_emoji, range.end..range.end, n);
+            edit_emoji(&mut self.custom_emoji, range.start..range.start, n);
+        }
         self.content = new_text.into();
         self.selected_range = new_range;
         self.selection_reversed = false;
@@ -280,6 +321,7 @@ impl TextInput {
     }
 
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.custom_emoji.clear();
         self.content = text.into();
         let end = self.content.len();
         self.selected_range = end..end;
@@ -311,6 +353,7 @@ impl TextInput {
         if start > end || !self.content.is_char_boundary(start) || !self.content.is_char_boundary(end) {
             return;
         }
+        edit_emoji(&mut self.custom_emoji, start..end, text.len());
         self.content = format!("{}{}{}", &self.content[..start], text, &self.content[end..]).into();
         let caret = start + text.len();
         self.selected_range = caret..caret;
@@ -769,6 +812,7 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
         let new_text = self.sanitize(new_text);
+        edit_emoji(&mut self.custom_emoji, range.clone(), new_text.len());
 
         self.content =
             (self.content[0..range.start].to_owned() + &new_text + &self.content[range.end..]).into();
@@ -794,6 +838,7 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
         let new_text = self.sanitize(new_text);
+        edit_emoji(&mut self.custom_emoji, range.clone(), new_text.len());
 
         self.content =
             (self.content[0..range.start].to_owned() + &new_text + &self.content[range.end..]).into();
@@ -1303,4 +1348,15 @@ mod tests {
             assert!(pair[0].0.end <= pair[1].0.start);
         }
     }
+}
+
+#[test]
+fn custom_emoji_follow_edits_and_drop_on_replacement() {
+    let mut emoji = vec![(4..8, 7), (8..12, 9)];
+    edit_emoji(&mut emoji, 4..4, 4);
+    assert_eq!(emoji, vec![(8..12, 7), (12..16, 9)]);
+    edit_emoji(&mut emoji, 8..12, 1);
+    assert_eq!(emoji, vec![(9..13, 9)]);
+    edit_emoji(&mut emoji, 10..10, 1);
+    assert!(emoji.is_empty());
 }

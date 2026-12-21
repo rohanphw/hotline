@@ -532,6 +532,7 @@ impl Hotline {
                 .map(|ix| {
                     row()
                         .id(("folder-flag", ix))
+                        .map(crate::ui::widgets::tab_button)
                         .cursor_pointer()
                         .child(titled(FLAGS[ix].1, None))
                         .child(switch(draft.flags[ix], None))

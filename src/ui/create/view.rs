@@ -101,6 +101,7 @@ fn pill(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .when(enabled, crate::ui::widgets::tab_button)
         .h(px(30.))
         .px(px(14.))
         .flex_none()
@@ -184,6 +185,7 @@ impl Hotline {
             Page::ChannelDetails => self.channel_details_page(cx),
             Page::ChannelType => self.channel_type_page(cx),
             Page::Contact => self.contact_page(cx),
+            Page::SecretPeople => self.secret_people_page(window, cx),
         };
         // Every page fills the same box, so the dialog keeps its place and
         // size (and its main button stays put) from one page to the next.
@@ -204,9 +206,16 @@ impl Hotline {
             .border_color(theme::EDGE)
             .shadow_2xl()
             .track_focus(&self.create.focus)
+            .tab_group()
+            .capture_action(cx.listener(|this, _: &crate::input::Down, window, cx| {
+                if this.create.search.focus_handle(cx).is_focused(window) {
+                    this.create_tab(false, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| match event.keystroke.key.as_str() {
-                "tab" => {
-                    this.create_tab(event.keystroke.modifiers.shift, window, cx);
+                "tab" | "up" | "down" => {
+                    this.create_tab(event.keystroke.modifiers.shift || event.keystroke.key == "up", window, cx);
                     cx.stop_propagation();
                 }
                 // With a text field focused, the field itself reports Enter.
@@ -243,7 +252,7 @@ impl Hotline {
     fn create_housekeeping(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.create.refocus_app {
             self.create.refocus_app = false;
-            let handle = if self.store.open.is_some() { self.composer.focus_handle(cx) } else { self.focus.clone() };
+            let handle = self.keyboard.create_return.take().unwrap_or_else(|| self.focus.clone());
             cx.defer_in(window, move |_, window, cx| window.focus(&handle, cx));
         }
         if let Some(chat_id) = self.create.pending_open.filter(|id| self.store.chats.contains_key(id)) {
@@ -448,6 +457,7 @@ impl Hotline {
         let line = || {
             div()
                 .id(("create-row", ix))
+                .map(crate::ui::widgets::tab_button)
                 .size_full()
                 .px(px(8.))
                 .gap(px(11.))
@@ -508,7 +518,7 @@ impl Hotline {
                                         .items_center()
                                         .gap(px(4.))
                                         .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(user.name.clone()))
-                                        .children(name_badges(user.premium, user.verified, 13.)),
+                                        .children(name_badges(&self.store, user.badges(), 13.)),
                                 )
                                 .child(
                                     div()
@@ -547,6 +557,7 @@ impl Hotline {
             let name: SharedString = user.map(|u| u.first_name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Someone".into());
             let chip = div()
                 .id(("create-chip", ix))
+                .map(crate::ui::widgets::tab_button)
                 .h(px(28.))
                 .pl(px(3.))
                 .pr(px(if removable { 7. } else { 10. }))
@@ -599,6 +610,7 @@ impl Hotline {
         let choice = |ix: usize, glyph: &'static str, color: u32, label: &'static str, page: Page, cx: &mut Context<Self>| {
             div()
                 .id(("create-choice", ix))
+                .map(crate::ui::widgets::tab_button)
                 .flex_1()
                 .h(px(92.))
                 .gap(px(9.))
@@ -624,13 +636,36 @@ impl Hotline {
             .flex()
             .child(choice(0, ic::GROUP, 0x34c759, "New Group", Page::GroupMembers, cx))
             .child(choice(1, ic::MEGAPHONE, 0xff9f0a, "New Channel", Page::ChannelDetails, cx))
-            .child(choice(2, ic::USER_ADD, 0x3b8bff, "New Contact", Page::Contact, cx));
+            .child(choice(2, ic::USER_ADD, 0x3b8bff, "New Contact", Page::Contact, cx))
+            .child(choice(3, ic::LOCK, 0x45d483, "Secret Chat", Page::SecretPeople, cx));
 
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(choices)
+            .child(self.create_search_field(window, cx))
+            .child(self.create_people(cx))
+            .children(self.create_error().map(|error| div().flex_none().px(px(16.)).pt(px(8.)).pb(px(14.)).child(error)))
+            .into_any_element()
+    }
+
+    /// Choosing someone to start a secret chat with.
+    fn secret_people_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(16.))
+                    .pb(px(10.))
+                    .text_size(px(12.5))
+                    .line_height(px(17.))
+                    .text_color(theme::TEXT_DIM)
+                    .child("End-to-end encrypted, kept on this Mac and their device only. Nothing can be forwarded out of it."),
+            )
             .child(self.create_search_field(window, cx))
             .child(self.create_people(cx))
             .children(self.create_error().map(|error| div().flex_none().px(px(16.)).pt(px(8.)).pb(px(14.)).child(error)))
@@ -774,6 +809,7 @@ impl Hotline {
                 let active = seconds == selected;
                 div()
                     .id(("create-auto-delete", ix))
+                    .map(crate::ui::widgets::tab_button)
                     .flex_1()
                     .h(px(30.))
                     .rounded_full()
@@ -894,6 +930,7 @@ impl Hotline {
         let option = |ix: usize, glyph: &'static str, color: u32, title: &'static str, detail: &'static str, value: bool, cx: &mut Context<Self>| {
             row()
                 .id(("create-type", ix))
+                .map(crate::ui::widgets::tab_button)
                 .py(px(10.))
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::RAISED))

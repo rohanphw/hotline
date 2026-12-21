@@ -54,7 +54,11 @@ pub fn reduced() -> bool {
 }
 
 fn ease_out(millis: u64) -> Animation {
-    Animation::new(Duration::from_millis(millis)).with_easing(ease_out_quint())
+    // Keep one-shot elements mounted under the same GPUI id across Cmd-Tab.
+    // Removing the wrapper loses its start time and replays the entrance on focus.
+    Animation::new(Duration::from_millis(millis)).with_easing(|t| {
+        if reduced() { 1. } else { ease_out_quint()(t) }
+    })
 }
 
 /// Fade an element in while it rises `rise` pixels into place (a negative
@@ -67,9 +71,6 @@ pub fn appear<E>(element: E, id: impl Into<ElementId>, millis: u64, rise: f32) -
 where
     E: Styled + IntoElement + 'static,
 {
-    if reduced() {
-        return element.into_any_element();
-    }
     if rise == 0. {
         return fade(element, id, millis);
     }
@@ -93,9 +94,6 @@ pub fn fade_out<E>(element: E, id: impl Into<ElementId>, millis: u64) -> AnyElem
 where
     E: Styled + IntoElement + 'static,
 {
-    if reduced() {
-        return element.opacity(0.).into_any_element();
-    }
     animate(element, id, millis, |element, t| element.opacity(1. - t))
 }
 
@@ -110,9 +108,6 @@ pub fn animate<E>(
 where
     E: IntoElement + 'static,
 {
-    if reduced() {
-        return apply(element, 1.).into_any_element();
-    }
     element.with_animation(id, ease_out(millis), move |element, t| apply(element, t.clamp(0., 1.))).into_any_element()
 }
 

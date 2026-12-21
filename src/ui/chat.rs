@@ -9,7 +9,7 @@ use gpui::{
     Stateful, StrikethroughStyle, StyledText, UnderlineStyle, Window, anchored, deferred, div, img, list, prelude::*, px,
 };
 
-use super::{Hotline, Menu, MenuTarget, auth::drag_strip, convo, motion, widgets::*};
+use super::{Hotline, Menu, MenuTarget, auth::drag_strip, convo, motion, stickers, widgets::*};
 use crate::{
     store::{Chat, ChatKind, Content, Entity, LinkPreview, Message, Origin, Picture, RichText, Sender, Sending, Store, preview_text},
     theme, util,
@@ -20,7 +20,6 @@ const MEDIA_MAX_W: f32 = 320.;
 const MEDIA_MAX_H: f32 = 380.;
 /// Width of the image in a link preview card.
 const PREVIEW_W: f32 = 300.;
-const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "🔥", "😮", "😢"];
 
 thread_local! {
     /// The open chat and its newest message as of the last render, to tell a
@@ -67,15 +66,13 @@ impl Hotline {
     }
 
     pub(super) fn render_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.sync_bot_placeholder(cx);
         // A file drag that left the window ends without a final move event.
         if self.drop_hover && !cx.has_active_drag() {
             self.drop_hover = false;
         }
         // Files can only be dropped where there is a composer to take them.
-        let accepts_files = self.store.open.as_ref().is_some_and(|open| {
-            open.thread.is_none()
-                && self.store.chats.get(&open.chat_id).is_some_and(|chat| self.bottom_bar(chat) == convo::BottomBar::Composer)
-        });
+        let accepts_files = self.accepts_files();
         if !accepts_files {
             self.drop_hover = false;
         }
@@ -105,14 +102,7 @@ impl Hotline {
                     .justify_center()
                     .pb(px(48.))
                     .child(
-                        div()
-                            .size(px(72.))
-                            .rounded(px(24.))
-                            .bg(theme::ACCENT_SOFT)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(ic::BOLT, 32., theme::ACCENT)),
+                        super::widgets::logo(88.),
                     )
                     .child(
                         div()
@@ -156,6 +146,25 @@ impl Hotline {
                 .into_any_element()
         };
 
+        // The list invalidates this region on scroll. Read its anchor here so
+        // prepending older history keeps the date attached to the same row.
+        let top = open.list.logical_scroll_top();
+        let floating_date = open.messages.get(top.item_ix).and_then(|message| {
+            let divider_visible = top.offset_in_item < px(26.)
+                && (top.item_ix == 0 || !util::same_day(open.messages[top.item_ix - 1].date, message.date));
+            (!divider_visible && self.notice.is_none()).then(|| {
+                pill(util::day_label(message.date)).absolute().top(px(6.)).left_0()
+            })
+        });
+        let messages = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(messages)
+            .children(floating_date);
+
         // Jump-to-bottom floats up into place when the user scrolls away (or
         // is looking at old history that doesn't reach the newest message).
         let jump = ((!self.at_bottom || !open.at_tail) && !open.messages.is_empty()).then(|| {
@@ -164,6 +173,7 @@ impl Hotline {
                 .child(
                     div()
                         .id("jump")
+                        .map(crate::ui::widgets::tab_button)
                         .size(px(40.))
                         .rounded_full()
                         .bg(theme::RAISED)
@@ -221,6 +231,7 @@ impl Hotline {
                     .on_click(cx.listener(|this, _, window, cx| this.open_notice_chat(window, cx)))
             });
             let toast = div()
+                .occlude()
                 .max_w(px(460.))
                 .px(px(16.))
                 .py(px(8.))
@@ -275,7 +286,7 @@ impl Hotline {
                                 .justify_center()
                                 .child(icon(ic::ATTACH, 28., theme::ACCENT)),
                         )
-                        .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child("Drop to send"))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child("Drop to preview"))
                         .child(div().text_size(px(13.)).text_color(theme::TEXT_DIM).child(target)),
                 ),
                 "drop-in",
@@ -283,14 +294,24 @@ impl Hotline {
             )
         });
 
+        // A forum shows its topics in place of the messages.
+        if open.topic_list {
+            let pane = pane
+                .child(self.render_header(chat, cx))
+                .children(self.render_now_playing(cx))
+                .child(self.render_topic_list(chat, window, cx))
+                .children(notice);
+            return motion::appear(pane, ElementId::NamedInteger("conversation".into(), chat_id as u64), motion::MEDIUM, 8.);
+        }
+
         let pane = pane
             .child(self.render_header(chat, cx))
             .children(self.render_now_playing(cx))
             .children(self.render_pinned_bar(chat, cx))
-            .children(notice)
             .child(messages)
             .child(self.render_composer(chat, window, cx))
             .children(floating)
+            .children(notice)
             .children(self.render_recorder_overlay())
             .children(self.render_picker(cx))
             .children(drop_target)
@@ -318,7 +339,11 @@ impl Hotline {
         // A comment thread is headed by the channel it belongs to.
         let thread = store.open.as_ref().and_then(|o| o.thread.as_ref());
         let channel = thread.and_then(|t| store.chats.get(&t.channel_id));
-        let title: SharedString = if thread.is_some() {
+        // A forum topic is headed by the topic, under its forum's name.
+        let topic = thread.map(|t| t.topic).filter(|topic| *topic != 0);
+        let title: SharedString = if let Some(topic) = topic {
+            self.topic_name(chat_id, topic)
+        } else if thread.is_some() {
             "Comments".into()
         } else if saved {
             "Saved Messages".into()
@@ -326,10 +351,15 @@ impl Hotline {
             chat.title.clone()
         };
 
-        let typing = store.typing_text(chat.id).filter(|_| thread.is_none());
+        let typing = match topic {
+            Some(topic) => self.topic_typing_text(chat_id, topic),
+            None => store.typing_text(chat.id).filter(|_| thread.is_none()),
+        };
         let is_typing = typing.is_some();
         let (subtitle, highlight): (SharedString, bool) = if let Some(typing) = typing {
             (typing, true)
+        } else if let Some(topic) = topic {
+            (self.topic_subtitle(chat, topic), false)
         } else if let Some(thread) = thread {
             let count = store.find_message(thread.thread_id).and_then(|m| m.replies).unwrap_or(0);
             let name = channel.map(|c| c.title.clone()).unwrap_or_default();
@@ -358,12 +388,20 @@ impl Hotline {
 
         let shown = channel.unwrap_or(chat);
         let info_chat = shown.id;
-        let picture = if saved { saved_avatar(38.) } else { avatar(store, shown.photo, shown.accent, &shown.title, 38.) };
-        let (premium, verified) = if thread.is_some() { (false, false) } else { store.chat_badges(chat) };
+        // A topic shows its own icon; a story ring belongs to the chat's picture.
+        let picture = if let Some(topic) = topic {
+            self.topic_icon(chat_id, topic, 38.)
+        } else {
+            let picture = if saved { saved_avatar(38.) } else { avatar(store, shown.photo, shown.accent, &shown.title, 38.) };
+            self.story_ring(info_chat, picture, 38., cx)
+        };
+        let badges = if thread.is_some() { Default::default() } else { store.chat_badges(chat) };
+        let secret = matches!(chat.kind, ChatKind::Secret { .. });
         // Clicking the picture or name opens the chat's info; the rest of
         // the header still moves the window.
         let identity = div()
             .id("chat-identity")
+            .map(crate::ui::widgets::tab_button)
             .min_w_0()
             .gap(px(12.))
             .flex()
@@ -391,8 +429,9 @@ impl Hotline {
                             .flex()
                             .items_center()
                             .gap(px(5.))
-                            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(title))
-                            .children(name_badges(premium, verified, 15.)),
+                            .when(secret, |line| line.child(icon(ic::LOCK, 14., super::secret::GREEN)))
+                            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).when(secret, |t| t.text_color(super::secret::GREEN)).child(title))
+                            .children(name_badges(store, badges, 15.)),
                     )
                     .when(!subtitle.is_empty(), |col| {
                         col.child(
@@ -413,6 +452,7 @@ impl Hotline {
         let back = thread.is_some().then(|| {
             div()
                 .id("thread-back")
+                .map(crate::ui::widgets::tab_button)
                 .flex_none()
                 .h(px(32.))
                 .pl(px(6.))
@@ -430,7 +470,7 @@ impl Hotline {
                 .active(|s| s.opacity(0.75))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(icon(ic::CHEVRON_LEFT, 16., theme::ACCENT))
-                .child("Back to channel")
+                .child(if topic.is_some() { "Topics" } else { "Back to channel" })
                 .on_click(cx.listener(|this, _, window, cx| this.close_thread(window, cx)))
         });
         drag_strip()
@@ -444,7 +484,9 @@ impl Hotline {
             .children(back)
             .child(identity)
             .child(div().flex_1())
+            .children(topic.map(|topic| self.topic_header_button(chat_id, topic, cx)))
             .when(store.is_muted(chat) && thread.is_none(), |bar| bar.child(icon(ic::MUTE, 16., theme::TEXT_FAINT)))
+            .children(self.secret_header_timer(chat, cx))
             .when_some(self.joinable_video_chat(chat).filter(|_| thread.is_none()), |bar, call_id| {
                 let chat_id = chat.id;
                 let here = self.in_group_call(call_id);
@@ -453,6 +495,7 @@ impl Hotline {
                 bar.child(div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(
                     div()
                         .id("header-video-chat")
+                        .map(crate::ui::widgets::tab_button)
                         .h(px(30.))
                         .px(px(12.))
                         .rounded_full()
@@ -471,7 +514,7 @@ impl Hotline {
                         })
                         .hover(|s| s.opacity(0.85))
                         .child(icon(ic::VIDEO, 15., if live { theme::hex(0x30d158) } else { theme::TEXT_DIM }))
-                        .child(if here { "In call" } else if live { "Join" } else { "Video chat" })
+                        .child(if here { "In call" } else if live { "Join" } else if call_id == 0 { "Start video chat" } else { "Video chat" })
                         .on_click(cx.listener(move |this, _, _, cx| this.join_group_call(chat_id, cx))),
                 ))
             })
@@ -516,8 +559,11 @@ impl Hotline {
         if let Some(recording) = self.render_recording_bar(cx) {
             return recording;
         }
+        if let Some(start) = self.render_bot_start(chat, cx) {
+            return start;
+        }
         // Comments take text only; files would land in the group itself.
-        let in_thread = store.open.as_ref().is_some_and(|o| o.chat_id == chat_id && o.thread.is_some());
+        let in_thread = store.open.as_ref().is_some_and(|o| o.chat_id == chat_id && o.thread.as_ref().is_some_and(|t| t.topic == 0));
 
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
         let empty = self.composer.read(cx).is_empty();
@@ -575,18 +621,20 @@ impl Hotline {
                 }
             }))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "tab" && !event.keystroke.modifiers.modified() && this.mention_pick_selected(cx) {
+                if event.keystroke.key == "tab" && !event.keystroke.modifiers.modified() && (this.mention_pick_selected(cx) || this.bot_complete(cx)) {
                     cx.stop_propagation();
                 }
             }))
             .children(self.render_mention_popup(cx))
+            .children(self.render_bot_commands(chat, cx))
             .children(context)
             .child(
                 div()
                     .flex()
                     .items_end()
                     .gap(px(8.))
-                    .when(!in_thread, |row| {
+                    .children(self.bot_controls(chat, cx))
+                    .when(!in_thread && self.editing.is_none(), |row| {
                         row.child(icon_button("attach", ic::ATTACH, 40.).on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))))
                     })
                     .child(
@@ -617,6 +665,7 @@ impl Hotline {
                     } else {
                         div()
                             .id("send")
+                            .map(crate::ui::widgets::tab_button)
                             .size(px(40.))
                             .flex_none()
                             .rounded_full()
@@ -639,6 +688,7 @@ impl Hotline {
                             .into_any_element()
                     }),
             )
+            .children(self.render_bot_keyboard(chat, cx))
             .into_any_element()
     }
 
@@ -745,6 +795,18 @@ impl Hotline {
                 div().w(px(32.)).flex_none().into_any_element()
             });
         }
+        let bubble = match self.inline_keyboard(chat.id, message.id, cx) {
+            Some(keyboard) => div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .max_w(px(BUBBLE_MAX))
+                .gap(px(4.))
+                .child(bubble)
+                .child(keyboard)
+                .into_any_element(),
+            None => bubble,
+        };
         column.child(arrive(row.child(bubble), message.id)).into_any_element()
     }
 
@@ -795,29 +857,37 @@ impl Hotline {
                     f.child(div().max_w(px(140.)).truncate().child(message.signature.clone())).child(div().w(px(3.)))
                 })
                 .when(message.edited, |f| f.child("edited"))
-                .child(SharedString::from(util::clock(message.date)))
+                .children(stickers::effect_badge(store, message, color))
+                .child({
+                    let date = message.date;
+                    div()
+                        .id(element_id("message-time"))
+                        .child(SharedString::from(util::clock(date)))
+                        .tooltip(move |_, cx| cx.new(|_| Timestamp(date)).into())
+                })
                 .when_some(state, |f, (path, color)| f.child(icon(path, 14., color)))
         };
 
         // Text block: body and timestamp share a line when they fit.
         let text_block = |text: &crate::store::RichText, tag: &'static str| {
+            let emoji = stickers::inline_emoji(store, text, (id, tag));
             div()
                 .flex()
                 .flex_wrap()
                 .items_end()
                 .justify_end()
                 .gap_x(px(10.))
-                .child(div().flex_1().min_w_0().child(linked_text(element_id(tag), text, outgoing, opener.clone())))
+                .child(div().flex_1().min_w_0().child(linked_text(element_id(tag), text, outgoing, opener.clone(), emoji)))
                 .child(footer(false))
         };
 
         let mut header = Vec::<AnyElement>::new();
         if show_name {
             let (_, accent_id) = store.sender_photo(message.sender);
-            let (premium, verified) = match message.sender {
-                Sender::User(id) => store.users.get(&id).map(|u| (u.premium, u.verified)).unwrap_or_default(),
-                Sender::Chat(_) => (false, false),
-            };
+            let badges = match message.sender {
+                Sender::User(id) => store.users.get(&id).map(|u| u.badges()),
+                Sender::Chat(id) => store.chats.get(&id).map(|chat| store.chat_badges(chat)),
+            }.unwrap_or_default();
             let sender = message.sender;
             // Admin title, or what kind of sender this is.
             let tag = self.sender_tag(chat, message);
@@ -839,7 +909,7 @@ impl Hotline {
                             .child(store.sender_name(sender))
                             .on_click(cx.listener(move |this, _, _, cx| this.open_profile(sender, cx))),
                     )
-                    .children(name_badges(premium, verified, 13.))
+                    .children(name_badges(store, badges, 13.))
                     .when_some(tag, |row, tag| {
                         row.child(div().flex_1().min_w(px(10.)))
                             .child(div().flex_none().text_size(px(11.5)).text_color(theme::TEXT_FAINT).child(tag))
@@ -919,11 +989,18 @@ impl Hotline {
 
         let mut bare = false;
         let body: Div = match &message.content {
+            Content::Text(text) if header.is_empty() && stickers::big_emoji(store, message, text).is_some() => {
+                // A lone animated emoji: drawn big, like a sticker.
+                bare = true;
+                let emoji = stickers::big_emoji(store, message, text).unwrap_or_else(|| div().into_any_element());
+                div().flex().flex_col().items_end().gap(px(4.)).child(emoji).child(footer(true))
+            }
             Content::Text(text) => {
                 match &message.preview {
                     // With a link preview the card sits between the text and the time.
                     Some(preview) => {
-                        header.push(linked_text(element_id("text"), text, outgoing, opener.clone()));
+                        let emoji = stickers::inline_emoji(store, text, (id, "text"));
+                        header.push(linked_text(element_id("text"), text, outgoing, opener.clone(), emoji));
                         header.push(self.link_preview(preview, outgoing, element_id("preview"), opener.clone()));
                         header.push(div().flex().justify_end().child(footer(false)).into_any_element());
                     }
@@ -932,12 +1009,21 @@ impl Hotline {
                 padded(header)
             }
             Content::Photo { picture, caption } => {
-                let media = self.media(picture.as_ref(), None, None, element_id("photo"), cx);
+                let media = self.media(id, picture.as_ref(), None, None, element_id("photo"), cx);
                 media_bubble(header, media, caption.is_empty().then(|| footer(true)), (!caption.is_empty()).then(|| text_block(caption, "caption")))
             }
-            Content::Video { thumb, file, duration, gif, caption } => {
+            Content::Video { thumb, file, gif: true, caption, .. } => {
+                // GIFs play by themselves, silently and on repeat.
+                let media = self.gif_media(thumb.as_ref(), *file, element_id("video"), id, cx);
+                media_bubble(header, media, caption.is_empty().then(|| footer(true)), (!caption.is_empty()).then(|| text_block(caption, "caption")))
+            }
+            Content::Video { thumb, file, duration, gif, caption, .. } => {
                 let label: SharedString = if *gif { "GIF".into() } else { util::duration(*duration).into() };
-                let media = self.media(thumb.as_ref(), Some(*file), Some(label), element_id("video"), cx);
+                let media = if *gif {
+                    self.media(id, thumb.as_ref(), Some(*file), Some(label), element_id("video"), cx)
+                } else {
+                    self.video_tile(message, element_id("video"), cx)
+                };
                 media_bubble(header, media, caption.is_empty().then(|| footer(true)), (!caption.is_empty()).then(|| text_block(caption, "caption")))
             }
             Content::VideoNote { thumb, file, duration, viewed } => {
@@ -946,18 +1032,9 @@ impl Hotline {
                 let note = self.video_note(message, thumb.as_ref(), *file, *duration, *viewed, cx);
                 div().flex().flex_col().child(note.child(div().absolute().right(px(2.)).bottom(px(2.)).child(footer(true))))
             }
-            Content::Sticker { picture, emoji } => {
+            Content::Sticker { picture, emoji, animated } => {
                 bare = true;
-                let sticker: AnyElement = match picture {
-                    Some(picture) => {
-                        let (w, h) = fit(picture.width, picture.height, 168., 168.);
-                        match store.file_path(picture.file) {
-                            Some(path) => img(PathBuf::from(path.as_ref())).w(px(w)).h(px(h)).object_fit(ObjectFit::Contain).into_any_element(),
-                            None => div().w(px(w)).h(px(h)).into_any_element(),
-                        }
-                    }
-                    None => div().text_size(px(72.)).line_height(px(88.)).child(emoji.clone()).into_any_element(),
-                };
+                let sticker = stickers::sticker(store, picture.as_ref(), emoji, animated.as_ref(), id, 168.);
                 div().flex().flex_col().items_end().gap(px(4.)).child(sticker).child(footer(true))
             }
             Content::Document { name, size, file, caption } => {
@@ -967,13 +1044,8 @@ impl Hotline {
                 header.push(if caption.is_empty() { div().flex().justify_end().child(footer(false)).into_any_element() } else { text_block(caption, "caption").into_any_element() });
                 padded(header)
             }
-            Content::Audio { title, performer, duration, file, caption } => {
-                let detail: SharedString = if performer.is_empty() {
-                    util::duration(*duration).into()
-                } else {
-                    format!("{performer} · {}", util::duration(*duration)).into()
-                };
-                header.push(self.attachment(ic::MUSIC, title.clone(), detail, *file, outgoing, element_id("audio"), cx));
+            Content::Audio { caption, .. } => {
+                header.push(self.music_row(message, outgoing, cx));
                 header.push(if caption.is_empty() { div().flex().justify_end().child(footer(false)).into_any_element() } else { text_block(caption, "caption").into_any_element() });
                 padded(header)
             }
@@ -1121,7 +1193,10 @@ impl Hotline {
         let reactions = (!message.reactions.is_empty()).then(|| {
             div().flex().flex_wrap().gap(px(4.)).px(px(if bare { 0. } else { 10. })).pb(px(8.)).children(
                 message.reactions.iter().enumerate().map(|(ix, reaction)| {
-                    let emoji = reaction.emoji.clone();
+                    let kind = reaction.kind.clone();
+                    let chat_id = message.chat_id;
+                    let interactive = kind != crate::store::ReactionKind::Paid
+                        && self.secret_allows(chat.kind, super::secret::Feature::React);
                     div()
                         .id(ElementId::NamedInteger(format!("reaction-{ix}").into(), id as u64))
                         .h(px(26.))
@@ -1130,21 +1205,16 @@ impl Hotline {
                         .rounded_full()
                         .flex()
                         .items_center()
-                        .cursor_pointer()
                         .text_size(px(13.))
-                        .hover(|s| s.opacity(0.85))
-                        .active(|s| s.opacity(0.65))
+                        .when(interactive, |chip| chip.cursor_pointer().hover(|s| s.opacity(0.85)).active(|s| s.opacity(0.65)))
                         .map(|chip| match (reaction.chosen, outgoing || bare) {
                             (true, true) => chip.bg(theme::hex(0xffffff)).text_color(theme::BUBBLE_OUT),
                             (true, false) => chip.bg(theme::ACCENT).text_color(theme::hex(0xffffff)),
                             (false, _) => chip.bg(if bare { theme::BUBBLE_IN } else { tint }),
                         })
-                        .map(|chip| match store.custom_emoji_path(reaction.custom) {
-                            Some(path) => chip.child(img(PathBuf::from(path.as_ref())).size(px(18.)).object_fit(ObjectFit::Contain)),
-                            None => chip.child(reaction.emoji.clone()),
-                        })
+                        .child(self.reaction_art(&kind, 18., false))
                         .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(12.)).child(SharedString::from(util::compact_count(reaction.count))))
-                        .on_click(cx.listener(move |this, _, _, cx| this.react(id, emoji.clone(), cx)))
+                        .when(interactive, |chip| chip.on_click(cx.listener(move |this, _, _, cx| this.tap_reaction(chat_id, id, kind.clone(), cx))))
                 }),
             )
         });
@@ -1183,7 +1253,7 @@ impl Hotline {
         });
 
         let (big, small) = (px(theme::RADIUS_BUBBLE), px(theme::RADIUS_BUBBLE_TAIL));
-        div()
+        let bubble = div()
             .id(element_id("bubble"))
             .max_w(px(BUBBLE_MAX))
             .min_w_0()
@@ -1205,6 +1275,7 @@ impl Hotline {
                     this.menu = Some(Menu { position: event.position, target: MenuTarget::Message(id) });
                     // Ask what this message allows; the menu refines itself.
                     this.fetch_props(id, cx);
+                    this.load_reactions(id, cx);
                     cx.notify();
                 }),
             )
@@ -1213,7 +1284,8 @@ impl Hotline {
                     this.start_reply(id, window, cx);
                 }
             }))
-            .into_any_element()
+            .into_any_element();
+        stickers::with_effect(store, message, bubble)
     }
 
     /// Photo or video thumbnail. With `file`, clicking downloads and opens it
@@ -1311,6 +1383,7 @@ impl Hotline {
 
     fn media(
         &self,
+        message_id: i64,
         picture: Option<&Picture>,
         file: Option<i32>,
         label: Option<SharedString>,
@@ -1318,18 +1391,18 @@ impl Hotline {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let store = &self.store;
-        let (w, h) = picture.map(|p| fit(p.width, p.height, MEDIA_MAX_W, MEDIA_MAX_H)).unwrap_or((240., 160.));
         let path = picture.and_then(|p| store.file_path(p.file));
+        let (w, h) = photo_size(picture, path.as_deref());
         let image: Option<AnyElement> = match (&path, picture.and_then(|p| p.mini.clone())) {
             (Some(path), _) => Some(
                 img(PathBuf::from(path.as_ref()))
                     .size_full()
                     .rounded(px(theme::RADIUS_MEDIA))
-                    .object_fit(ObjectFit::Cover)
+                    .object_fit(ObjectFit::Contain)
                     .into_any_element(),
             ),
             (None, Some(mini)) => {
-                Some(img(mini).size_full().rounded(px(theme::RADIUS_MEDIA)).object_fit(ObjectFit::Cover).into_any_element())
+                Some(img(mini).size_full().rounded(px(theme::RADIUS_MEDIA)).object_fit(ObjectFit::Contain).into_any_element())
             }
             (None, None) => None,
         };
@@ -1377,12 +1450,11 @@ impl Hotline {
                         .child(label),
                 )
             })
-            .on_click(cx.listener(move |this, _, _, cx| match file {
+            .on_click(cx.listener(move |this, _, window, cx| match file {
                 Some(file) => this.open_file(file, cx),
                 None => {
-                    if let Some(path) = path.clone() {
-                        this.viewer = Some(path);
-                        cx.notify();
+                    if path.is_some() {
+                        this.open_media_viewer(message_id, window, cx);
                     }
                 }
             }))
@@ -1425,11 +1497,17 @@ impl Hotline {
 
     // -- overlays -----------------------------------------------------------
 
-    pub(super) fn render_menu(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.menu?;
+        if !self.call_in_front() && self.viewer.is_none() && !self.keyboard.popup.contains_focused(window, cx) {
+            self.keyboard.popup_return = window.focused(cx);
+            window.focus(&self.keyboard.popup, cx);
+        }
         let store = &self.store;
         let mut panel = div()
             .id("menu")
+            .track_focus(&self.keyboard.popup)
+            .tab_group()
             .occlude()
             .w(px(232.))
             .p(px(6.))
@@ -1451,30 +1529,15 @@ impl Hotline {
                 let chat = store.chats.get(&message.chat_id)?;
                 // What Telegram allows for this message (a guess until it answers).
                 let props = self.message_props(message);
+                let chat_id = message.chat_id;
                 let can_copy = props.copy && !message.copy_text().is_empty();
                 let can_edit = props.edit;
                 let can_delete = props.delete_all || props.delete_self;
                 let can_reply = self.bottom_bar(chat) == convo::BottomBar::Composer;
                 let pinned = message.pinned;
-
                 panel = panel
-                    .child(div().flex().justify_between().px(px(2.)).pb(px(4.)).children(QUICK_REACTIONS.iter().enumerate().map(|(ix, emoji)| {
-                        let emoji: SharedString = (*emoji).into();
-                        div()
-                            .id(("quick-reaction", ix))
-                            .size(px(33.))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(19.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::hexa(0xffffff, 0.1)))
-                            .active(|s| s.bg(theme::hexa(0xffffff, 0.16)).opacity(0.8))
-                            .child(emoji.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| this.react(id, emoji.clone(), cx)))
-                    })))
-                    .child(div().h(px(1.)).mx(px(4.)).my(px(4.)).bg(theme::hexa(0xffffff, 0.07)))
+                    .children(self.reaction_menu(chat_id, id, cx))
+                    .when(message.can_resend, |p| p.child(menu_item("resend", ic::SEND, "Resend", false).on_click(cx.listener(move |this, _, _, cx| this.resend_message(chat_id, id, cx)))))
                     .when(can_reply, |p| p.child(menu_item("reply", ic::REPLY, "Reply", false).on_click(cx.listener(move |this, _, window, cx| this.start_reply(id, window, cx)))))
                     .when(can_copy, |p| p.child(menu_item("copy", ic::COPY, "Copy Text", false).on_click(cx.listener(move |this, _, _, cx| this.copy_message(id, cx)))))
                     .when(can_edit, |p| p.child(menu_item("edit", ic::EDIT, "Edit", false).on_click(cx.listener(move |this, _, window, cx| this.start_edit(id, window, cx)))))
@@ -1512,9 +1575,18 @@ impl Hotline {
     }
 
     pub(super) fn render_viewer(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.viewer.is_none() {
+            // Closed (Escape, a swipe, a notification): its player goes.
+            self.release_media_viewer();
+            return None;
+        }
+        if let Some(viewer) = self.render_media_viewer(cx) {
+            return Some(deferred(viewer).with_priority(2).into_any_element());
+        }
         let path = self.viewer.clone()?;
         let viewer = div()
             .id("viewer")
+            .when_some(self.player.focus.clone(), |viewer, focus| viewer.track_focus(&focus).tab_group())
             .occlude()
             .absolute()
             .top_0()
@@ -1524,10 +1596,7 @@ impl Hotline {
             .bg(theme::SCRIM)
             .cursor_pointer()
             .child(img(PathBuf::from(path.as_ref())).size_full().rounded(px(theme::RADIUS_ROW)).object_fit(ObjectFit::Contain))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.viewer = None;
-                cx.notify();
-            }));
+            .on_click(cx.listener(|this, _, window, cx| this.close_media_viewer(window, cx)));
         // The scrim fades in while the photo grows the last few percent into
         // place (the padding around it shrinks).
         let viewer = motion::animate(viewer, "viewer-in", motion::MEDIUM, |viewer, t| {
@@ -1560,14 +1629,19 @@ fn linked_text(
     text: &RichText,
     outgoing: bool,
     open: impl Fn(&SharedString, bool, &mut Window, &mut App) + 'static,
+    emoji: Vec<stickers::InlineEmoji>,
 ) -> AnyElement {
     // Without links there is nothing to route: the shared renderer does it.
-    if !text.entities.iter().any(|(_, entity)| matches!(entity, Entity::Link(_))) {
+    if !text.entities.iter().any(|(_, entity)| matches!(entity, Entity::Link(_))) && emoji.is_empty() {
         return rich_text(id, text, outgoing);
     }
+    // Custom emoji are drawn over their placeholder, which turns invisible
+    // once the picture is ready.
+    let hidden = stickers::hidden_ranges(&emoji);
 
     // Entities may nest or overlap; flatten into disjoint styled segments.
     let mut cuts: Vec<usize> = text.entities.iter().flat_map(|(r, _)| [r.start, r.end]).collect();
+    cuts.extend(hidden.iter().flat_map(|r| [r.start, r.end]));
     cuts.sort_unstable();
     cuts.dedup();
 
@@ -1620,6 +1694,10 @@ fn linked_text(
                 }
             }
         }
+        if hidden.iter().any(|r| r.start <= segment.start && segment.end <= r.end) {
+            styled = true;
+            style.color = Some(stickers::transparent());
+        }
         if styled {
             if is_code {
                 code_ranges.push(segment.clone());
@@ -1638,13 +1716,16 @@ fn linked_text(
     let targets: Vec<(SharedString, bool)> =
         links.iter().map(|(range, url)| (url.clone(), text.text[range.clone()].starts_with('@'))).collect();
     let ranges: Vec<_> = links.into_iter().map(|(range, _)| range).collect();
-    InteractiveText::new(id, styled)
-        .on_click(ranges, move |ix, window, cx: &mut App| {
-            if let Some((url, mention)) = targets.get(ix) {
-                open(url, *mention, window, cx);
-            }
-        })
-        .into_any_element()
+    let layout = styled.layout().clone();
+    let text = InteractiveText::new(id, styled).on_click(ranges, move |ix, window, cx: &mut App| {
+        if let Some((url, mention)) = targets.get(ix) {
+            open(url, *mention, window, cx);
+        }
+    });
+    if emoji.is_empty() {
+        return text.into_any_element();
+    }
+    div().relative().child(text).child(stickers::emoji_overlay(layout, emoji)).into_any_element()
 }
 
 /// Name to show for a message's author ("You" for our own).
@@ -1666,13 +1747,72 @@ fn arrive(element: Div, message_id: i64) -> AnyElement {
     }
 }
 
-/// Scale (w, h) to fit inside a box, keeping aspect ratio and a sane minimum.
+fn photo_size(picture: Option<&Picture>, path: Option<&str>) -> (f32, f32) {
+    let Some(picture) = picture else { return (240., 160.) };
+    let fallback = (picture.width, picture.height);
+    let (w, h) = match (&picture.local_size, path) {
+        (Some(size), Some(path)) => *size.get_or_init(|| {
+            super::stories::photo_dimensions(path.as_ref()).map(|(w, h)| (w as f32, h as f32)).unwrap_or(fallback)
+        }),
+        _ => fallback,
+    };
+    fit(w, h, MEDIA_MAX_W, MEDIA_MAX_H)
+}
+
+/// Scale (w, h) to fit inside a box, keeping aspect ratio.
 fn fit(width: f32, height: f32, max_w: f32, max_h: f32) -> (f32, f32) {
     if width <= 0. || height <= 0. {
         return (max_w.min(240.), max_h.min(160.));
     }
     let scale = (max_w / width).min(max_h / height);
-    ((width * scale).round().max(96.), (height * scale).round().max(60.))
+    ((width * scale).max(1.), (height * scale).max(1.))
+}
+
+#[test]
+fn sent_photo_keeps_its_size_caption_and_local_file_in_demo() {
+    use serde_json::json;
+    let path = "assets/demo/clip.jpg";
+    let content = super::attachment_content(path.as_ref(), json!({"@type": "formattedText", "text": "caption"}));
+    assert_eq!(content["photo"]["width"], 320);
+    assert_eq!(content["photo"]["height"], 180);
+    let (message, _) = crate::demo::Demo::new().handle(&json!({
+        "@type": "sendMessage", "chat_id": 2, "input_message_content": content,
+    }));
+    let mut store = Store::new(crate::td::Td::start_demo().0);
+    let Content::Photo { picture: Some(p), caption } = store.parse_message(&message).content else { panic!() };
+    assert_eq!(caption.text.as_ref(), "caption");
+    assert_eq!(store.file_path(p.file).as_deref(), Some(path));
+    assert_eq!(photo_size(Some(&p), None), (320., 180.));
+}
+
+#[test]
+fn photo_without_dimensions_recovers_after_download() {
+    use serde_json::json;
+    let mut store = Store::new(crate::td::Td::start_demo().0);
+    let content = json!({"@type": "messagePhoto", "photo": {"sizes": [{"width": 0, "height": 0, "photo": {"id": 77}}]}});
+    let Content::Photo { picture: Some(p), .. } = store.parse_content(&content) else { panic!() };
+    assert_eq!(photo_size(Some(&p), None), (240., 160.));
+    store.register_file(&json!({"id": 77, "local": {"is_downloading_completed": true, "path": "assets/demo/clip.jpg"}}));
+    assert_eq!(photo_size(Some(&p), store.file_path(p.file).as_deref()), (320., 180.));
+    assert_eq!(fit(100., 1000., 320., 380.), (38., 380.));
+    assert_eq!(fit(1000., 100., 320., 380.), (320., 32.));
+}
+
+struct Timestamp(i64);
+
+impl Render for Timestamp {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded(px(8.))
+            .bg(theme::RAISED)
+            .border_1()
+            .border_color(theme::EDGE)
+            .px(px(10.))
+            .py(px(5.))
+            .text_size(px(12.))
+            .text_color(theme::TEXT)
+            .child(util::full_timestamp(self.0))
+    }
 }
 
 /// Centered rounded label used for dates and service messages.
@@ -1739,10 +1879,11 @@ fn media_bubble(header: Vec<AnyElement>, media: Stateful<Div>, overlay: Option<D
         .when_some(caption, |b, caption| b.child(div().px(px(13.)).pt(px(3.)).pb(px(7.)).max_w(px(MEDIA_MAX_W + 8.)).child(caption)))
 }
 
-fn menu_item(id: &'static str, glyph: &'static str, label: &'static str, danger: bool) -> Stateful<Div> {
+pub(super) fn menu_item(id: &'static str, glyph: &'static str, label: &'static str, danger: bool) -> Stateful<Div> {
     let color: Rgba = if danger { theme::DANGER } else { theme::TEXT };
     div()
         .id(id)
+        .map(tab_button)
         .h(px(34.))
         .px(px(10.))
         .gap(px(11.))

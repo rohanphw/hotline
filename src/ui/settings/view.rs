@@ -173,7 +173,7 @@ pub(super) fn pill(
         .whitespace_nowrap()
         .map(|b| {
             if enabled {
-                b.cursor_pointer().hover(|s| s.opacity(0.85)).on_click(on_click)
+                crate::ui::widgets::tab_button(b).cursor_pointer().hover(|s| s.opacity(0.85)).on_click(on_click)
             } else {
                 b.opacity(0.45)
             }
@@ -206,6 +206,8 @@ fn toggle_key(toggle: Toggle) -> usize {
         Toggle::Banners => 2,
         Toggle::DockBadge => 3,
         Toggle::DockBounce => 4,
+        Toggle::LoopStickers => 6,
+        Toggle::CallSounds => 5,
         Toggle::ScopeEnabled(ix) => 10 + ix * 2,
         Toggle::ScopePreview(ix) => 11 + ix * 2,
     }
@@ -231,12 +233,12 @@ impl Hotline {
         let name: SharedString = me.map(|u| u.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "You".into());
         let phone = me.map(|u| phone_label(&u.phone)).unwrap_or_default();
         let username = me.map(|u| u.username.clone()).filter(|u| !u.is_empty()).map(|u| format!("@{u}"));
-        let premium = me.is_some_and(|u| u.premium);
         let selected = page == Page::Profile;
         let dim: Rgba = if selected { theme::OUT_DIM } else { theme::TEXT_DIM };
 
         let profile = div()
             .id("settings-profile")
+            .map(crate::ui::widgets::tab_button)
             .mx(px(12.))
             .p(px(14.))
             .gap(px(12.))
@@ -274,7 +276,7 @@ impl Hotline {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(name.clone()),
                             )
-                            .children(name_badges(premium && !selected, false, 14.)),
+                            .children(name_badges(&self.store, me.map(|user| user.badges()).unwrap_or_default(), 14.)),
                     )
                     .when(!phone.is_empty(), |col| {
                         col.child(div().truncate().text_size(px(13.)).line_height(px(17.)).text_color(dim).child(phone))
@@ -297,6 +299,7 @@ impl Hotline {
             let dim: Rgba = if selected { theme::OUT_DIM } else { theme::TEXT_FAINT };
             div()
                 .id(("settings-menu", ix))
+                .map(crate::ui::widgets::tab_button)
                 .h(px(44.))
                 .px(px(10.))
                 .gap(px(11.))
@@ -424,7 +427,7 @@ impl Hotline {
             .child(titled(title, subtitle.map(Into::into)))
             .child(switch(value.unwrap_or(false), slide))
             .map(|row| match value {
-                Some(_) => row.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.flip(toggle, cx))),
+                Some(_) => crate::ui::widgets::tab_button(row).cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.flip(toggle, cx))),
                 None => row.opacity(0.5),
             })
             .into_any_element()
@@ -610,12 +613,20 @@ impl Hotline {
             ),
             section(
                 Some("Appearance"),
-                vec![self.toggle_row(
-                    "Reduce motion",
-                    Some("Turn off interface animations"),
-                    Toggle::ReduceMotion,
-                    cx,
-                )],
+                vec![
+                    self.toggle_row(
+                        "Reduce motion",
+                        Some("Turn off interface animations"),
+                        Toggle::ReduceMotion,
+                        cx,
+                    ),
+                    self.toggle_row(
+                        "Loop animated stickers",
+                        Some("Play stickers a few times instead of once"),
+                        Toggle::LoopStickers,
+                        cx,
+                    ),
+                ],
                 None,
             ),
         ]
@@ -635,6 +646,7 @@ impl Hotline {
                     Toggle::DockBounce,
                     cx,
                 ),
+                self.toggle_row("Call sounds", Some("Ringtone and tones for calls and video chats"), Toggle::CallSounds, cx),
             ],
             None,
         )];
@@ -664,6 +676,53 @@ impl Hotline {
     }
 
     // -- privacy ----------------------------------------------------------------
+
+    fn app_lock_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let lock = &self.app_lock;
+        let toggle = row()
+            .id("touch-id")
+            .child(titled("Unlock with Touch ID", lock.busy.then(|| "Authenticating…".into())))
+            .child(switch(lock.enabled, None))
+            .map(|row| if !lock.busy && (lock.enabled || lock.available) {
+                tab_button(row).cursor_pointer().on_click(cx.listener(|this, _, window, cx| this.authenticate_lock(window, cx)))
+            } else { row.opacity(0.55) });
+        let mut rows = vec![toggle.into_any_element()];
+        if lock.enabled {
+            let delays = crate::ui::app_lock::DELAYS;
+            let label = delays.iter().find(|(m, _)| *m == lock.minutes).unwrap().1;
+            rows.push(row().id("auto-lock").map(tab_button).cursor_pointer()
+                .child(titled("Auto-Lock", None))
+                .child(value_text(label))
+                .child(icon(if lock.choosing { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }, 15., theme::TEXT_DIM))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.app_lock.choosing = !this.app_lock.choosing;
+                    cx.notify();
+                })).into_any_element());
+            if lock.choosing {
+                for (ix, &(minutes, title)) in delays.iter().enumerate() {
+                    rows.push(row().id(("lock-delay", ix)).map(tab_button).cursor_pointer().pl(px(32.))
+                        .hover(|s| s.bg(theme::RAISED))
+                        .child(titled(title, None))
+                        .when(minutes == lock.minutes, |r| r.child(icon(ic::CHECK, 18., theme::ACCENT)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.change_auto_lock(minutes, cx))).into_any_element());
+                }
+            }
+            rows.push(row().id("lock-now").map(tab_button).cursor_pointer()
+                .child(div().flex_1().text_color(theme::ACCENT).child("Lock Now"))
+                .child(value_text("⇧⌘L"))
+                .on_click(cx.listener(|this, _, _, cx| this.lock_now(cx))).into_any_element());
+        }
+        let note = lock.error.unwrap_or(if self.demo {
+            "App lock is unavailable in demo mode."
+        } else if !lock.available && !lock.enabled {
+            "Set up Touch ID on a supported Mac in System Settings to use app lock."
+        } else if lock.enabled && lock.minutes == 0 {
+            "Hotline locks only on launch or when you lock it manually. Notification previews stay hidden."
+        } else {
+            "Lock on launch, when you close the window or after inactivity. Notification previews stay hidden. Your Mac password also works for unlocking."
+        });
+        section(Some("App lock on this Mac"), rows, Some(note.into()))
+    }
 
     fn privacy_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let rows = model::PRIVACY
@@ -723,7 +782,7 @@ impl Hotline {
                                     }
                                 })
                                 .when(!active && !inert, |segment| {
-                                    segment
+                                    crate::ui::widgets::tab_button(segment)
                                         .cursor_pointer()
                                         .hover(|s| s.text_color(theme::TEXT))
                                         .on_click(cx.listener(move |this, _, _, cx| this.set_privacy(ix, base, cx)))
@@ -741,6 +800,7 @@ impl Hotline {
             .collect();
 
         vec![
+            self.app_lock_section(cx),
             section(
                 Some("Who can see or reach you"),
                 rows,

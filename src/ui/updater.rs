@@ -33,7 +33,9 @@ enum Phase {
     },
     Restarting {
         version: String,
+        bundle: std::path::PathBuf,
     },
+    RestartRequired,
     /// `found` is true when a new version was on its way in when it failed,
     /// rather than the check itself failing.
     Failed {
@@ -51,7 +53,7 @@ impl Phase {
             Event::UpToDate => Phase::UpToDate,
             Event::Downloading { version, received, total } => Phase::Downloading { version, received, total },
             Event::Installing { version } => Phase::Installing { version },
-            Event::Ready { version } => Phase::Restarting { version },
+            Event::Ready { version, bundle } => Phase::Restarting { version, bundle },
             Event::Failed(message) => {
                 Phase::Failed { message, found: matches!(self, Phase::Downloading { .. } | Phase::Installing { .. }) }
             }
@@ -91,7 +93,8 @@ fn status_line(phase: &Phase, current: &str) -> String {
         }
         Phase::Downloading { version, .. } => format!("Downloading {version}…"),
         Phase::Installing { version } => format!("Installing {version}…"),
-        Phase::Restarting { version } => format!("Restarting into {version}…"),
+        Phase::Restarting { version, .. } => format!("Restarting into {version}…"),
+        Phase::RestartRequired => "Update installed. Quit and reopen Hotline to finish.".into(),
         Phase::Failed { message, found: true } => format!("Update failed: {message}"),
         Phase::Failed { message, found: false } => format!("Couldn't check: {message}"),
     }
@@ -100,6 +103,12 @@ fn status_line(phase: &Phase, current: &str) -> String {
 impl Hotline {
     /// Look for a new version. `manual` is true when the user asked for it.
     pub(super) fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.updater.phase == Phase::RestartRequired {
+            if manual {
+                self.show_notice(self.update_status(), cx);
+            }
+            return;
+        }
         if matches!(self.updater.phase, Phase::Restarting { .. }) {
             return;
         }
@@ -146,14 +155,20 @@ impl Hotline {
             Phase::Failed { message, found: false } if self.updater.manual => {
                 self.show_notice(format!("Couldn't check for updates: {message}"), cx)
             }
-            Phase::Restarting { .. } => {
+            Phase::Restarting { bundle, .. } => {
+                let bundle = bundle.clone();
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(RESTART_PAUSE).await;
                     this.update(cx, |this, cx| {
                         // Keep whatever is being typed: it comes back as a draft.
                         this.save_draft(cx);
-                        update::relaunch_after_exit();
-                        cx.quit();
+                        if update::relaunch_after_exit(&bundle).is_ok() {
+                            cx.quit();
+                        } else {
+                            this.updater.phase = Phase::RestartRequired;
+                            this.show_notice(this.update_status(), cx);
+                            cx.notify();
+                        }
                     })
                     .ok();
                 })
@@ -192,9 +207,12 @@ impl Hotline {
             Phase::Installing { version } => {
                 progress_card(ic::DOWNLOAD, format!("Updating to {version}"), None, Bar::Busy, "Installing…".into())
             }
-            Phase::Restarting { version } => {
+            Phase::Restarting { version, .. } => {
                 progress_card(ic::REFRESH, format!("Updated to {version}"), None, Bar::Fraction(1.), "Restarting…".into())
             }
+            Phase::RestartRequired => progress_card(
+                ic::REFRESH, "Update installed".into(), None, Bar::Fraction(1.), "Quit and reopen Hotline to finish.".into(),
+            ),
             Phase::Failed { message, .. } => self.failure_card(message, cx),
         };
         // One entrance for the progress card as it moves through its stages,
@@ -341,6 +359,7 @@ mod tests {
 
     #[test]
     fn status_lines() {
+        assert!(status_line(&Phase::RestartRequired, "0.1.0").contains("Quit and reopen"));
         assert_eq!(status_line(&Phase::Idle, "0.1.0"), "Hotline 0.1.0");
         assert_eq!(status_line(&Phase::Checking, "0.1.0"), "Checking…");
         assert_eq!(status_line(&Phase::UpToDate, "0.1.0"), "Hotline 0.1.0 is up to date");
@@ -360,8 +379,8 @@ mod tests {
             Phase::Failed { message: "x".into(), found: true }
         );
         assert_eq!(
-            Phase::Installing { version: "0.2.0".into() }.after(Event::Ready { version: "0.2.0".into() }),
-            Phase::Restarting { version: "0.2.0".into() }
+            Phase::Installing { version: "0.2.0".into() }.after(Event::Ready { version: "0.2.0".into(), bundle: "Hotline.app".into() }),
+            Phase::Restarting { version: "0.2.0".into(), bundle: "Hotline.app".into() }
         );
     }
 }

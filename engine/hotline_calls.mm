@@ -3,9 +3,13 @@
 #include "hotline_calls.h"
 
 #import <AVFoundation/AVFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
 
 #include <array>
+#include <thread>
+#include "BroadcastAudioCore.h"
+#include "BroadcastVideoDecoder.h"
 #include <map>
 #include <atomic>
 #include <memory>
@@ -17,6 +21,7 @@
 #include "Instance.h"
 #include "StaticThreads.h"
 #include "VideoCaptureInterface.h"
+#include "desktop_capturer/DesktopCaptureSourceManager.h"
 #include "group/GroupInstanceCustomImpl.h"
 #include "v2/InstanceV2Impl.h"
 #include "v2/InstanceV2ReferenceImpl.h"
@@ -39,11 +44,37 @@ void registerEngines() {
     });
 }
 
+// Every call into the app goes through a gate: under one lock, and only
+// while the session is open. Closing takes the same lock, so once `close`
+// returns no callback is running or will start, and the app may free what
+// its context points at. Recursive, in case the app calls back in from a
+// callback.
+struct Gate {
+    std::recursive_mutex mutex;
+    std::atomic<bool> open{true};
+
+    template <typename F> bool run(F &&f) {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        if (!open.load()) {
+            return false;
+        }
+        f();
+        return true;
+    }
+
+    void close() {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        open.store(false);
+    }
+};
+
 // Events shared by the call and everything the engine may still call back
 // into while it shuts down.
 struct Events {
     hc_events table;
-    std::atomic<bool> open{true};
+    Gate gate;
+    // The capture currently sends a screen or window rather than the camera.
+    std::atomic<bool> sharing{false};
 };
 
 // Converts frames to NV12 pixel buffers and hands them over.
@@ -59,7 +90,7 @@ public:
     }
 
     void OnFrame(const webrtc::VideoFrame &frame) override {
-        if (!_events->open.load()) {
+        if (!_events->gate.open.load()) {
             return;
         }
         webrtc::scoped_refptr<webrtc::I420BufferInterface> buffer = frame.video_frame_buffer()->ToI420();
@@ -105,8 +136,12 @@ public:
             static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pixels, 1)),
             static_cast<int>(CVPixelBufferGetBytesPerRowOfPlane(pixels, 1)), width, height);
         CVPixelBufferUnlockBaseAddress(pixels, 0);
-        // Ownership of the buffer passes to the receiver.
-        _events->table.frame(_events->table.ctx, _source, pixels);
+        // Ownership of the buffer passes to the receiver; if it has gone
+        // meanwhile, the buffer is let go here.
+        const bool delivered = _events->gate.run([&] { _events->table.frame(_events->table.ctx, _source, pixels); });
+        if (!delivered) {
+            CVPixelBufferRelease(pixels);
+        }
     }
 
 private:
@@ -130,15 +165,63 @@ struct hc_call {
     std::shared_ptr<FrameSink> remoteSink;
     std::shared_ptr<FrameSink> localSink;
     std::mutex mutex;
+    // The capture is set to a screen or window (sharing, or stopped sharing
+    // with the camera off), not the camera.
+    bool onScreen = false;
 
-    void ensureCapture() {
+    // Create the capture for the camera, or for a screen when `screen` is given.
+    void ensureCapture(const char *screen = nullptr) {
         if (capture) {
             return;
         }
-        capture = tgcalls::VideoCaptureInterface::Create(tgcalls::StaticThreads::getThreads());
+        onScreen = screen != nullptr;
+        capture = tgcalls::VideoCaptureInterface::Create(
+            tgcalls::StaticThreads::getThreads(), screen ? screen : "", screen != nullptr);
         capture->setOutput(localSink);
+        auto shared = events;
+        capture->setOnFatalError([shared] {
+            shared->gate.run([&] {
+                if (shared->sharing.exchange(false) && shared->table.screen_ended) {
+                    shared->table.screen_ended(shared->table.ctx);
+                }
+            });
+        });
     }
 };
+
+int hc_screen_access(int request) {
+    if (@available(macOS 10.15, *)) {
+        if (CGPreflightScreenCaptureAccess()) {
+            return 1;
+        }
+        return request && CGRequestScreenCaptureAccess() ? 1 : 0;
+    }
+    return 1;
+}
+
+size_t hc_capture_sources(hc_capture_source *out, size_t capacity) {
+    size_t count = 0;
+    for (const auto type : {tgcalls::DesktopCaptureType::Screen, tgcalls::DesktopCaptureType::Window}) {
+        tgcalls::DesktopCaptureSourceManager manager(type);
+        for (const auto &source : manager.sources()) {
+            if (count >= capacity) {
+                return count;
+            }
+            const bool window = source.isWindow();
+            const std::string title = window ? source.title() : std::string();
+            if (window && title.empty()) {
+                continue;
+            }
+            hc_capture_source &entry = out[count++];
+            memset(&entry, 0, sizeof(entry));
+            strlcpy(entry.key, source.deviceIdKey().c_str(), sizeof(entry.key));
+            strlcpy(entry.title, title.c_str(), sizeof(entry.title));
+            entry.is_window = window ? 1 : 0;
+            entry.id = source.uniqueId();
+        }
+    }
+    return count;
+}
 
 const char *hc_versions(void) {
     registerEngines();
@@ -227,9 +310,6 @@ hc_call *hc_call_start(const hc_config *config, const hc_events *table) {
         .videoCapture = call->capture,
         .stateUpdated =
             [events](tgcalls::State state) {
-                if (!events->open.load()) {
-                    return;
-                }
                 int value = HC_STATE_CONNECTING;
                 switch (state) {
                 case tgcalls::State::Established: value = HC_STATE_ESTABLISHED; break;
@@ -237,26 +317,22 @@ hc_call *hc_call_start(const hc_config *config, const hc_events *table) {
                 case tgcalls::State::Reconnecting: value = HC_STATE_RECONNECTING; break;
                 default: break;
                 }
-                events->table.state(events->table.ctx, value);
+                events->gate.run([&] { events->table.state(events->table.ctx, value); });
             },
         .signalBarsUpdated =
             [events](int bars) {
-                if (events->open.load()) {
-                    events->table.signal_bars(events->table.ctx, bars);
-                }
+                events->gate.run([&] { events->table.signal_bars(events->table.ctx, bars); });
             },
         .remoteMediaStateUpdated =
             [events](tgcalls::AudioState audio, tgcalls::VideoState video) {
-                if (events->open.load()) {
+                events->gate.run([&] {
                     events->table.remote_media(
                         events->table.ctx, audio == tgcalls::AudioState::Active, video == tgcalls::VideoState::Active);
-                }
+                });
             },
         .signalingDataEmitted =
             [events](const std::vector<uint8_t> &data) {
-                if (events->open.load()) {
-                    events->table.signaling(events->table.ctx, data.data(), data.size());
-                }
+                events->gate.run([&] { events->table.signaling(events->table.ctx, data.data(), data.size()); });
             },
         .createAudioDeviceModule = createAudioDevice,
     };
@@ -287,12 +363,51 @@ void hc_call_set_video(hc_call *call, int enabled) {
     if (enabled) {
         const bool fresh = !call->capture;
         call->ensureCapture();
+        if (call->onScreen) {
+            // Left on a screen after sharing stopped: back to the camera.
+            call->onScreen = false;
+            call->capture->switchToDevice("", false);
+            call->instance->sendVideoDeviceUpdated();
+        }
         call->capture->setState(tgcalls::VideoState::Active);
         if (fresh) {
             call->instance->setVideoCapture(call->capture);
         }
     } else if (call->capture) {
         call->capture->setState(tgcalls::VideoState::Inactive);
+    }
+}
+
+void hc_call_set_screen(hc_call *call, const char *source_key, int camera) {
+    std::lock_guard<std::mutex> lock(call->mutex);
+    const bool share = source_key && *source_key;
+    if (share) {
+        const bool fresh = !call->capture;
+        call->events->sharing.store(true);
+        if (fresh) {
+            call->ensureCapture(source_key);
+        } else {
+            call->onScreen = true;
+            call->capture->switchToDevice(source_key, true);
+        }
+        call->capture->setState(tgcalls::VideoState::Active);
+        if (fresh) {
+            call->instance->setVideoCapture(call->capture);
+        } else {
+            call->instance->sendVideoDeviceUpdated();
+        }
+    } else if (call->capture) {
+        call->events->sharing.store(false);
+        if (camera) {
+            call->onScreen = false;
+            call->capture->switchToDevice("", false);
+            call->capture->setState(tgcalls::VideoState::Active);
+        } else {
+            // Stay on the (now idle) screen rather than waking the camera;
+            // hc_call_set_video switches back when the camera is wanted.
+            call->capture->setState(tgcalls::VideoState::Inactive);
+        }
+        call->instance->sendVideoDeviceUpdated();
     }
 }
 
@@ -313,7 +428,8 @@ void hc_call_stop(hc_call *call) {
     auto localSink = call->localSink;
     delete call;
     instance->stop([events, instance, capture, remoteSink, localSink](tgcalls::FinalState) mutable {
-        events->open.store(false);
+        // After this no frame or event reaches the app, so it may let go.
+        events->gate.close();
         events->table.stopped(events->table.ctx);
     });
 }
@@ -326,7 +442,7 @@ namespace {
 
 struct GroupEvents {
     hc_group_events table;
-    std::atomic<bool> open{true};
+    Gate gate;
 };
 
 // A request from the engine to name the participants behind audio sources.
@@ -353,12 +469,15 @@ struct GroupState {
 
     // Answer the task if every source is known; otherwise keep it for later.
     bool tryResolve(const std::shared_ptr<DescriptionTask> &task) {
-        if (task->cancelled.load() || !events->open.load()) {
+        if (task->cancelled.load() || !events->gate.open.load()) {
             return true;
         }
         std::vector<tgcalls::MediaChannelDescription> result;
         for (const auto ssrc : task->ssrcs) {
-            const int64_t participant = events->table.resolve(events->table.ctx, ssrc);
+            int64_t participant = 0;
+            if (!events->gate.run([&] { participant = events->table.resolve(events->table.ctx, ssrc); })) {
+                return true;
+            }
             if (!participant) {
                 return false;
             }
@@ -381,9 +500,11 @@ public:
         relay->table.ctx = this;
         relay->table.frame = [](void *ctx, int, void *pixels) {
             auto self = static_cast<EndpointSink *>(ctx);
-            if (self->_events->open.load()) {
-                self->_events->table.frame(self->_events->table.ctx, self->_endpoint.c_str(), pixels);
-            } else {
+            // Under the group's gate: a frame of the screen share may still
+            // be on its way when the group stops and the app lets go.
+            const bool delivered = self->_events->gate.run(
+                [&] { self->_events->table.frame(self->_events->table.ctx, self->_endpoint.c_str(), pixels); });
+            if (!delivered) {
                 CVPixelBufferRelease(static_cast<CVPixelBufferRef>(pixels));
             }
         };
@@ -402,13 +523,83 @@ private:
 
 } // namespace
 
+bool enqueueAudio(broadcast_audio::Core &core, int64_t timestamp, const std::vector<uint8_t> &bytes);
+
+struct Broadcast {
+    dispatch_queue_t queue = dispatch_queue_create("hotline.broadcast", DISPATCH_QUEUE_SERIAL);
+    std::shared_ptr<broadcast_audio::Core> audio = std::make_shared<broadcast_audio::Core>();
+    std::shared_ptr<broadcast_media::VideoDecoder> decoder = std::make_shared<broadcast_media::VideoDecoder>(false);
+    std::shared_ptr<EndpointSink> sink;
+    std::atomic<int> generation = 0;
+    std::atomic<int> pending = 0;
+    int64_t nextUs = 0;
+
+    void play(int attempt, int64_t timestamp, int duration, const std::vector<uint8_t> &sound, const std::vector<uint8_t> &video) {
+        if (attempt != generation) return;
+        bool audible = enqueueAudio(*audio, timestamp, sound.empty() ? video : sound);
+        auto part = video.empty() ? nullptr : broadcast_media::VideoPart::open(decoder, video.data(), video.size());
+        int64_t start = std::max(nextUs, audio->nowUs() + 20000);
+        nextUs = start + duration * 1000;
+        if (audible) audio->play(timestamp, start, 0);
+        int last = -1;
+        while (part && attempt == generation) {
+            auto now = audio->nowUs();
+            // Leave the serial decoder time to open the next segment.
+            if (now >= nextUs - 60000) break;
+            if (now < start) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
+            }
+            auto frame = part->frameAt((now - start) / 1e6);
+            if (frame && frame->index != last) {
+                last = frame->index;
+                auto buffer = webrtc::I420Buffer::Copy(frame->width, frame->height, frame->y.data(), frame->strideY,
+                    frame->u.data(), frame->strideU, frame->v.data(), frame->strideV);
+                auto rotation = frame->rotation;
+                if (rotation != 90 && rotation != 180 && rotation != 270) rotation = 0;
+                sink->OnFrame(webrtc::VideoFrame::Builder().set_video_frame_buffer(buffer)
+                    .set_rotation(static_cast<webrtc::VideoRotation>(rotation)).build());
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+    }
+};
+
 struct hc_group {
+    std::shared_ptr<Broadcast> stream = std::make_shared<Broadcast>();
     std::shared_ptr<GroupState> state;
     std::unique_ptr<tgcalls::GroupInstanceCustomImpl> instance;
     std::shared_ptr<tgcalls::VideoCaptureInterface> capture;
     std::shared_ptr<EndpointSink> localSink;
     std::map<std::string, std::shared_ptr<EndpointSink>> sinks;
+    // Screen sharing: its own connection, capture and preview.
+    std::unique_ptr<tgcalls::GroupInstanceCustomImpl> screen;
+    std::shared_ptr<tgcalls::VideoCaptureInterface> screenCapture;
+    std::shared_ptr<EndpointSink> screenSink;
+    // Bumped on every start and stop, so a late failure of an old share is ignored.
+    std::shared_ptr<std::atomic<int>> screenGeneration = std::make_shared<std::atomic<int>>(0);
 };
+
+namespace {
+
+// Shut a screen-sharing connection down without waiting for it.
+void stopScreen(hc_group *group) {
+    group->screenGeneration->fetch_add(1);
+    if (group->screenCapture) {
+        group->screenCapture->setState(tgcalls::VideoState::Inactive);
+        group->screenCapture->setOutput(nullptr);
+    }
+    if (group->screen) {
+        auto instance = std::shared_ptr<tgcalls::GroupInstanceCustomImpl>(group->screen.release());
+        auto capture = group->screenCapture;
+        auto sink = group->screenSink;
+        instance->stop([instance, capture, sink]() mutable {});
+    }
+    group->screenCapture = nullptr;
+    group->screenSink = nullptr;
+}
+
+} // namespace
 
 hc_group *hc_group_start(const hc_group_events *table, const char *log_path, int silent) {
     auto events = std::make_shared<GroupEvents>();
@@ -426,13 +617,14 @@ hc_group *hc_group_start(const hc_group_events *table, const char *log_path, int
     if (descriptor.config.need_log) {
         descriptor.config.logPath.data = log_path;
     }
+    descriptor.onPlayoutFrame = [audio = group->stream->audio](int16_t *samples, size_t frames, size_t channels, uint32_t rate) {
+        audio->render(samples, frames, channels, rate);
+    };
     descriptor.networkStateUpdated = [events](tgcalls::GroupNetworkState network) {
-        if (events->open.load()) {
-            events->table.connected(events->table.ctx, network.isConnected);
-        }
+        events->gate.run([&] { events->table.connected(events->table.ctx, network.isConnected); });
     };
     descriptor.audioLevelsUpdated = [events](tgcalls::GroupLevelsUpdate const &update) {
-        if (!events->open.load() || update.updates.empty()) {
+        if (update.updates.empty()) {
             return;
         }
         std::vector<hc_level> levels;
@@ -440,7 +632,7 @@ hc_group *hc_group_start(const hc_group_events *table, const char *log_path, int
         for (const auto &entry : update.updates) {
             levels.push_back(hc_level{entry.ssrc, entry.value.level, entry.value.voice ? 1 : 0});
         }
-        events->table.levels(events->table.ctx, levels.data(), levels.size());
+        events->gate.run([&] { events->table.levels(events->table.ctx, levels.data(), levels.size()); });
     };
     descriptor.requestMediaChannelDescriptions =
         [state](std::vector<uint32_t> const &ssrcs, std::function<void(std::vector<tgcalls::MediaChannelDescription> &&)> done)
@@ -466,11 +658,36 @@ hc_group *hc_group_start(const hc_group_events *table, const char *log_path, int
 }
 
 void hc_group_emit_join_payload(hc_group *group) {
+    auto stream = group->stream;
+    if (stream->sink) {
+        ++stream->generation;
+        stream->audio->setActive(false);
+        dispatch_async(stream->queue, ^{
+            stream->audio->reset();
+            stream->nextUs = 0;
+        });
+    }
     auto events = group->state->events;
     group->instance->emitJoinPayload([events](tgcalls::GroupJoinPayload const &payload) {
-        if (events->open.load()) {
-            events->table.join_payload(events->table.ctx, payload.audioSsrc, payload.json.c_str());
-        }
+        events->gate.run([&] { events->table.join_payload(events->table.ctx, payload.audioSsrc, payload.json.c_str()); });
+    });
+}
+
+void hc_group_stream_part(hc_group *group, int64_t timestamp, int duration, const uint8_t *audio, size_t audio_size,
+                          const uint8_t *video, size_t video_size) {
+    auto stream = group->stream;
+    if (!stream->sink) {
+        stream->sink = std::make_shared<EndpointSink>(group->state->events, "hotline-live");
+    }
+    if (stream->pending >= 3) return;
+    ++stream->pending;
+    int attempt = stream->generation;
+    stream->audio->setActive(true);
+    auto sound = std::make_shared<std::vector<uint8_t>>(audio, audio + audio_size);
+    auto picture = std::make_shared<std::vector<uint8_t>>(video, video + video_size);
+    dispatch_async(stream->queue, ^{
+        stream->play(attempt, timestamp, duration, *sound, *picture);
+        --stream->pending;
     });
 }
 
@@ -552,7 +769,58 @@ void hc_group_participants_changed(hc_group *group) {
     }
 }
 
+void hc_group_screen_start(hc_group *group, const char *source_key) {
+    stopScreen(group);
+    auto events = group->state->events;
+    const int generation = group->screenGeneration->load();
+    auto current = group->screenGeneration;
+
+    group->screenSink = std::make_shared<EndpointSink>(events, HC_SCREEN_ENDPOINT);
+    group->screenCapture = tgcalls::VideoCaptureInterface::Create(
+        tgcalls::StaticThreads::getThreads(), source_key ? source_key : "", true);
+    group->screenCapture->setOutput(group->screenSink);
+    group->screenCapture->setOnFatalError([events, current, generation] {
+        events->gate.run([&] {
+            if (current->load() == generation && events->table.screen_ended) {
+                events->table.screen_ended(events->table.ctx);
+            }
+        });
+    });
+    group->screenCapture->setState(tgcalls::VideoState::Active);
+
+    tgcalls::GroupInstanceDescriptor descriptor;
+    descriptor.threads = tgcalls::StaticThreads::getThreads();
+    descriptor.videoContentType = tgcalls::VideoContentType::Screencast;
+    descriptor.videoCapture = group->screenCapture;
+    // The share carries no sound of its own.
+    descriptor.createAudioDeviceModule = tgcalls::FakeAudioDeviceModule::Creator(nullptr, nullptr, {});
+    group->screen = std::make_unique<tgcalls::GroupInstanceCustomImpl>(std::move(descriptor));
+    group->screen->setIsMuted(true);
+    group->screen->emitJoinPayload([events, current, generation](tgcalls::GroupJoinPayload const &payload) {
+        events->gate.run([&] {
+            if (current->load() == generation && events->table.screen_payload) {
+                events->table.screen_payload(events->table.ctx, payload.audioSsrc, payload.json.c_str());
+            }
+        });
+    });
+}
+
+void hc_group_screen_set_join_response(hc_group *group, const char *json) {
+    if (!group->screen) {
+        return;
+    }
+    group->screen->setConnectionMode(tgcalls::GroupConnectionMode::GroupConnectionModeRtc);
+    group->screen->setJoinResponsePayload(json);
+}
+
+void hc_group_screen_stop(hc_group *group) {
+    stopScreen(group);
+}
+
 void hc_group_stop(hc_group *group) {
+    ++group->stream->generation;
+    group->stream->audio->setActive(false);
+    stopScreen(group);
     auto events = group->state->events;
     if (group->capture) {
         group->capture->setState(tgcalls::VideoState::Inactive);
@@ -565,7 +833,10 @@ void hc_group_stop(hc_group *group) {
     auto state = group->state;
     delete group;
     instance->stop([events, instance, capture, localSink, sinks, state]() mutable {
-        events->open.store(false);
+        // The screen share's connection may still be shutting down; its
+        // frames and events go through the same gate, so after this none
+        // reaches the app, which may then let go.
+        events->gate.close();
         events->table.stopped(events->table.ctx);
     });
 }

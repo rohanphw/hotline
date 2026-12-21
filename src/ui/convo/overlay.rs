@@ -21,9 +21,10 @@ fn until_text(until: i32) -> String {
 }
 
 /// Soft accent pill used for the single action of a bottom bar.
-fn bar_button(id: &'static str, label: impl Into<SharedString>, color: Rgba) -> Stateful<Div> {
+pub(in crate::ui) fn bar_button(id: &'static str, label: impl Into<SharedString>, color: Rgba) -> Stateful<Div> {
     div()
         .id(id)
+        .map(crate::ui::widgets::tab_button)
         .px(px(18.))
         .h(px(36.))
         .rounded_full()
@@ -39,9 +40,10 @@ fn bar_button(id: &'static str, label: impl Into<SharedString>, color: Rgba) -> 
 }
 
 /// Row of a dialog that acts when clicked.
-fn dialog_row(id: &'static str, label: impl Into<SharedString>, danger: bool) -> Stateful<Div> {
+pub(in crate::ui) fn dialog_row(id: &'static str, label: impl Into<SharedString>, danger: bool) -> Stateful<Div> {
     div()
         .id(id)
+        .map(crate::ui::widgets::tab_button)
         .h(px(40.))
         .px(px(14.))
         .rounded(px(theme::RADIUS_INSET))
@@ -215,6 +217,8 @@ impl Hotline {
                     )))
                 })
                 .into_any_element(),
+            BottomBar::TopicClosed => quiet(ic::LOCK, "This topic is closed. Only admins can write here.".into()).into_any_element(),
+            BottomBar::Secret => self.render_secret_bar(chat, cx),
         };
         // Keyed by what it says, so a change (joined, restricted) eases in.
         let key = match bar {
@@ -224,6 +228,8 @@ impl Hotline {
             BottomBar::Restricted { .. } => 3,
             BottomBar::Gone(_) => 4,
             BottomBar::Upgraded { .. } => 5,
+            BottomBar::TopicClosed => 6,
+            BottomBar::Secret => 7,
         };
         div()
             .flex_none()
@@ -347,7 +353,7 @@ impl Hotline {
     }
 
     /// A card centered over a dimmed window; a click outside it runs `close`.
-    fn dialog(
+    pub(in crate::ui) fn dialog(
         &self,
         name: &'static str,
         card: Div,
@@ -356,6 +362,7 @@ impl Hotline {
     ) -> AnyElement {
         let card = card
             .id(name)
+            .track_focus(&self.keyboard.dialog).tab_group()
             .rounded(px(theme::RADIUS_PANEL))
             .bg(theme::FIELD)
             .border_1()
@@ -514,6 +521,7 @@ impl Hotline {
             Some(
                 div()
                     .id(ElementId::NamedInteger("forward-to".into(), chat_id as u64))
+                    .flex_none()
                     .h(px(52.))
                     .px(px(8.))
                     .gap(px(11.))
@@ -539,10 +547,54 @@ impl Hotline {
                     .on_click(cx.listener(move |this, _, _, cx| this.forward_to(chat_id, cx))),
             )
         });
-        let rows: Vec<_> = rows.collect();
+        let mut rows: Vec<AnyElement> = rows.map(IntoElement::into_any_element).collect();
+        // A forum was picked: its topics instead, General first.
+        if let Some(forum) = forward.forum {
+            let topics = self.forward_topics().unwrap_or_default();
+            rows = topics
+                .into_iter()
+                .enumerate()
+                .map(|(ix, topic)| {
+                    div()
+                        .id(ElementId::NamedInteger("forward-topic".into(), topic as u64))
+                        .flex_none()
+                        .h(px(44.))
+                        .px(px(12.))
+                        .gap(px(10.))
+                        .rounded(px(theme::RADIUS_INSET))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .when(ix == forward.selected, |row| row.bg(theme::hexa(0xffffff, 0.07)))
+                        .hover(|s| s.bg(theme::hexa(0xffffff, 0.07)))
+                        .active(|s| s.bg(theme::hexa(0xffffff, 0.11)))
+                        .child(div().text_color(theme::TEXT_FAINT).child("#"))
+                        .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(self.topic_name(forum, topic)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.forward_send(forum, Some(topic), cx)))
+                        .into_any_element()
+                })
+                .collect();
+            if self.topics_pick_more(forum) {
+                rows.push(
+                    div()
+                        .id("forward-more-topics")
+                        .flex_none()
+                        .p(px(12.))
+                        .cursor_pointer()
+                        .child("Load more topics")
+                        .on_click(cx.listener(move |this, _, _, cx| this.topics_load_more(forum, cx)))
+                        .into_any_element(),
+                );
+            }
+        }
 
         let body: AnyElement = if rows.is_empty() {
-            let text = if forward.results.is_some() { "No chats found" } else { "No chats to forward to yet" };
+            let text = match forward.forum {
+                Some(forum) if self.topics_pick_loading(forum) => "Loading topics…",
+                Some(_) => "No topics found",
+                None if forward.results.is_some() => "No chats found",
+                None => "No chats to forward to yet",
+            };
             div()
                 .h(px(120.))
                 .flex()
@@ -552,31 +604,57 @@ impl Hotline {
                 .child(text)
                 .into_any_element()
         } else {
-            div().id("forward-list").max_h(px(364.)).overflow_y_scroll().px(px(8.)).pb(px(8.)).flex().flex_col().children(rows).into_any_element()
+            div()
+                .id("forward-list")
+                .min_h_0()
+                .max_h(px(364.))
+                .overflow_y_scroll()
+                .track_scroll(&forward.scroll)
+                .px(px(8.))
+                .flex()
+                .flex_col()
+                .children(rows)
+                .into_any_element()
         };
 
         let card = div()
             .w(px(400.))
+            .max_h(window.viewport_size().height - px(40.))
+            .pb(px(8.))
             .flex()
             .flex_col()
             .when(forward.sending, |card| card.opacity(0.7))
             .child(
                 div()
                     .h(px(52.))
+                    .flex_none()
                     .pl(px(18.))
                     .pr(px(10.))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(if forward.ids.len() == 1 {
-                        "Forward message"
-                    } else {
-                        "Forward messages"
-                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .min_w_0()
+                            .when(forward.forum.is_some(), |title| {
+                                title.child(
+                                    icon_button("forward-back", ic::CHEVRON_LEFT, 28.)
+                                        .on_click(cx.listener(|this, _, _, cx| this.forward_back(cx))),
+                                )
+                            })
+                            .child(div().truncate().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(match forward.forum {
+                                Some(forum) => store.chats.get(&forum).map(|c| c.title.clone()).unwrap_or_else(|| "Choose a topic".into()),
+                                None if forward.ids.len() == 1 => "Forward message".into(),
+                                None => SharedString::from("Forward messages"),
+                            })),
+                    )
                     .child(icon_button("forward-close", ic::CLOSE, 32.).on_click(cx.listener(|this, _, window, cx| this.close_forward(window, cx)))),
             )
             .child(
-                div().px(px(12.)).pb(px(10.)).child(
+                div().flex_none().px(px(12.)).pb(px(10.)).child(
                     div()
                         .h(px(38.))
                         .px(px(12.))
@@ -592,7 +670,7 @@ impl Hotline {
                 ),
             )
             .when_some(forward.error.clone(), |card, error| {
-                card.child(div().px(px(18.)).pb(px(8.)).text_size(px(13.)).text_color(theme::DANGER).child(error))
+                card.child(div().flex_none().px(px(18.)).pb(px(8.)).text_size(px(13.)).text_color(theme::DANGER).child(error))
             })
             .child(body)
             // Arrow keys move through the list while the search field has focus.

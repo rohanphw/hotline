@@ -34,17 +34,20 @@ file(GLOB tgcalls_sources
     ${TGCALLS_DIR}/macos/Sources/BroadcastAudio/BroadcastAudioLevels.cpp
     ${TGCALLS_DIR}/macos/Sources/BroadcastMedia/BroadcastListenerAudio.cpp
     ${TGCALLS_DIR}/macos/Sources/BroadcastMedia/BroadcastMediaIO.cpp
+    ${TGCALLS_DIR}/macos/Sources/BroadcastMedia/BroadcastVideoDecoder.cpp
+    ${TGCALLS_DIR}/macos/Sources/BroadcastMedia/BroadcastPartHeader.cpp
 )
 # Tests, and the iOS-only or view-based pieces Hotline does not use.
 list(FILTER tgcalls_sources EXCLUDE REGEX
     "Test\\.cpp$|/VideoCameraCapturer\\.mm$|/VideoMetalView\\.mm$|/VideoMetalViewMac\\.mm$|/VideoCaptureView\\.mm$|/VideoSampleBufferView\\.mm$|/VideoSampleBufferViewMac\\.mm$|/CustomExternalCapturer\\.mm$|/DesktopCaptureSourceViewMac\\.mm$")
 
-add_library(hotline_calls STATIC hotline_calls.mm ${tgcalls_sources})
+add_library(hotline_calls STATIC hotline_calls.mm broadcast_audio.cpp ${tgcalls_sources})
 target_include_directories(hotline_calls PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${TGCALLS_DIR}
     ${tg}
     ${TGCALLS_DIR}/macos/Sources/BroadcastAudio
+    ${TGCALLS_DIR}/macos/Sources/BroadcastMedia
     ${DEPS_PREFIX}/include
     ${OPENSSL_PREFIX}/include
     ${BREW_PREFIX}/opt/opus/include

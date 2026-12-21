@@ -70,6 +70,11 @@ pub fn list_time(timestamp: i64) -> String {
     }
 }
 
+pub fn full_timestamp(timestamp: i64) -> String {
+    let t = local(timestamp);
+    format!("{} {}, {} at {:02}:{:02}", MONTHS[t.month as usize - 1], t.day, t.year, t.hour, t.minute)
+}
+
 /// Date separator in the message list: "Today", "Yesterday", "December 12".
 pub fn day_label(timestamp: i64) -> String {
     let t = local(timestamp);

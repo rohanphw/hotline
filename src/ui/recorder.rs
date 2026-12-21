@@ -48,7 +48,7 @@ pub struct State {
     focus: FocusHandle,
     window: AnyWindowHandle,
     rules: Rules,
-    directory: PathBuf,
+    pub(super) directory: PathBuf,
     /// A system permission prompt is on screen.
     asking: bool,
 }
@@ -81,6 +81,21 @@ impl Recorded {
         }
     }
 
+    fn send_request(&self, chat_id: i64, thread: Option<(i64, i32)>, reply: Option<i64>) -> (Value, &'static str) {
+        let (content, uploading) = match self {
+            Recorded::Voice(note) => (voice_content(note), "chatActionUploadingVoiceNote"),
+            Recorded::Video(note) => (video_content(note), "chatActionUploadingVideoNote"),
+        };
+        let mut request = json!({"@type": "sendMessage", "chat_id": chat_id, "input_message_content": content});
+        if let Some(reply) = reply {
+            request["reply_to"] = json!({"@type": "inputMessageReplyToMessage", "message_id": reply});
+        }
+        if let Some((thread_id, topic)) = thread {
+            super::convo::logic::decorate_thread_send(&mut request, thread_id, topic);
+        }
+        (request, uploading)
+    }
+
     fn delete(&self) {
         match self {
             Recorded::Voice(note) => {
@@ -101,7 +116,7 @@ struct Active {
     mode: Mode,
     /// Where the recording will be sent: it is dropped if the user leaves.
     chat_id: i64,
-    thread: Option<i64>,
+    thread: Option<(i64, i32)>,
     phase: Phase,
     handle: Option<Handle>,
     meter: Option<Arc<Meter>>,
@@ -112,6 +127,24 @@ struct Active {
     levels: Vec<f32>,
     paused: bool,
     last_action: Option<Instant>,
+}
+
+fn recording_destination(store: &crate::store::Store, chat_id: i64, thread: Option<(i64, i32)>) -> bool {
+    store.auth == Auth::Ready && store.open.as_ref().is_some_and(|open| {
+        !open.topic_list && open.chat_id == chat_id && open.thread.as_ref().map(|t| (t.thread_id, t.topic)) == thread
+    })
+}
+
+#[test]
+fn recording_completion_requires_the_same_chat_and_topic() {
+    let mut store = crate::store::Store::new(crate::td::Td::start_demo().0);
+    store.auth = Auth::Ready;
+    store.open_thread(-100, crate::store::Thread::topic(7, 0));
+    assert!(recording_destination(&store, -100, Some((7, 7))));
+    assert!(!recording_destination(&store, -100, Some((7, 0))));
+    assert!(!recording_destination(&store, -200, Some((7, 7))));
+    store.open_thread(-100, crate::store::Thread::topic(8, 0));
+    assert!(!recording_destination(&store, -100, Some((7, 7))));
 }
 
 impl State {
@@ -243,11 +276,24 @@ impl Hotline {
         .detach();
     }
 
+    /// A voice or video message is being recorded.
+    pub(super) fn recorder_busy(&self) -> bool {
+        self.recorder.active.is_some()
+    }
+
     /// Escape: true if there was a recording to cancel.
     pub(super) fn recorder_dismiss(&mut self, cx: &mut Context<Self>) -> bool {
         let recording = self.recorder.active.is_some();
         self.recorder_cancel(cx);
         recording
+    }
+
+    /// A switch away and back can happen between recorder ticks.
+    pub(super) fn recorder_cancel_if_moved(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = &self.recorder.active else { return };
+        if !recording_destination(&self.store, active.chat_id, active.thread) {
+            self.recorder_cancel(cx);
+        }
     }
 
     /// Throw the recording away. Nothing is sent and the file is deleted.
@@ -391,7 +437,7 @@ impl Hotline {
             return;
         }
         let Some(open) = &self.store.open else { return };
-        let (chat_id, thread) = (open.chat_id, open.thread.as_ref().map(|t| t.thread_id));
+        let (chat_id, thread) = (open.chat_id, open.thread.as_ref().map(|t| (t.thread_id, t.topic)));
         let Some(chat) = self.store.chats.get(&chat_id) else { return };
         let (allowed, refusal) = self.recorder_allowed(chat);
         let (mode, enabled) = logic::offered(self.recorder.button.mode, allowed);
@@ -445,7 +491,7 @@ impl Hotline {
         .detach();
     }
 
-    fn recorder_start(&mut self, mode: Mode, chat_id: i64, thread: Option<i64>, cx: &mut Context<Self>) {
+    fn recorder_start(&mut self, mode: Mode, chat_id: i64, thread: Option<(i64, i32)>, cx: &mut Context<Self>) {
         let extension = if mode == Mode::Video { "mp4" } else { "ogg" };
         let path = match capture::new_path(&self.recorder.directory, extension) {
             Ok(path) => path,
@@ -525,10 +571,13 @@ impl Hotline {
     fn recorder_poll(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
         let Some(active) = self.recorder.active.as_mut().filter(|active| active.id == id) else { return false };
         // The recording belongs to the conversation it was started in.
-        let here = self.store.open.as_ref().map(|open| (open.chat_id, open.thread.as_ref().map(|t| t.thread_id)));
-        if self.store.auth != Auth::Ready || here != Some((active.chat_id, active.thread)) {
+        if !recording_destination(&self.store, active.chat_id, active.thread) {
             self.recorder_cancel(cx);
             return false;
+        }
+        if self.app_lock.locked && active.phase == Phase::Recording && !active.paused {
+            self.recorder_toggle_pause(cx);
+            return true;
         }
         if active.phase != Phase::Recording {
             return true;
@@ -592,12 +641,18 @@ impl Hotline {
         true
     }
 
-    fn recorder_chat_action(&self, chat_id: i64, thread: Option<i64>, action: Value) {
+    fn recorder_chat_action(&self, chat_id: i64, thread: Option<(i64, i32)>, action: Value) {
         let mut request = json!({"@type": "sendChatAction", "chat_id": chat_id, "action": action});
-        if let Some(thread) = thread {
-            request["topic_id"] = json!({"@type": "messageTopicThread", "message_thread_id": thread});
+        if let Some((thread, topic)) = thread {
+            request["topic_id"] = super::convo::logic::thread_topic(thread, topic);
         }
         self.store.td.send(request);
+    }
+
+    pub(super) fn pause_for_lock(&mut self, cx: &mut Context<Self>) {
+        if self.recorder.active.as_ref().is_some_and(|active| !active.paused) {
+            self.recorder_toggle_pause(cx);
+        }
     }
 
     fn recorder_toggle_pause(&mut self, cx: &mut Context<Self>) {
@@ -621,9 +676,13 @@ impl Hotline {
         if active.phase != Phase::Recording {
             return;
         }
+        if !recording_destination(&self.store, active.chat_id, active.thread) {
+            return self.recorder_cancel(cx);
+        }
         let Some(handle) = active.handle.take() else { return };
         active.phase = Phase::Sending;
         let id = active.id;
+        let reply = self.reply_to;
         cx.notify();
         // Completing the file waits for the encoder: off the main thread.
         let completing = cx.background_executor().spawn(async move {
@@ -634,12 +693,12 @@ impl Hotline {
         });
         cx.spawn(async move |this, cx| {
             let result = completing.await;
-            this.update(cx, |this, cx| this.recorder_completed(id, result, cx)).ok();
+            this.update(cx, |this, cx| this.recorder_completed(id, reply, result, cx)).ok();
         })
         .detach();
     }
 
-    fn recorder_completed(&mut self, id: u64, result: Result<Recorded, String>, cx: &mut Context<Self>) {
+    fn recorder_completed(&mut self, id: u64, reply: Option<i64>, result: Result<Recorded, String>, cx: &mut Context<Self>) {
         let Some(active) = self.recorder.active.take_if(|active| active.id == id) else {
             // Cancelled while the file was being completed.
             if let Ok(recorded) = result {
@@ -647,6 +706,13 @@ impl Hotline {
             }
             return;
         };
+        if !recording_destination(&self.store, active.chat_id, active.thread) {
+            self.recorder_ended(active, cx);
+            if let Ok(recorded) = result {
+                recorded.delete();
+            }
+            return;
+        }
         let (mode, chat_id, thread) = (active.mode, active.chat_id, active.thread);
         self.recorder_ended(active, cx);
         let recorded = match result {
@@ -657,16 +723,10 @@ impl Hotline {
             recorded.delete();
             return self.show_notice("That was too short to send.", cx);
         }
-        let (content, uploading) = match &recorded {
-            Recorded::Voice(note) => (voice_content(note), "chatActionUploadingVoiceNote"),
-            Recorded::Video(note) => (video_content(note), "chatActionUploadingVideoNote"),
-        };
-        let mut request = json!({"@type": "sendMessage", "chat_id": chat_id, "input_message_content": content});
-        if let Some(reply) = self.reply_to.take() {
-            request["reply_to"] = json!({"@type": "inputMessageReplyToMessage", "message_id": reply});
+        let (request, uploading) = recorded.send_request(chat_id, thread, reply);
+        if self.reply_to == reply {
+            self.reply_to = None;
         }
-        // In a comment thread the message belongs to that thread.
-        self.convo_decorate_send(&mut request);
         self.recorder_chat_action(chat_id, thread, json!({"@type": uploading, "progress": 0}));
         let response = self.store.td.request(request);
         cx.spawn(async move |this, cx| {
@@ -780,6 +840,7 @@ impl Hotline {
 
         let cancel = div()
             .id("record-cancel")
+            .map(crate::ui::widgets::tab_button)
             .h(px(40.))
             .px(px(16.))
             .flex_none()
@@ -801,6 +862,7 @@ impl Hotline {
 
         let send = div()
             .id("record-send")
+            .when(recording, crate::ui::widgets::tab_button)
             .size(px(40.))
             .flex_none()
             .rounded_full()
@@ -825,8 +887,8 @@ impl Hotline {
             .pt(px(8.))
             .pb(px(12.))
             .track_focus(&self.recorder.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.modifiers.modified() {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if !this.recorder.focus.is_focused(window) || event.keystroke.modifiers.modified() {
                     return;
                 }
                 match event.keystroke.key.as_str() {
@@ -947,6 +1009,36 @@ impl Hotline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_sends_use_the_captured_thread_and_reply() {
+        let voice = Recorded::Voice(VoiceNote { path: "/tmp/a.ogg".into(), millis: 7_600, waveform: vec![] });
+        let video = Recorded::Video(VideoNote { path: "/tmp/a.mp4".into(), thumbnail: None, millis: 12_300 });
+        for (note, kind) in [(voice, "inputMessageVoiceNote"), (video, "inputMessageVideoNote")] {
+            for (thread, reply, expected_reply) in [
+                ((7, 7), None, None),
+                ((7, 7), Some(42), Some(42)),
+                ((7, 0), None, Some(7)),
+                ((7, 0), Some(42), Some(42)),
+            ] {
+                let (request, _) = note.send_request(-100, Some(thread), reply);
+                assert_eq!(request["@type"], "sendMessage");
+                assert_eq!(request["chat_id"], -100);
+                assert_eq!(request["input_message_content"]["@type"], kind);
+                let topic = if thread.1 == 0 {
+                    json!({"@type": "messageTopicThread", "message_thread_id": 7})
+                } else {
+                    json!({"@type": "messageTopicForum", "forum_topic_id": 7})
+                };
+                assert_eq!(request["topic_id"], topic);
+                if let Some(id) = expected_reply {
+                    assert_eq!(request["reply_to"], json!({"@type": "inputMessageReplyToMessage", "message_id": id}));
+                } else {
+                    assert!(request.get("reply_to").is_none());
+                }
+            }
+        }
+    }
 
     #[test]
     fn voice_message_content() {

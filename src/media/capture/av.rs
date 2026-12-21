@@ -261,8 +261,10 @@ define_class!(
         // Both the audio and the video output call this one method.
         #[unsafe(method(captureOutput:didOutputSampleBuffer:fromConnection:))]
         fn did_output(&self, output: *mut AnyObject, sample: Sample, _connection: *mut AnyObject) {
+            // Called on the capture queue many times a second: release what
+            // each sample's handling made right away.
             if !sample.is_null() {
-                (self.ivars().handler)(output, sample);
+                objc2::rc::autoreleasepool(|_| (self.ivars().handler)(output, sample));
             }
         }
     }

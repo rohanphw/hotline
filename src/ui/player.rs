@@ -1,14 +1,26 @@
-//! Playing voice and video messages in place: the bubbles' controls, the
-//! now-playing bar, and the bookkeeping that ties them to the audio engine.
+//! Playing voice and video messages in place, music, and videos in the
+//! media viewer: the bubbles' controls, the now-playing bar, and the
+//! bookkeeping that ties them to the audio engine and the system player.
 //!
-//! Only one thing makes sound at a time. A voice message keeps playing when
-//! the user moves to another chat (the bar under the header follows along);
-//! a video message plays in its bubble and stops when it ends.
+//! Only one thing makes sound at a time (see [`hush`]). A voice message or a
+//! piece of music keeps playing when the user moves to another chat (the bar
+//! under the header follows along); a video message plays in its bubble and
+//! stops when it ends; a video plays in the viewer and stops when it closes.
 //!
 //! Nothing here repaints on its own: a timer runs only while something is
 //! playing or being fetched, and ends with it.
 
-use std::{f32::consts::PI, path::PathBuf, sync::Arc, time::Duration};
+mod controls;
+mod music;
+mod photo_sticker;
+mod viewer;
+
+use std::{
+    f32::consts::PI,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use gpui::{
     AnyElement, Bounds, Context, CursorStyle, DispatchPhase, ElementId, FontWeight, HitboxBehavior, Hsla, MouseButton,
@@ -45,6 +57,48 @@ struct Voice {
 enum Pending {
     Voice { voice: Voice, from: f32 },
     Video { chat_id: i64, message_id: i64, file: i32 },
+    Music { chat_id: i64, entry: music::Entry },
+}
+
+/// The things that make sound.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sound {
+    Voice,
+    Music,
+    /// A round video message.
+    Note,
+    /// A video in the viewer.
+    Movie,
+}
+
+/// What happens to something already making sound.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hush {
+    /// Paused, to be picked up again from the bar or the viewer.
+    Pause,
+    /// Put away.
+    Stop,
+}
+
+/// What `other` must do when `starting` starts: one thing with sound at a
+/// time. Voice messages and music share one audio engine, so either
+/// replaces the other; a video message is too small a thing to resume.
+pub fn hush(starting: Sound, other: Sound) -> Option<Hush> {
+    use Sound::*;
+    match (starting, other) {
+        (a, b) if a == b => None,
+        (Voice | Music, Voice | Music) => Some(Hush::Stop),
+        (_, Note) => Some(Hush::Stop),
+        _ => Some(Hush::Pause),
+    }
+}
+
+/// Something dragged on a progress bar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Seek {
+    Music(i64),
+    Movie,
+    Volume,
 }
 
 struct VideoNow {
@@ -66,23 +120,94 @@ pub struct State {
     video: Option<VideoNow>,
     /// Waveform being dragged: the message and where the pointer is.
     scrub: Option<(i64, f32)>,
+    /// Progress or volume bar being dragged, and where the pointer is (0 to 1).
+    seek: Option<(Seek, f32)>,
     ticking: bool,
+    /// The piece of music the engine has loaded, and the list it is from.
+    music: Option<music::Now>,
+    playlist: music::Playlist,
+    /// The media viewer's state while it is open.
+    view: Option<viewer::View>,
+    /// Viewer settings that carry over from one video to the next.
+    volume: f32,
+    muted: bool,
+    movie_speed: f32,
+    /// Keyboard focus for the viewer, and what had it before.
+    pub(super) focus: Option<gpui::FocusHandle>,
+    /// A call or a recording was going on at the last look.
+    interrupted: bool,
+    /// What the conversation column last showed of playback.
+    shown: Option<Shown>,
+}
+
+/// What the conversation column shows of playback that changes by itself
+/// (the now-playing bar, a voice message's waveform and time, a download
+/// ring), rounded to what can be seen. A tick redraws the column only when
+/// this changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Shown {
+    status: Option<Status>,
+    /// Seconds in, and thousandths of the way through.
+    second: i64,
+    progress: i32,
+    /// A download being waited for, in half-percents.
+    download: Option<(i32, i32)>,
+}
+
+impl Shown {
+    fn of(status: Option<Status>, position: f64, duration: f64, download: Option<(i32, f32)>) -> Shown {
+        Shown {
+            status,
+            second: position.max(0.).floor() as i64,
+            progress: (playback::fraction(position, duration) * 1000.).round() as i32,
+            download: download.map(|(file, done)| (file, (done * 200.).round() as i32)),
+        }
+    }
 }
 
 impl State {
     pub fn new() -> Self {
-        State { audio: Player::new(), voice: None, queue: Vec::new(), pending: None, video: None, scrub: None, ticking: false }
+        State {
+            audio: Player::new(),
+            voice: None,
+            queue: Vec::new(),
+            pending: None,
+            video: None,
+            scrub: None,
+            seek: None,
+            ticking: false,
+            music: None,
+            playlist: music::Playlist::default(),
+            view: None,
+            volume: 1.,
+            muted: false,
+            movie_speed: 1.,
+            focus: None,
+            interrupted: false,
+            shown: None,
+        }
     }
 
     /// Whether the now-playing bar is showing.
     pub fn bar_visible(&self) -> bool {
-        self.voice.is_some()
+        self.voice.is_some() || self.music.is_some()
+    }
+
+    /// The file a download in flight is waited for to start something.
+    fn pending_file(&self) -> Option<i32> {
+        match &self.pending {
+            Some(Pending::Voice { voice, .. }) => Some(voice.file),
+            Some(Pending::Video { file, .. }) => Some(*file),
+            Some(Pending::Music { entry, .. }) => Some(entry.file),
+            None => None,
+        }
     }
 
     fn pending_message(&self) -> Option<i64> {
         match &self.pending {
             Some(Pending::Voice { voice, .. }) => Some(voice.message_id),
             Some(Pending::Video { message_id, .. }) => Some(*message_id),
+            Some(Pending::Music { entry, .. }) => Some(entry.message_id),
             None => None,
         }
     }
@@ -90,9 +215,12 @@ impl State {
     /// Whether anything needs the timer: sound or pictures moving, or a
     /// download to wait for.
     fn active(&self) -> bool {
+        let engine = (self.voice.is_some() || self.music.is_some())
+            && matches!(self.audio.snapshot().status, Status::Playing | Status::Finished | Status::Failed);
         self.pending.is_some()
             || self.video.as_ref().is_some_and(|v| v.video.is_playing())
-            || (self.voice.is_some() && matches!(self.audio.snapshot().status, Status::Playing | Status::Finished | Status::Failed))
+            || engine
+            || self.view.as_ref().is_some_and(|v| v.busy())
     }
 }
 
@@ -130,8 +258,93 @@ impl Hotline {
         self.player.queue.clear();
         self.player.pending = None;
         self.player.scrub = None;
+        self.player.seek = None;
+        self.stop_music();
+        if self.player.view.is_some() {
+            self.viewer = None;
+            self.release_media_viewer();
+        }
         self.stop_video(cx);
         cx.notify();
+    }
+
+    /// A call or a recording is going on.
+    fn interrupting(&self) -> bool {
+        self.store.call.as_ref().is_some_and(|call| !call.is_over()) || self.group_call_active() || self.recorder_busy()
+    }
+
+    /// Whether an open story must hold still: a call or a recording is on,
+    /// or something else is making sound (it stopped everything when it
+    /// started, so this is something started since, by the media keys say).
+    pub(super) fn story_hushed(&self) -> bool {
+        self.interrupting()
+            || (self.player.voice.is_some() || self.player.music.is_some()) && self.player.audio.snapshot().status == Status::Playing
+            || self.player.video.as_ref().is_some_and(|v| v.video.is_playing())
+            || self.player.view.as_ref().is_some_and(|v| v.playing())
+    }
+
+    /// Make way for `starting`: everything else with sound pauses or stops.
+    fn hush_others(&mut self, starting: Sound, cx: &mut Context<Self>) {
+        // Started on purpose during a call: that call doesn't pause it again.
+        self.player.interrupted = self.interrupting();
+        let engine = if self.player.voice.is_some() {
+            Some(Sound::Voice)
+        } else if self.player.music.is_some() {
+            Some(Sound::Music)
+        } else {
+            None
+        };
+        if let Some(engine) = engine {
+            match hush(starting, engine) {
+                Some(Hush::Stop) => {
+                    self.player.audio.stop();
+                    self.player.voice = None;
+                    self.player.queue.clear();
+                    self.stop_music();
+                }
+                Some(Hush::Pause) => {
+                    if self.player.audio.snapshot().status == Status::Playing {
+                        self.player.audio.pause();
+                    }
+                    self.sync_now_playing();
+                }
+                None => {}
+            }
+        }
+        if self.player.video.is_some() && hush(starting, Sound::Note).is_some() {
+            self.stop_video(cx);
+        }
+        if hush(starting, Sound::Movie).is_some() {
+            self.pause_movie();
+        }
+        // A download being waited for to start something else is dropped.
+        let pending = match &self.player.pending {
+            Some(Pending::Voice { .. }) => Some(Sound::Voice),
+            Some(Pending::Music { .. }) => Some(Sound::Music),
+            Some(Pending::Video { .. }) => Some(Sound::Note),
+            None => None,
+        };
+        if pending.is_some_and(|pending| hush(starting, pending).is_some()) {
+            self.player.pending = None;
+        }
+    }
+
+    /// A call or a recording started: everything pauses (once; the user may
+    /// carry on playing afterwards).
+    fn check_interruptions(&mut self, cx: &mut Context<Self>) {
+        let busy = self.interrupting();
+        if busy && !self.player.interrupted {
+            if self.player.audio.snapshot().status == Status::Playing {
+                self.player.audio.pause();
+                self.sync_now_playing();
+            }
+            if let Some(now) = self.player.video.as_mut() {
+                now.video.pause();
+            }
+            self.pause_movie();
+            cx.notify();
+        }
+        self.player.interrupted = busy;
     }
 
     fn stop_video(&mut self, cx: &mut Context<Self>) {
@@ -150,7 +363,10 @@ impl Hotline {
         if self.player.voice.as_ref().is_some_and(|v| v.message_id == message_id) {
             match self.player.audio.snapshot().status {
                 Status::Playing => self.player.audio.pause(),
-                _ => self.player.audio.play(),
+                _ => {
+                    self.hush_others(Sound::Voice, cx);
+                    self.player.audio.play();
+                }
             }
             self.keep_ticking(cx);
             cx.notify();
@@ -163,6 +379,8 @@ impl Hotline {
     fn toggle_current(&mut self, cx: &mut Context<Self>) {
         if let Some(message_id) = self.player.voice.as_ref().map(|v| v.message_id) {
             self.toggle_voice(message_id, cx);
+        } else if let Some(message_id) = self.player.music.as_ref().map(|m| m.entry.message_id) {
+            self.toggle_music(message_id, cx);
         }
     }
 
@@ -177,7 +395,7 @@ impl Hotline {
     }
 
     fn begin_voice(&mut self, voice: Voice, from: f32, cx: &mut Context<Self>) {
-        self.stop_video(cx);
+        self.hush_others(Sound::Voice, cx);
         self.player.scrub = None;
         if voice.file == 0 {
             return;
@@ -227,6 +445,7 @@ impl Hotline {
     fn cycle_speed(&mut self, cx: &mut Context<Self>) {
         let speed = playback::next_speed(self.player.audio.speed());
         self.player.audio.set_speed(speed);
+        self.sync_now_playing();
         cx.notify();
     }
 
@@ -269,13 +488,81 @@ impl Hotline {
         cx.notify();
     }
 
+    /// A press on a progress or volume bar, `fraction` of the way along.
+    fn seek_start(&mut self, target: Seek, fraction: f32, cx: &mut Context<Self>) {
+        match target {
+            Seek::Music(id) if self.player.music.as_ref().is_none_or(|m| m.entry.message_id != id) => return,
+            Seek::Movie if self.player.view.as_ref().and_then(|v| v.video.as_ref()).is_none() => return,
+            _ => {}
+        }
+        self.player.seek = Some((target, fraction));
+        self.seek_move(target, fraction, cx);
+    }
+
+    fn seek_move(&mut self, target: Seek, fraction: f32, cx: &mut Context<Self>) {
+        let Some((dragged, at)) = &mut self.player.seek else { return };
+        if *dragged != target {
+            return;
+        }
+        *at = fraction;
+        match target {
+            Seek::Volume => self.set_movie_volume(fraction, cx),
+            // The picture follows the pointer.
+            Seek::Movie => {
+                if let Some(movie) = self.player.view.as_mut().and_then(|v| v.video.as_mut()).and_then(|v| v.movie.as_mut()) {
+                    if let Some(duration) = movie.duration() {
+                        movie.seek(fraction as f64 * duration);
+                    }
+                }
+            }
+            Seek::Music(_) => {}
+        }
+        cx.notify();
+    }
+
+    /// The pointer was released: jump to where the bar was left.
+    fn seek_end(&mut self, target: Seek, cx: &mut Context<Self>) {
+        let Some((dragged, fraction)) = self.player.seek else { return };
+        if dragged != target {
+            return;
+        }
+        self.player.seek = None;
+        if let Seek::Music(_) = target {
+            let snapshot = self.player.audio.snapshot();
+            let duration = match (snapshot.duration, &self.player.music) {
+                (d, _) if d > 0. => d,
+                (_, Some(now)) => now.entry.duration,
+                _ => 0.,
+            };
+            self.player.audio.seek(fraction as f64 * duration);
+            if snapshot.status == Status::Finished {
+                self.player.audio.play();
+            }
+            if let Some(now) = self.player.music.as_mut() {
+                now.forget_shown();
+            }
+            self.sync_now_playing();
+            self.keep_ticking(cx);
+        }
+        cx.notify();
+    }
+
     /// Click on a video message: play it with sound, or pause it.
     fn toggle_video(&mut self, message_id: i64, cx: &mut Context<Self>) {
         if self.player.pending_message() == Some(message_id) {
             return;
         }
-        if let Some(now) = self.player.video.as_mut().filter(|v| v.message_id == message_id) {
-            if now.video.is_playing() { now.video.pause() } else { now.video.play() }
+        if let Some(now) = self.player.video.as_ref().filter(|v| v.message_id == message_id) {
+            if now.video.is_playing() {
+                if let Some(now) = self.player.video.as_mut() {
+                    now.video.pause();
+                }
+            } else {
+                self.hush_others(Sound::Note, cx);
+                if let Some(now) = self.player.video.as_mut() {
+                    now.video.play();
+                }
+            }
             self.keep_ticking(cx);
             cx.notify();
             return;
@@ -286,10 +573,8 @@ impl Hotline {
         if file == 0 {
             return;
         }
-        // One thing at a time: the voice message stops.
-        self.player.audio.stop();
-        self.player.voice = None;
-        self.player.queue.clear();
+        // One thing at a time.
+        self.hush_others(Sound::Note, cx);
         self.stop_video(cx);
         if self.store.file_path_if_ready(file).is_none() {
             self.store.download(file, 32);
@@ -325,7 +610,19 @@ impl Hotline {
                 // About 30 frames a second while the window is in front;
                 // in the background only often enough to move on to the
                 // next message when one ends.
-                let Ok(wait) = this.update(cx, |this, _| if this.window_active { 33 } else { 250 }) else { return };
+                let Ok(wait) = this.update(cx, |this, _| {
+                    // A video in the viewer gets every picture, even while
+                    // another app is in front (it may be watched meanwhile).
+                    if this.player.view.as_ref().is_some_and(|v| v.playing()) {
+                        16
+                    } else if this.window_active {
+                        33
+                    } else {
+                        250
+                    }
+                }) else {
+                    return;
+                };
                 cx.background_executor().timer(Duration::from_millis(wait)).await;
                 let Ok(more) = this.update(cx, |this, cx| this.playback_tick(cx)) else { return };
                 if !more {
@@ -339,23 +636,42 @@ impl Hotline {
     /// One step of the timer. False ends it.
     fn playback_tick(&mut self, cx: &mut Context<Self>) -> bool {
         // Signed out meanwhile: nothing may keep playing.
-        if self.store.auth != crate::store::Auth::Ready && (self.player.voice.is_some() || self.player.video.is_some()) {
+        if self.store.auth != crate::store::Auth::Ready && (self.player.voice.is_some() || self.player.video.is_some() || self.player.music.is_some() || self.player.view.is_some())
+        {
             self.stop_playback(cx);
         }
 
+        self.check_interruptions(cx);
+        // A new picture of a video message: the column redraws.
+        let mut dirty = false;
+
         // A download that was being waited for.
-        let arrived = match &self.player.pending {
-            Some(Pending::Voice { voice, .. }) => self.store.file_path_if_ready(voice.file).is_some(),
-            Some(Pending::Video { file, .. }) => self.store.file_path_if_ready(*file).is_some(),
-            None => false,
-        };
-        if arrived {
-            match self.player.pending.take() {
-                Some(Pending::Voice { voice, from }) => self.begin_voice(voice, from, cx),
-                Some(Pending::Video { chat_id, message_id, file }) => self.begin_video(chat_id, message_id, file, cx),
-                None => {}
+        let waited = self.player.pending_file();
+        if let Some(file) = waited {
+            if self.store.file_path_if_ready(file).is_some() {
+                match self.player.pending.take() {
+                    Some(Pending::Voice { voice, from }) => self.begin_voice(voice, from, cx),
+                    Some(Pending::Video { chat_id, message_id, file }) => self.begin_video(chat_id, message_id, file, cx),
+                    Some(Pending::Music { chat_id, entry }) => self.begin_music(chat_id, entry, cx),
+                    None => {}
+                }
             }
         }
+
+        if self.player.music.is_some() {
+            match self.player.audio.snapshot().status {
+                Status::Finished => self.advance_music(cx),
+                Status::Failed => {
+                    let file = self.player.music.as_ref().map(|m| m.entry.file).unwrap_or(0);
+                    self.player.audio.stop();
+                    self.stop_music();
+                    self.open_file(file, cx);
+                }
+                _ => {}
+            }
+        }
+
+        let viewer = self.media_viewer_tick(cx);
 
         if let Some(file) = self.player.voice.as_ref().map(|v| v.file) {
             match self.player.audio.snapshot().status {
@@ -374,6 +690,7 @@ impl Hotline {
 
         if let Some(now) = &mut self.player.video {
             if let Some(frame) = now.video.frame() {
+                dirty = true;
                 let pixels = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra);
                 if let Some(pixels) = pixels {
                     let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(pixels)]));
@@ -384,12 +701,39 @@ impl Hotline {
             }
             if now.video.ended() {
                 self.stop_video(cx);
+                dirty = true;
             }
+        }
+
+        // What the bar and the bubbles show; unchanged, nothing is redrawn.
+        let engine = (self.player.voice.is_some() || self.player.music.is_some()).then(|| self.player.audio.snapshot());
+        let download = self.player.pending_file().map(|file| (file, self.store.download_progress(file).unwrap_or(0.)));
+        let shown = Shown::of(
+            engine.map(|s| s.status),
+            engine.map(|s| s.position).unwrap_or(0.),
+            engine.map(|s| s.duration).unwrap_or(0.),
+            download,
+        );
+        if self.player.shown != Some(shown) {
+            self.player.shown = Some(shown);
+            dirty = true;
         }
 
         let more = self.player.active();
         self.player.ticking = more;
-        cx.notify();
+        if !more {
+            // The last one shows it stopped, everywhere.
+            cx.notify();
+        } else {
+            // Only the column with the bar and the bubbles, and the viewer
+            // (drawn over everything by the root), never the whole window.
+            if dirty {
+                self.regions.notify(super::region::Kind::Main, cx);
+            }
+            if viewer {
+                self.regions.notify_overlays(cx);
+            }
+        }
         more
     }
 
@@ -688,6 +1032,9 @@ impl Hotline {
         // Seen on every render, so play/pause changes can animate.
         let status = self.player.voice.as_ref().map(|_| self.player.audio.snapshot());
         motion::observe("voice-playing", status.map(|s| (s.status == Status::Playing) as u64));
+        if self.player.music.is_some() {
+            return self.render_music_bar(cx);
+        }
         let voice = self.player.voice.as_ref()?;
         let snapshot = status?;
         let playing = snapshot.status == Status::Playing;
@@ -931,6 +1278,69 @@ mod tests {
         store.apply(&file(200, true), &mut changes);
         assert_eq!(store.download_progress(77), None);
         assert!(store.file_path_if_ready(77).is_some());
+    }
+
+    #[test]
+    fn ticks_redraw_only_when_what_is_shown_changes() {
+        let playing = Some(Status::Playing);
+        // A three-minute song: 30 ticks a second mostly change nothing.
+        let at = |seconds: f64| Shown::of(playing, seconds, 180., None);
+        assert_eq!(at(10.), at(10.03));
+        assert_eq!(at(10.), at(10.1));
+        // A new second, or another thousandth of the bar, does.
+        assert_ne!(at(10.9), at(11.));
+        assert_ne!(at(10.), at(10.2));
+        // A paused track shows the same thing for ever.
+        let paused = Shown::of(Some(Status::Paused), 42., 180., None);
+        assert_eq!(paused, Shown::of(Some(Status::Paused), 42., 180., None));
+        assert_ne!(paused, Shown::of(playing, 42., 180., None));
+        // A download ring moves in half-percents.
+        let ring = |done: f32| Shown::of(None, 0., 0., Some((7, done)));
+        assert_eq!(ring(0.501), ring(0.502));
+        assert_ne!(ring(0.50), ring(0.51));
+    }
+
+    #[test]
+    fn stale_partial_downloads_are_forgotten() {
+        let mut store = Store::new(crate::td::Td::start_demo().0);
+        let mut changes = crate::store::Changes::default();
+        let file = |path: &str, offset: i64, prefix: i64, active: bool| {
+            json!({"@type": "updateFile", "file": {"id": 78, "size": 1000, "expected_size": 1000, "local": {
+                "path": path, "is_downloading_active": active, "is_downloading_completed": false,
+                "download_offset": offset, "downloaded_prefix_size": prefix, "downloaded_size": prefix,
+            }}})
+        };
+        store.apply(&file("/tmp/a.mp4", 0, 300, true), &mut changes);
+        store.apply(&file("/tmp/a.mp4", 600, 100, true), &mut changes);
+        assert!(store.partial(78).unwrap().ranges.contains(600, 700));
+        // The local copy was deleted (cache cleared): nothing of it is on disk.
+        store.apply(&file("", 0, 0, false), &mut changes);
+        assert!(store.partial(78).is_none());
+        // Downloaded again into a new file: the old ranges don't carry over.
+        store.apply(&file("/tmp/a.mp4", 0, 100, true), &mut changes);
+        store.apply(&file("/tmp/b.mp4", 0, 50, true), &mut changes);
+        assert!(!store.partial(78).unwrap().ranges.contains(0, 100));
+        assert!(store.partial(78).unwrap().ranges.contains(0, 50));
+    }
+
+    #[test]
+    fn one_thing_with_sound_at_a_time() {
+        use Sound::*;
+        // Voice messages and music share the engine: one replaces the other.
+        assert_eq!(hush(Voice, Music), Some(Hush::Stop));
+        assert_eq!(hush(Music, Voice), Some(Hush::Stop));
+        // A video in the viewer pauses them, to be picked up again.
+        assert_eq!(hush(Movie, Music), Some(Hush::Pause));
+        assert_eq!(hush(Movie, Voice), Some(Hush::Pause));
+        assert_eq!(hush(Music, Movie), Some(Hush::Pause));
+        // A round video message is put away by anything else.
+        assert_eq!(hush(Music, Note), Some(Hush::Stop));
+        assert_eq!(hush(Movie, Note), Some(Hush::Stop));
+        assert_eq!(hush(Note, Music), Some(Hush::Pause));
+        // Each takes care of replacing its own kind.
+        for sound in [Voice, Music, Note, Movie] {
+            assert_eq!(hush(sound, sound), None);
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ use std::{
 };
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASES_URL: &str = "https://api.github.com/repos/rohanphw/hotline/releases/latest";
@@ -33,7 +34,7 @@ pub enum Event {
     Downloading { version: String, received: u64, total: u64 },
     Installing { version: String },
     /// The new version is in place; the app should quit so it can relaunch.
-    Ready { version: String },
+    Ready { version: String, bundle: PathBuf },
     Failed(String),
 }
 
@@ -74,7 +75,7 @@ pub fn run() -> async_channel::Receiver<Event> {
             };
             send(Event::Checking);
             match check_and_install(&send) {
-                Ok(Some(version)) => send(Event::Ready { version }),
+                Ok(Some((version, bundle))) => send(Event::Ready { version, bundle }),
                 Ok(None) => send(Event::UpToDate),
                 Err(message) => send(Event::Failed(message)),
             }
@@ -83,7 +84,7 @@ pub fn run() -> async_channel::Receiver<Event> {
     rx
 }
 
-fn check_and_install(send: &dyn Fn(Event)) -> Result<Option<String>, String> {
+fn check_and_install(send: &dyn Fn(Event)) -> Result<Option<(String, PathBuf)>, String> {
     let release = latest_release()?;
     // Tidy up after any interrupted update, whether or not there is a new one.
     let dir = cache_dir();
@@ -93,6 +94,7 @@ fn check_and_install(send: &dyn Fn(Event)) -> Result<Option<String>, String> {
     if !is_newer(&release.version, &current_version()) {
         return Ok(None);
     }
+    send(Event::Downloading { version: release.version.clone(), received: 0, total: release.size });
     let bundle = installed_bundle()?;
     let version = release.version.clone();
     std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't prepare the update folder: {e}"))?;
@@ -101,13 +103,13 @@ fn check_and_install(send: &dyn Fn(Event)) -> Result<Option<String>, String> {
     let result = download(&release, &dmg, send).and_then(|()| {
         send(Event::Installing { version: version.clone() });
         INSTALLING.store(true, std::sync::atomic::Ordering::SeqCst);
-        let installed = install(&dmg, &bundle);
+        let installed = install(&dmg, &bundle, &version);
         INSTALLING.store(false, std::sync::atomic::Ordering::SeqCst);
         installed
     });
     let _ = std::fs::remove_file(&dmg);
     result?;
-    Ok(Some(version))
+    Ok(Some((version, bundle)))
 }
 
 /// Clear out what an interrupted update left behind: downloads, and disk
@@ -135,6 +137,7 @@ struct Release {
     version: String,
     url: String,
     size: u64,
+    digest: Option<String>,
 }
 
 fn agent() -> ureq::Agent {
@@ -162,19 +165,30 @@ fn latest_release() -> Result<Release, String> {
 /// Pick the version and installer out of GitHub's description of a release.
 /// Plain http is only acceptable from a local test feed.
 fn parse_release(release: &Value, allow_http: bool) -> Result<Release, String> {
-    let version = release["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
-    if parse_version(&version).is_none() {
+    let tag = release["tag_name"].as_str().unwrap_or("");
+    let version = tag.strip_prefix('v').unwrap_or(tag).to_string();
+    if release["draft"] == true || release["prerelease"] == true
+        || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || parse_version(&version).is_none()
+    {
         return Err("The latest release has no usable version number".into());
     }
+    let installer = format!("Hotline-{version}.dmg");
     let asset = release["assets"]
         .as_array()
-        .and_then(|assets| assets.iter().find(|a| a["name"].as_str().is_some_and(|n| n.ends_with(".dmg"))))
+        .and_then(|assets| assets.iter().find(|a| a["name"] == installer))
         .ok_or("The latest release has no installer attached")?;
     let url = asset["browser_download_url"].as_str().unwrap_or("").to_string();
     if !(url.starts_with("https://") || (allow_http && url.starts_with("http://"))) {
         return Err("The latest release has no usable download link".into());
     }
-    Ok(Release { version, url, size: asset["size"].as_u64().unwrap_or(0) })
+    let digest = match &asset["digest"] {
+        Value::Null if allow_http => None,
+        Value::String(value) if value.starts_with("sha256:") && value.len() == 71
+            && value[7..].bytes().all(|b| b.is_ascii_hexdigit()) => Some(value[7..].to_ascii_lowercase()),
+        _ => return Err("The installer has no usable SHA-256 checksum".into()),
+    };
+    Ok(Release { version, url, size: asset["size"].as_u64().unwrap_or(0), digest })
 }
 
 fn download(release: &Release, to: &Path, send: &dyn Fn(Event)) -> Result<(), String> {
@@ -192,21 +206,25 @@ fn download(release: &Release, to: &Path, send: &dyn Fn(Event)) -> Result<(), St
     if total > MAX_DOWNLOAD {
         return Err("The update is implausibly large".into());
     }
-    let mut reader = response.into_reader();
+    save_download(release, to, send, total, response.into_reader())
+}
+
+fn save_download(release: &Release, to: &Path, send: &dyn Fn(Event), total: u64, mut reader: impl Read) -> Result<(), String> {
     let save_error = |e: std::io::Error| format!("Couldn't save the update: {e}");
-    let mut file = std::fs::File::create(to).map_err(save_error)?;
+    let mut file = std::fs::File::create_new(to).map_err(save_error)?;
 
     let mut received = 0u64;
     let mut buffer = vec![0u8; 64 * 1024];
     let mut last_report = Instant::now();
     let progress = |received| Event::Downloading { version: release.version.clone(), received, total };
-    send(progress(0));
+    let mut hash = Sha256::new();
     loop {
         let n = reader.read(&mut buffer).map_err(|e| format!("Download interrupted: {e}"))?;
         if n == 0 {
             break;
         }
         file.write_all(&buffer[..n]).map_err(save_error)?;
+        hash.update(&buffer[..n]);
         received += n as u64;
         if received > if total > 0 { total } else { MAX_DOWNLOAD } {
             return Err("The update is larger than expected".into());
@@ -219,6 +237,12 @@ fn download(release: &Release, to: &Path, send: &dyn Fn(Event)) -> Result<(), St
     file.sync_all().map_err(save_error)?;
     if total > 0 && received != total {
         return Err("Download was incomplete".into());
+    }
+    if let Some(expected) = &release.digest {
+        let checksum: String = hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+        if checksum != *expected {
+            return Err("The download doesn't match the GitHub checksum".into());
+        }
     }
     send(progress(received));
     Ok(())
@@ -237,14 +261,8 @@ fn installed_bundle() -> Result<PathBuf, String> {
         return Err("Move Hotline to your Applications folder to get updates".into());
     }
     let parent = bundle.parent().ok_or("Unexpected app location")?;
-    let probe = parent.join(".hotline-write-test");
-    match std::fs::File::create(&probe) {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            Ok(bundle)
-        }
-        Err(_) => Err("Hotline can't write to the folder it is installed in".into()),
-    }
+    tempfile::tempfile_in(parent).map_err(|_| "Hotline can't write to the folder it is installed in")?;
+    Ok(bundle)
 }
 
 fn tool_output(tool: &str, args: &[&str]) -> Result<String, String> {
@@ -261,8 +279,8 @@ fn run_tool(tool: &str, args: &[&str]) -> Result<(), String> {
     tool_output(tool, args).map(|_| ())
 }
 
-fn install(dmg: &Path, bundle: &Path) -> Result<(), String> {
-    let mount = cache_dir().join(format!("mount-{}", std::process::id()));
+fn with_mounted_app(dmg: &Path, check: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    let mount = dmg.with_file_name(format!("mount-{}", std::process::id()));
     let mount_arg = mount.to_string_lossy().into_owned();
     std::fs::create_dir_all(&mount).map_err(|e| format!("Couldn't prepare the update folder: {e}"))?;
     let dmg_arg = dmg.to_string_lossy();
@@ -273,11 +291,10 @@ fn install(dmg: &Path, bundle: &Path) -> Result<(), String> {
     .map_err(|e| format!("Couldn't open the update: {e}"));
 
     let result = attached.and_then(|()| {
-        let result = install_from(&mount.join("Hotline.app"), bundle);
-        if run_tool("/usr/bin/hdiutil", &["detach", &mount_arg]).is_err() {
-            let _ = run_tool("/usr/bin/hdiutil", &["detach", &mount_arg, "-force"]);
-        }
-        result
+        let result = check(&mount.join("Hotline.app"));
+        let detach = run_tool("/usr/bin/hdiutil", &["detach", &mount_arg])
+            .or_else(|_| run_tool("/usr/bin/hdiutil", &["detach", &mount_arg, "-force"]));
+        result.and(detach.map_err(|e| format!("Couldn't detach the update: {e}")))
     });
     // Only succeeds once the image is detached, so a stuck mount is never emptied.
     let _ = std::fs::remove_dir(&mount);
@@ -298,40 +315,41 @@ fn signing_requirement() -> String {
     )
 }
 
-fn install_from(source: &Path, bundle: &Path) -> Result<(), String> {
-    // A link would have the checks below pass on whatever it points at.
-    if !std::fs::symlink_metadata(source).is_ok_and(|m| m.file_type().is_dir()) {
-        return Err("The update doesn't contain Hotline".into());
-    }
+fn install(dmg: &Path, bundle: &Path, version: &str) -> Result<(), String> {
     let parent = bundle.parent().ok_or("Unexpected app location")?;
-    let staged = parent.join(".Hotline-update.app");
-    let _ = std::fs::remove_dir_all(&staged);
-    run_tool("/usr/bin/ditto", &[&source.to_string_lossy(), &staged.to_string_lossy()])
-        .map_err(|e| format!("Couldn't copy the update: {e}"))?;
+    let work = tempfile::tempdir_in(parent).map_err(|e| format!("Couldn't stage the update: {e}"))?;
+    let staged = work.path().join("Hotline.app");
+    with_mounted_app(dmg, |source| {
+        // A link would have the checks below pass on whatever it points at.
+        if !std::fs::symlink_metadata(source).is_ok_and(|m| m.file_type().is_dir()) {
+            return Err("The update doesn't contain Hotline".into());
+        }
+        run_tool("/usr/bin/ditto", &[&source.to_string_lossy(), &staged.to_string_lossy()])
+            .map_err(|e| format!("Couldn't copy the update: {e}"))
+    })?;
 
-    let result = verify(&staged).and_then(|()| swap(&staged, bundle));
-    // After a swap this is the old version; after a failure, the rejected copy.
-    let _ = std::fs::remove_dir_all(&staged);
-    result
+    verify(&staged, version)?;
+    if !is_newer(version, &current_version()) {
+        return Err("The update isn't newer than this version, so it was not installed".into());
+    }
+    swap(&staged, bundle)
 }
 
 /// Check the copy that is about to be installed, not the disk image it came
 /// from, so nothing can change between the check and the swap.
-fn verify(app: &Path) -> Result<(), String> {
+fn verify(app: &Path, expected: &str) -> Result<(), String> {
     let path = app.to_string_lossy();
     run_tool("/usr/bin/codesign", &["--verify", "--deep", "--strict", "-R", &signing_requirement(), &path])
         .map_err(|_| "The update's signature couldn't be verified, so it was not installed".to_string())?;
 
-    // A properly signed but older build must not replace this one, and one
-    // that isn't newer would only send the app round this loop again.
     let plist = app.join("Contents/Info.plist");
     let version = tool_output(
         "/usr/bin/plutil",
         &["-extract", "CFBundleShortVersionString", "raw", "-o", "-", &plist.to_string_lossy()],
     )
     .map_err(|_| "The update has no version number, so it was not installed".to_string())?;
-    if !is_newer(&version, &current_version()) {
-        return Err("The update isn't newer than this version, so it was not installed".into());
+    if version != expected {
+        return Err("The installer version doesn't match the GitHub release".into());
     }
     Ok(())
 }
@@ -347,8 +365,7 @@ fn swap(staged: &Path, bundle: &Path) -> Result<(), String> {
         return Ok(());
     }
     // Not every filesystem can exchange; fall back to moving one at a time.
-    let previous = bundle.with_file_name(".Hotline-previous.app");
-    let _ = std::fs::remove_dir_all(&previous);
+    let previous = bundle.with_file_name(format!(".Hotline-previous-{}.app", std::process::id()));
     std::fs::rename(bundle, &previous).map_err(|e| format!("Couldn't replace the app: {e}"))?;
     if let Err(error) = std::fs::rename(staged, bundle) {
         // Put the old version back rather than leaving nothing installed.
@@ -360,16 +377,15 @@ fn swap(staged: &Path, bundle: &Path) -> Result<(), String> {
 }
 
 /// Start the freshly installed app as soon as this process has exited.
-pub fn relaunch_after_exit() {
+pub fn relaunch_after_exit(bundle: &Path) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
-    let Ok(bundle) = installed_bundle() else { return };
     // Gives up after a minute: if the app never quits there is nothing to reopen.
     let script = format!(
         "n=0; while /bin/kill -0 {pid} 2>/dev/null; do \
          n=$((n+1)); [ $n -gt 600 ] && exit 0; /bin/sleep 0.1; done; /usr/bin/open \"$0\"",
         pid = std::process::id()
     );
-    let _ = Command::new("/bin/sh")
+    Command::new("/bin/sh")
         .arg("-c")
         .arg(script)
         .arg(bundle)
@@ -378,7 +394,7 @@ pub fn relaunch_after_exit() {
         .stderr(Stdio::null())
         // Its own group, so a signal aimed at the quitting app doesn't take it too.
         .process_group(0)
-        .spawn();
+        .spawn().map(|_| ())
 }
 
 fn cache_dir() -> PathBuf {
@@ -409,6 +425,36 @@ mod tests {
     use super::{is_newer, parse_release, signing_requirement};
 
     #[test]
+    #[ignore = "downloads the latest GitHub DMG and mounts it read-only on macOS"]
+    fn verifies_published_release_without_installing() -> Result<(), String> {
+        assert!(!super::has_test_feed(), "Unset HOTLINE_UPDATE_FEED to check GitHub");
+        let release = super::latest_release()?;
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let dmg = dir.path().join("Hotline.dmg");
+        super::download(&release, &dmg, &|_| {})?;
+        super::with_mounted_app(&dmg, |app| super::verify(app, &release.version))?;
+        eprintln!("Verified {} ({} bytes)", release.url, release.size);
+        Ok(())
+    }
+
+    #[test]
+    fn swaps_bundles_and_cleans_up_the_previous_copy() {
+        let parent = tempfile::tempdir().unwrap();
+        let bundle = parent.path().join("Hotline.app");
+        let work = tempfile::tempdir_in(parent.path()).unwrap();
+        let staged = work.path().join("Hotline.app");
+        for (path, contents) in [(&bundle, "old"), (&staged, "new")] {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("version"), contents).unwrap();
+        }
+        super::swap(&staged, &bundle).unwrap();
+        assert_eq!(std::fs::read_to_string(staged.join("version")).unwrap(), "old");
+        drop(work);
+        assert!(!staged.exists());
+        assert_eq!(std::fs::read_to_string(bundle.join("version")).unwrap(), "new");
+    }
+
+    #[test]
     fn compares_versions_numerically() {
         assert!(is_newer("0.2.0", "0.1.0"));
         assert!(is_newer("v0.10.0", "0.9.9"));
@@ -425,7 +471,8 @@ mod tests {
             "tag_name": tag,
             "assets": [
                 { "name": "notes.txt", "browser_download_url": "https://example.com/notes.txt", "size": 3 },
-                { "name": "Hotline-0.2.0.dmg", "browser_download_url": url, "size": 1234 },
+                { "name": "Hotline-0.2.0.dmg", "browser_download_url": url, "size": 1234,
+                  "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" },
             ],
         })
     }
@@ -436,6 +483,35 @@ mod tests {
         assert_eq!(parsed.version, "0.2.0");
         assert_eq!(parsed.url, "https://example.com/Hotline-0.2.0.dmg");
         assert_eq!(parsed.size, 1234);
+    }
+
+    #[test]
+    fn selects_only_the_stable_release_installer() {
+        let mut feed = release("v0.2.0", "https://example.com/Hotline-0.2.0.dmg");
+        feed["assets"][0]["name"] = json!("other.dmg");
+        assert_eq!(parse_release(&feed, false).unwrap().size, 1234);
+        for tag in ["v0.2.1", "v0.2.0-rc1", "v0.2.0+extra/../file"] {
+            feed["tag_name"] = json!(tag);
+            assert!(parse_release(&feed, false).is_err());
+        }
+        feed["tag_name"] = json!("v0.2.0");
+        feed["prerelease"] = json!(true);
+        assert!(parse_release(&feed, false).is_err());
+        feed["prerelease"] = json!(false);
+        feed["assets"][1]["digest"] = json!(null);
+        assert!(parse_release(&feed, false).is_err());
+    }
+
+    #[test]
+    fn checks_download_contents_before_mounting() {
+        let feed = release("v0.2.0", "https://example.com/Hotline-0.2.0.dmg");
+        let parsed = parse_release(&feed, false).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let save = |name: &str, bytes: &[u8]| super::save_download(&parsed, &dir.path().join(name), &|_| {}, 3, bytes);
+        save("good", b"abc").unwrap();
+        assert!(save("corrupt", b"abd").unwrap_err().contains("checksum"));
+        assert!(save("short", b"ab").unwrap_err().contains("incomplete"));
+        assert!(save("long", b"abcd").unwrap_err().contains("larger"));
     }
 
     #[test]

@@ -410,6 +410,7 @@ mod tests {
             is_bot: false,
             is_deleted: false,
             premium: false,
+            emoji_status: Default::default(),
             verified: false,
         }
     }
