@@ -42,6 +42,9 @@ number, quit Hotline and replace the copy in Applications manually.
 
 ## Messaging
 
+- **Accounts** — Open **Settings → Account** to add another Telegram account
+  or switch between accounts. Chats, drafts and media stay separate. The
+  Dock badge combines unread counts across accounts.
 - **Chats and topics** — Organize chats in folders, pin or archive them, and
   search conversations and public usernames. Forum topics keep separate
   histories, drafts, unread counts and notifications. Recordings stay in
@@ -49,9 +52,16 @@ number, quit Hotline and replace the copy in Applications manually.
 - **Messages** — Reply, edit, forward to a chat or topic, vote in polls and
   comment on channel posts. Press ↑ in an empty composer to edit your last
   message. Hover over a timestamp for the full date and time.
-- **Message Info** — Right-click a sent message to see its status, read time,
-  group readers and reactions where Telegram makes them available. Channel
-  posts show view counts. Telegram does not provide per-device delivery receipts.
+- **Message menu** — Right-click to see readers and reactions in a submenu,
+  translate text, copy a message link or report spam where Telegram allows it.
+  Telegram does not provide per-device delivery receipts.
+- **Selection and forwarding** — Right-click and choose **Select**, then
+  click more messages or Shift-click a range. Right-click the selection to
+  copy, forward or delete. Review recipients, sender names and captions
+  before forwarding to multiple chats or topics.
+- **Scheduling** — Right-click Send to schedule a message or send silently.
+  Eligible private chats also offer **Send when online**. Use the clock by
+  the composer to reschedule, send now or cancel.
 - **Quote a passage** — Drag over text in a message or caption and right-click
   the highlight. Choose **Quote** to reply to that passage, **Reply** for the
   entire message or **Copy Selected Text** (⌘C) to copy just the selection.

@@ -534,7 +534,17 @@ impl Hotline {
             div().flex().items_start().gap(px(4.)).child(square).child(label.flex_1().min_w_0())
         };
         let preview: Div = if let Some(typing) = store.typing_text(chat_id) {
-            div().child(line().text_color(theme::ACCENT).child(typing))
+            // Dots replace the literal ellipsis and stay visible when the name truncates.
+            let label: SharedString = typing.trim_end_matches(['…', '.']).trim_end().into();
+            div()
+                .h(px(18.))
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .text_color(theme::ACCENT)
+                .child(div().min_w_0().truncate().child(label))
+                .child(motion::dots(ElementId::NamedInteger("list-typing".into(), chat_id as u64), theme::ACCENT))
         } else if !chat.draft.is_empty() && !active {
             div()
                 .child(line().text_color(theme::DANGER).child("Draft"))

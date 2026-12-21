@@ -1,6 +1,8 @@
 //! Root view: owns all state, pumps TDLib updates, and routes user intent.
 
 mod calendar;
+pub mod accounts;
+mod account_notifications;
 mod app_lock;
 mod attachments;
 mod auth;
@@ -16,17 +18,20 @@ mod info;
 mod inline;
 pub mod lifecycle;
 mod manage;
+mod message_tools;
 mod motion;
 mod native_menu;
 mod player;
 mod quote;
 mod selection;
+mod bulk;
 mod reactions;
 mod receipts;
 mod receipt_view;
 mod recorder;
 mod picker;
 mod keyboard;
+mod schedule;
 mod secret;
 mod region;
 mod settings;
@@ -111,7 +116,7 @@ pub struct Config {
     pub api_hash: String,
 }
 
-fn data_dir() -> PathBuf {
+pub(super) fn data_dir() -> PathBuf {
     dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join(theme::APP_NAME)
 }
 
@@ -479,6 +484,15 @@ pub struct Hotline {
     app_lock: app_lock::State,
     config: Option<Config>,
     demo: bool,
+    /// Slot id. 0 is the original profile in the app data directory.
+    pub account_id: u32,
+    /// This slot is the one mounted in the window.
+    pub account_active: bool,
+    shell: Option<gpui::WeakEntity<accounts::Accounts>>,
+    /// Last lock policy pushed to other slots. `None` means the next frame must push.
+    announced_lock: Option<app_lock::Policy>,
+    queued_notification: Option<String>,
+    pending_focus: bool,
     focus: FocusHandle,
     bots: bots::Bots,
     keyboard: keyboard::Navigation,
@@ -517,6 +531,7 @@ pub struct Hotline {
     reply_to: Option<i64>,
     reply_quote: Option<Value>,
     selection: Option<selection::Selection>,
+    bulk: Option<bulk::Bulk>,
     menu_request: u64,
     editing: Option<i64>,
     edit: EditState,
@@ -545,6 +560,7 @@ pub struct Hotline {
     secret: secret::State,
     stories: stories::State,
     topics: topics::State,
+    message_tools: message_tools::State,
 
     // Preferences, settings and updates
     prefs: Prefs,
@@ -567,6 +583,7 @@ pub struct Hotline {
     drop_hover: bool,
     attachments: Option<attachments::Preview>,
     caption: Entity<TextInput>,
+    schedule: schedule::State,
 
     /// The window's columns, as cached views.
     regions: region::Regions,
@@ -581,7 +598,7 @@ impl Focusable for Hotline {
 }
 
 impl Hotline {
-    pub fn new(demo: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(demo: bool, account_id: u32, active: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (td, updates) = if demo { Td::start_demo() } else { Td::start() };
         Self::pump(updates, cx);
 
@@ -601,12 +618,20 @@ impl Hotline {
 
         let caption = cx.new(|cx| TextInput::new(cx, "Add a caption").multiline(3).files());
         let mut subscriptions = Vec::new();
-        subscriptions.push(cx.subscribe_in(&caption, window, |this, _, event, _, cx| match event {
-            InputEvent::Submit => this.confirm_attachments(cx),
-            InputEvent::Escape => this.cancel_attachments(cx),
+        subscriptions.push(cx.subscribe_in(&caption, window, |this, _, event, window, cx| match event {
+            InputEvent::Submit => {
+                if !schedule::immediate_send_allowed(this.schedule_open()) {
+                    return;
+                }
+                this.confirm_attachments(cx);
+            }
+            InputEvent::Escape => this.dismiss(window, cx),
             _ => {}
         }));
         subscriptions.push(cx.on_focus_lost(window, |this, window, cx| {
+            if !this.account_active {
+                return;
+            }
             if window.focused(cx).is_none_or(|h| !h.is_rendered(window)) {
                 window.focus(&this.focus, cx);
             }
@@ -643,12 +668,21 @@ impl Hotline {
         }));
         subscriptions.push(cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
             InputEvent::Changed => this.composer_changed(cx),
-            InputEvent::Submit => this.send(window, cx),
+            InputEvent::Submit => {
+                if !schedule::immediate_send_allowed(this.schedule_open()) {
+                    return;
+                }
+                this.send(window, cx);
+            }
             InputEvent::Escape => this.dismiss(window, cx),
             InputEvent::UpWhenEmpty => this.edit_last_message(window, cx),
         }));
         let background_updates = !demo || crate::update::has_test_feed();
         subscriptions.push(cx.observe_window_activation(window, move |this, window, cx| {
+            if !this.account_active {
+                this.window_active = false;
+                return;
+            }
             this.window_active = window.is_window_active();
             motion::set_window_active(this.window_active);
             if this.window_active {
@@ -679,7 +713,9 @@ impl Hotline {
         motion::set_reduced(prefs.reduce_motion);
         util::set_twelve_hour(prefs.twelve_hour);
         theme::set_zoom(prefs.zoom_percent);
-        motion::set_window_active(window.is_window_active());
+        if active {
+            motion::set_window_active(window.is_window_active());
+        }
         stickers::set_loop(prefs.loop_stickers);
         stickers::install(cx);
         let settings = settings::State::new(window, cx);
@@ -691,13 +727,23 @@ impl Hotline {
         let picker = picker::State::new(window, cx);
         let stories = stories::State::new(window, cx);
         let topics = topics::State::new(window, cx);
+        let message_tools = message_tools::State::new(cx);
+        subscriptions.push(cx.subscribe_in(&message_tools.note, window, |this, _, event, _, cx| match event {
+            InputEvent::Submit => this.confirm_message_tool(cx),
+            InputEvent::Escape => this.close_message_tools(cx),
+            _ => {}
+        }));
 
         // Recheck the wall clock after sleep even if the window stays hidden.
         if background_updates {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_secs(4)).await;
                 loop {
-                    if this.update(cx, |this, cx| this.check_updates_if_due(false, cx)).is_err() {
+                    if this.update(cx, |this, cx| {
+                        if this.account_active {
+                            this.check_updates_if_due(false, cx);
+                        }
+                    }).is_err() {
                         return;
                     }
                     cx.background_executor().timer(Duration::from_secs(60)).await;
@@ -711,6 +757,12 @@ impl Hotline {
             app_lock: app_lock::State::new(demo),
             config: Config::load(),
             demo,
+            account_id,
+            account_active: active,
+            shell: None,
+            announced_lock: None,
+            queued_notification: None,
+            pending_focus: false,
             focus: cx.focus_handle(),
             bots: bots::Bots::default(),
             keyboard: keyboard::Navigation::new(cx),
@@ -740,6 +792,7 @@ impl Hotline {
             reply_to: None,
             reply_quote: None,
             selection: None,
+            bulk: None,
             menu_request: 0,
             editing: None,
             edit: EditState::default(),
@@ -747,7 +800,7 @@ impl Hotline {
             last_typing_sent: None,
             typing_timer: false,
             open_when_ready: HashSet::new(),
-            window_active: window.is_window_active(),
+            window_active: active && window.is_window_active(),
             notified: HashMap::new(),
             dock_badge: 0,
             swipe: Swipe::default(),
@@ -757,9 +810,10 @@ impl Hotline {
             convo,
             recorder,
             picker,
-            secret: secret::State::new(),
+            secret: secret::State::new(account_id),
             stories,
             topics,
+            message_tools,
             prefs,
             settings,
             updater: updater::State::default(),
@@ -775,6 +829,7 @@ impl Hotline {
             drop_hover: false,
             attachments: None,
             caption,
+            schedule: schedule::State::default(),
             regions: region::Regions::default(),
             _subscriptions: subscriptions,
         }
@@ -819,7 +874,9 @@ impl Hotline {
             self.recorder_update(update, cx);
             self.secret_update(update, cx);
             self.stories_update(update, cx);
+            self.schedule_on_update(update, cx);
         }
+        self.bulk_sync();
 
         if self.store.auth != auth_before {
             self.auth_changed(&auth_before, cx);
@@ -833,21 +890,30 @@ impl Hotline {
                 "duration": 0, "is_video": false, "connection_id": "0",
             }));
         }
+        // Background accounts still ring. call_changed keeps focus and the
+        // banner on the account that is actually in front.
         if changes.call {
             self.call_changed(cx);
         }
         changes.group_calls.dedup();
         for call_id in changes.group_calls.drain(..) {
-            self.group_call_changed(call_id, cx);
+            if self.account_active {
+                self.group_call_changed(call_id, cx);
+            }
         }
         for (call_id, data) in changes.signaling.drain(..) {
-            self.call_signaling(call_id, data);
+            if self.account_active {
+                self.call_signaling(call_id, data);
+            }
         }
         self.fetch_custom_emoji(cx);
         for (chat_id, topic, message_id, mention, body) in changes.notify.drain(..) {
             let Some(chat) = self.store.chats.get(&chat_id) else { continue };
             let topic = if topic == 0 && self.is_forum(chat_id) { topics::logic::GENERAL } else { topic };
-            let watching = self.window_active && !self.app_lock.locked
+            // A background account is never the chat on screen.
+            let watching = self.account_active
+                && self.window_active
+                && !self.app_lock.locked
                 && self.at_bottom
                 && !self.settings.open
                 && self.store.open.as_ref().is_some_and(|o| o.watching(chat_id, topic));
@@ -858,17 +924,19 @@ impl Hotline {
             // One banner per conversation, including each individual topic.
             // The Dock icon also bounces once, which works even if banners
             // are switched off in System Settings.
-            if !self.window_active && self.prefs.dock_bounce {
+            if (!self.account_active || !self.window_active) && self.prefs.dock_bounce {
                 bounce_dock_icon();
             }
             if !self.prefs.banners {
                 continue;
             }
             self.notified.insert((chat_id, topic), message_id);
+            let redact = self.app_lock.enabled || app_lock::notifications_redacted();
+            let (title, body) = account_notifications::message_banner(redact, title, body);
             cx.show_system_notification(SystemNotification {
-                tag: notification_tag(chat_id, topic).into(),
-                title: if self.app_lock.enabled { "Hotline".into() } else { title },
-                body: if self.app_lock.enabled { "New message".into() } else { body },
+                tag: account_notifications::message_tag(self.account_id, chat_id, topic).into(),
+                title: title.into(),
+                body: body.into(),
                 actions: Vec::new(),
             });
         }
@@ -948,17 +1016,14 @@ impl Hotline {
                 self.load_more_chats(ListKey::Main, cx);
             }
             Auth::Closed => {
-                // Logged out: start a fresh TDLib instance at the login screen.
-                if !self.demo {
-                    let (td, updates) = Td::start();
-                    self.store = Store::new(td);
-                    self.bots = bots::Bots::default();
-                    self.cancel_attachments(cx);
-                    self.results = None;
-                    self.global.reset("");
-                    self.loading_lists.clear();
-                    self.exhausted_lists.clear();
-                    Self::pump(updates, cx);
+                self.dismiss_account_notifications(cx);
+                accounts::forget_badge(self.account_id);
+                // An extra slot leaves the switcher. Slot 0 keeps its
+                // directory and is rebuilt so the old session's tasks die.
+                match accounts::closed_outcome(self.account_id, self.demo) {
+                    accounts::ClosedOutcome::Remove => self.request_remove_slot(cx),
+                    accounts::ClosedOutcome::Replace => self.request_replace_slot(cx),
+                    accounts::ClosedOutcome::Stay => {}
                 }
             }
             _ => {}
@@ -968,7 +1033,7 @@ impl Hotline {
 
     fn send_parameters(&mut self, cx: &mut Context<Self>) {
         let Some(config) = self.config.clone() else { return };
-        let dir = data_dir();
+        let dir = accounts::account_dir(self.account_id);
         self.auth_request(
             json!({
                 "@type": "setTdlibParameters",
@@ -1104,6 +1169,7 @@ impl Hotline {
         }
         self.prefs.zoom_percent = percent;
         self.prefs.save();
+        self.share_prefs(cx);
         theme::set_zoom(percent);
         if let Some(open) = &self.store.open {
             open.list.remeasure();
@@ -1155,7 +1221,7 @@ impl Hotline {
             if back {
                 self.dismiss(window, cx);
             }
-        } else if self.attachments.is_some() || self.create.open || self.receipts_open() || self.convo_overlay_open() || self.topics_overlay_open() {
+        } else if self.attachments.is_some() || self.create.open || self.convo_overlay_open() || self.topics_overlay_open() || self.message_tools_open() || self.schedule_open() {
             // A dialog is in front: the swipe is not for what is behind it.
         } else if self.settings.open {
             if back {
@@ -1179,7 +1245,8 @@ impl Hotline {
     }
 
     fn refresh_dock_badge(&mut self) {
-        let badge = if self.prefs.dock_badge { self.store.badge_count } else { 0 };
+        let mine = if self.prefs.dock_badge { self.store.badge_count } else { 0 };
+        let badge = account_notifications::remember_badge(self.account_id, mine);
         if self.dock_badge != badge {
             self.dock_badge = badge;
             set_dock_badge(badge);
@@ -1234,14 +1301,26 @@ impl Hotline {
 
     fn retract_notification(&mut self, chat_id: i64, topic: i32, cx: &mut Context<Self>) {
         if self.notified.remove(&(chat_id, topic)).is_some() {
-            cx.dismiss_system_notification(&notification_tag(chat_id, topic)).detach();
+            cx.dismiss_system_notification(&account_notifications::message_tag(self.account_id, chat_id, topic)).detach();
         }
+    }
+
+    fn dismiss_account_notifications(&mut self, cx: &mut Context<Self>) {
+        let pending: Vec<_> = self.notified.keys().copied().collect();
+        for (chat_id, topic) in pending {
+            self.retract_notification(chat_id, topic, cx);
+        }
+        self.clear_call_notification(cx);
     }
 
     /// The user clicked a notification: bring the window up on that chat.
     pub fn open_from_notification(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.app_lock.locked {
             self.app_lock.notification = Some(tag.to_owned());
+            return;
+        }
+        let Some((slot, tag)) = account_notifications::split_tag(tag) else { return };
+        if slot != 0 && slot != self.account_id {
             return;
         }
         if tag.starts_with("call-") {
@@ -1432,6 +1511,7 @@ impl Hotline {
         self.reply_to = None;
         self.reply_quote = None;
         self.selection = None;
+        self.bulk = None;
         self.editing = None;
         self.at_bottom = true;
 
@@ -1462,7 +1542,7 @@ impl Hotline {
                     }
                     if this.at_bottom != at_bottom {
                         this.at_bottom = at_bottom;
-                        if at_bottom && !this.app_lock.locked {
+                        if this.account_active && at_bottom && !this.app_lock.locked {
                             this.store.mark_open_chat_read();
                         }
                         cx.notify();
@@ -1526,6 +1606,7 @@ impl Hotline {
         self.reply_to = None;
         self.reply_quote = None;
         self.selection = None;
+        self.bulk = None;
         self.editing = None;
         self.composer.update(cx, |input, cx| input.clear(cx));
         cx.notify();
@@ -1592,7 +1673,7 @@ impl Hotline {
                 if needs_more {
                     this.load_history(cx);
                 }
-                if !this.app_lock.locked && this.at_bottom && window_is_active(cx) {
+                if this.account_active && !this.app_lock.locked && this.at_bottom && window_is_active(cx) {
                     this.store.mark_open_chat_read();
                 }
                 cx.notify();
@@ -1607,7 +1688,7 @@ impl Hotline {
             open.list.scroll_to_end();
         }
         self.at_bottom = true;
-        if !self.app_lock.locked { self.store.mark_open_chat_read(); }
+        if self.account_active && !self.app_lock.locked { self.store.mark_open_chat_read(); }
         cx.notify();
     }
 
@@ -1645,6 +1726,11 @@ impl Hotline {
     }
 
     fn send_composed(&mut self, effect: Option<i64>, cx: &mut Context<Self>) {
+        self.dispatch_text(effect, schedule::Delivery::now(), cx);
+    }
+
+    /// Text send, including a silent or scheduled delivery captured with the reply.
+    fn dispatch_text(&mut self, effect: Option<i64>, delivery: schedule::Delivery, cx: &mut Context<Self>) {
         let Some(chat_id) = self.store.open.as_ref().map(|o| o.chat_id) else { return };
         if let Some(message_id) = self.editing {
             self.submit_edit(message_id, cx);
@@ -1672,8 +1758,11 @@ impl Hotline {
         }
         self.convo_decorate_send(&mut request);
         self.secret_decorate_send(&mut request);
+        schedule::decorate(&mut request, delivery);
         self.request_logged(request, cx);
-        self.scroll_to_bottom(cx);
+        if delivery.shows_in_history() {
+            self.scroll_to_bottom(cx);
+        }
         self.last_typing_sent = None;
         self.composer.update(cx, |input, cx| input.clear(cx));
         cx.notify();
@@ -2017,6 +2106,7 @@ impl Hotline {
     }
 
     fn log_out(&mut self, cx: &mut Context<Self>) {
+        accounts::forget_badge(self.account_id);
         self.menu = None;
         self.settings.open = false;
         self.recorder_cancel(cx);
@@ -2067,8 +2157,7 @@ impl Hotline {
         } else if self.menu.take().is_some() {
             self.restore_popup_focus(window, cx);
             cx.notify();
-        } else if self.receipts_open() {
-            self.close_receipts(cx);
+        } else if self.schedule_dismiss(cx) {
         } else if self.attachments.is_some() {
             self.cancel_attachments(cx);
         } else if self.secret_dismiss(cx) {
@@ -2076,6 +2165,8 @@ impl Hotline {
             self.close_create(cx);
         } else if self.topics_overlay_open() {
             self.topics_dismiss(window, cx);
+        } else if self.message_tools_open() {
+            self.close_message_tools(cx);
         } else if self.convo_overlay_open() {
             self.convo_dismiss(cx);
         } else if self.settings.open {
@@ -2093,6 +2184,8 @@ impl Hotline {
             // One screen back; closes the panel from its first screen.
             self.info_back(cx);
         } else if self.dismiss_bot_menu(cx) {
+        } else if self.bulk_escape() {
+            cx.notify();
         } else if self.selection.take().is_some() {
             cx.notify();
         } else if self.reply_to.is_some() || self.editing.is_some() {
@@ -2216,14 +2309,13 @@ fn mute_settings(mut settings: Value, mute: bool) -> Option<Value> {
     Some(settings)
 }
 
+#[cfg(test)]
 fn notification_tag(chat_id: i64, topic: i32) -> String {
-    if topic == 0 { format!("chat-{chat_id}") } else { format!("chat-{chat_id}:{topic}") }
+    account_notifications::message_tag(0, chat_id, topic)
 }
 
 fn notification_destination(tag: &str) -> Option<(i64, i32)> {
-    let id = tag.strip_prefix("chat-")?;
-    let (chat, topic) = id.split_once(':').unwrap_or((id, "0"));
-    Some((chat.parse().ok()?, topic.parse().ok()?))
+    account_notifications::message_destination(tag)
 }
 
 #[test]
@@ -2235,7 +2327,7 @@ fn notification_tags_keep_their_own_topic() {
 }
 
 /// Show the unread count on the Dock icon (empty when zero).
-fn set_dock_badge(count: i32) {
+pub(super) fn set_dock_badge(count: i32) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::NSApplication;
     use objc2_foundation::NSString;
@@ -2301,17 +2393,240 @@ fn format_with_emoji(raw: &str, emoji: &[(std::ops::Range<usize>, i64)]) -> Valu
     }
 }
 
+impl Hotline {
+    pub(in crate::ui) fn attach_shell(&mut self, shell: gpui::WeakEntity<accounts::Accounts>) {
+        self.shell = Some(shell);
+    }
+
+    pub(in crate::ui) fn account_label(&self) -> SharedString {
+        if self.store.auth == crate::store::Auth::Ready {
+            self.store.users.get(&self.store.me).map(|user| user.name.clone()).filter(|name| !name.is_empty()).unwrap_or_else(|| "Account".into())
+        } else if self.account_id == 0 {
+            "Sign in".into()
+        } else {
+            "New account".into()
+        }
+    }
+
+    pub(in crate::ui) fn signed_in(&self) -> bool {
+        self.store.auth == crate::store::Auth::Ready
+    }
+
+    pub(in crate::ui) fn session_locked(&self) -> bool {
+        self.app_lock.locked
+    }
+
+    pub(in crate::ui) fn switch_blocked(&self) -> bool {
+        !accounts::switch_allowed(self.app_lock.locked, self.recorder_busy(), self.store.call.is_some() || self.group_call_active())
+    }
+
+    pub(in crate::ui) fn other_accounts(&self, cx: &App) -> Vec<accounts::AccountRow> {
+        self.shell.as_ref().and_then(|shell| shell.upgrade()).map(|shell| shell.read(cx).others(self.account_id, cx)).unwrap_or_default()
+    }
+
+    /// A new slot opened from an already unlocked session stays unlocked.
+    pub(in crate::ui) fn adopt_unlocked_session(&mut self, cx: &mut Context<Self>) {
+        self.app_lock.mirror_settings(self.app_lock.enabled, self.app_lock.minutes, false);
+        if self.app_lock.enabled {
+            app_lock::publish_policy(&self.app_lock);
+        }
+        self.announced_lock = None;
+        cx.notify();
+    }
+
+    fn adopt_shared_lock(&mut self, cx: &mut Context<Self>) {
+        let Some(policy) = app_lock::current_policy() else { return };
+        self.app_lock.mirror_settings(policy.enabled, policy.minutes, policy.locked);
+        self.announced_lock = None;
+        if policy.enabled && policy.locked {
+            self.app_lock.locked = false;
+            self.lock_now(cx);
+        }
+    }
+
+    pub(in crate::ui) fn mirror_app_lock(&mut self, locked: bool, cx: &mut Context<Self>) {
+        if self.account_active {
+            return;
+        }
+        let policy = app_lock::current_policy().unwrap_or(app_lock::Policy {
+            enabled: self.app_lock.enabled,
+            minutes: self.app_lock.minutes,
+            locked,
+        });
+        self.app_lock.mirror_settings(policy.enabled, policy.minutes, locked);
+        self.announced_lock = None;
+        if self.app_lock.locked {
+            self.app_lock.locked = false;
+            self.lock_now(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::ui) fn set_account_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.account_active == active {
+            return;
+        }
+        self.account_active = active;
+        if active {
+            self.adopt_shared_lock(cx);
+            self.window_active = window_is_active(cx);
+            motion::set_window_active(self.window_active);
+            self.pending_focus = true;
+            if !self.app_lock.locked {
+                self.arm_auto_lock(cx);
+            }
+            if self.window_active && !self.app_lock.locked {
+                self.store.mark_open_chat_read();
+            }
+            if self.store.call.is_some() {
+                self.call_changed(cx);
+            }
+            let groups: Vec<i32> = self.store.group_calls.keys().copied().collect();
+            for id in groups {
+                self.group_call_changed(id, cx);
+            }
+        } else {
+            self.app_lock.suspend_background();
+            self.window_active = false;
+            self.stop_playback(cx);
+        }
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn queue_notification(&mut self, tag: String) {
+        self.queued_notification = Some(tag);
+    }
+
+    pub(in crate::ui) fn close_client(&self) {
+        self.store.td.send(json!({"@type": "close"}));
+    }
+
+    /// Prefs are stored once and cloned into every slot. Push this slot's copy
+    /// after the update returns so the shell can write the others without
+    /// borrowing this entity (or itself) twice.
+    fn share_prefs(&mut self, cx: &mut Context<Self>) {
+        let Some(shell) = self.shell.as_ref().and_then(|shell| shell.upgrade()) else { return };
+        let prefs = self.prefs.clone();
+        let id = self.account_id;
+        cx.defer(move |cx| {
+            shell.update(cx, |accounts, cx| accounts.copy_prefs(id, prefs, cx));
+        });
+    }
+
+    /// Installed from another slot. Unchanged prefs return immediately so a
+    /// copy cannot bounce back through `share_prefs`.
+    pub(in crate::ui) fn take_shared_prefs(&mut self, prefs: Prefs, cx: &mut Context<Self>) {
+        if self.prefs == prefs {
+            return;
+        }
+        self.prefs = prefs;
+        self.refresh_dock_badge();
+        cx.notify();
+    }
+
+    fn request_switch(&mut self, id: u32, cx: &mut Context<Self>) {
+        let Some(shell) = self.shell.as_ref().and_then(|shell| shell.upgrade()) else { return };
+        // After this update returns, so the shell is not leased reentrantly.
+        cx.defer(move |cx| {
+            shell.update(cx, |accounts, cx| { let _ = accounts.switch_to(id, cx); });
+        });
+    }
+
+    fn request_add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = window.window_handle();
+        cx.defer(move |cx| {
+            handle.update(cx, |_, window, cx| {
+                if let Some(Some(root)) = window.root::<accounts::Accounts>() {
+                    root.update(cx, |accounts, cx| accounts.add_account(window, cx));
+                }
+            }).ok();
+        });
+    }
+
+    fn request_return(&mut self, cx: &mut Context<Self>) {
+        let Some(shell) = self.shell.as_ref().and_then(|shell| shell.upgrade()) else { return };
+        cx.defer(move |cx| {
+            shell.update(cx, |accounts, cx| accounts.go_back(cx));
+        });
+    }
+
+    fn request_remove_slot(&mut self, cx: &mut Context<Self>) {
+        let Some(shell) = self.shell.as_ref().and_then(|shell| shell.upgrade()) else { return };
+        let id = self.account_id;
+        cx.defer(move |cx| {
+            shell.update(cx, |accounts, cx| accounts.remove_logged_out(id, cx));
+        });
+    }
+
+    /// Rebuild slot 0 after this update, on the window that owns the shell.
+    fn request_replace_slot(&mut self, cx: &mut Context<Self>) {
+        let Some(handle) = cx.active_window().or_else(|| cx.windows().into_iter().next()) else { return };
+        let id = self.account_id;
+        cx.defer(move |cx| {
+            handle.update(cx, |_, window, cx| {
+                if let Some(Some(root)) = window.root::<accounts::Accounts>() {
+                    root.update(cx, |accounts, cx| accounts.replace_closed_slot(id, window, cx));
+                }
+            }).ok();
+        });
+    }
+
+    fn sync_account_shell(&mut self, cx: &mut Context<Self>) {
+        if !self.account_active {
+            return;
+        }
+        let policy = app_lock::Policy {
+            enabled: self.app_lock.enabled,
+            minutes: self.app_lock.minutes,
+            locked: self.app_lock.locked,
+        };
+        let changed = self.announced_lock != Some(policy);
+        if changed {
+            self.announced_lock = Some(policy);
+            app_lock::publish_policy(&self.app_lock);
+        }
+        let deliver = self.queued_notification.is_some();
+        if !changed && !deliver {
+            return;
+        }
+        let Some(shell) = self.shell.as_ref().and_then(|shell| shell.upgrade()) else { return };
+        let locked = policy.locked;
+        cx.defer(move |cx| {
+            shell.update(cx, |accounts, cx| {
+                if changed {
+                    accounts.mirror_lock(locked, cx);
+                }
+                if !locked {
+                    accounts.flush_deferred(cx);
+                }
+            });
+        });
+    }
+}
+
 impl Render for Hotline {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.app_lock.locked { return self.lock_screen(window, cx); }
+        self.sync_account_shell(cx);
+        if self.account_active && self.pending_focus && !self.app_lock.locked {
+            self.pending_focus = false;
+            window.focus(&self.focus, cx);
+        }
+        if self.account_active && !self.app_lock.locked {
+            if let Some(tag) = self.queued_notification.take() {
+                self.open_from_notification(&tag, window, cx);
+            }
+        }
+        if self.app_lock.locked {
+            self.bulk = None;
+            return self.lock_screen(window, cx);
+        }
+        self.bulk_sync();
         let frame = frame_log::begin();
         let ready = self.store.auth == Auth::Ready;
         self.track_motion();
         if self.attachments.as_ref().is_some_and(|p| !p.matches(&self.store, self.reply_to, self.reply_quote.as_ref())) {
             self.cancel_attachments(cx);
-        }
-        if self.receipts.id != 0 && !self.receipts_open() {
-            self.receipts = receipts::State::default();
         }
         self.sync_modal_focus(window, cx);
         // An id here would make GPUI track pressed state across the entire
@@ -2344,6 +2659,7 @@ impl Render for Hotline {
                     && this.selected_range(id).is_some()
                 {
                     this.copy_message(id, cx);
+                } else if !this.app_lock.locked && this.bulk_copy_key(cx) {
                 } else {
                     cx.propagate();
                 }
@@ -2452,14 +2768,16 @@ impl Render for Hotline {
                 .size_0()
             })
             .children(self.render_convo_overlay(window, cx))
+            .children(self.render_message_tools(window, cx))
             .children(self.render_topics_overlay(window, cx))
             .children(self.render_create(window, cx))
             .children(self.render_secret_sheet(cx))
-            .children(self.render_attachments(window, cx))
-            .children(self.render_receipts(cx))
+            .children(if self.schedule_open() { None } else { self.render_attachments(window, cx) })
+            .children(self.render_schedule(cx))
             .children(self.render_update_toast(cx))
             .children(self.render_root_notice(window))
             .children(self.render_menu(window, cx))
+            .children(self.render_bulk_confirm(cx))
             .child(self.regions.overlay_pulse(cx))
             .children(self.render_viewer(cx))
             .children(self.render_stories(window, cx))

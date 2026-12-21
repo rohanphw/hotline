@@ -60,6 +60,29 @@ pub(in crate::ui) fn dialog_row(id: &'static str, label: impl Into<SharedString>
         .child(label.into())
 }
 
+fn forward_option(id: &'static str, label: &'static str, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(36.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .cursor_pointer()
+        .child(
+            div()
+                .flex_none()
+                .size(px(18.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(if on { theme::ACCENT } else { theme::TEXT_DIM })
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(on, |mark| mark.bg(theme::ACCENT).child(icon(ic::CHECK, 12., theme::hex(0xffffff)))),
+        )
+        .child(div().text_size(px(13.)).child(label))
+}
+
 /// Quiet "Unpin" beside a pinned message.
 fn unpin_button(id: impl Into<ElementId>) -> Stateful<Div> {
     div()
@@ -910,6 +933,7 @@ impl Hotline {
                                 col.child(div().truncate().text_size(px(12.5)).line_height(px(16.)).text_color(theme::TEXT_DIM).child(detail))
                             }),
                     )
+                    .when(self.forward_dest_chosen((chat_id, None)), |row| row.child(icon(ic::CHECK, 16., theme::ACCENT)))
                     .on_click(cx.listener(move |this, _, _, cx| this.forward_to(chat_id, cx))),
             )
         });
@@ -936,7 +960,8 @@ impl Hotline {
                         .active(|s| s.bg(theme::hexa(0xffffff, 0.11)))
                         .child(div().text_color(theme::TEXT_FAINT).child("#"))
                         .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(self.topic_name(forum, topic)))
-                        .on_click(cx.listener(move |this, _, _, cx| this.forward_send(forum, Some(topic), cx)))
+                        .when(self.forward_dest_chosen((forum, Some(topic))), |row| row.child(icon(ic::CHECK, 16., theme::ACCENT)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.forward_toggle_topic(forum, topic, cx)))
                         .into_any_element()
                 })
                 .collect();
@@ -954,7 +979,37 @@ impl Hotline {
             }
         }
 
-        let body: AnyElement = if rows.is_empty() {
+        let body: AnyElement = if forward.review {
+            let hide = forward.hide_sender || forward.remove_caption;
+            let lines: Vec<SharedString> = forward
+                .items
+                .iter()
+                .take(3)
+                .map(|item| logic::forward_line(item, hide, forward.remove_caption).into())
+                .collect();
+            let places: Vec<SharedString> = forward.dests.iter().take(4).map(|(chat, topic)| self.forward_place_name(*chat, *topic).into()).collect();
+            let more = forward.dests.len().saturating_sub(places.len());
+            let send_label: SharedString = if forward.error.is_some() { "Try again".into() } else { "Forward".into() };
+            div()
+                .px(px(18.))
+                .pb(px(4.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(lines.into_iter().map(|line| div().truncate().text_size(px(13.)).text_color(theme::TEXT_DIM).child(line)))
+                .children(places.into_iter().map(|place| div().truncate().font_weight(FontWeight::MEDIUM).child(place)))
+                .when(more > 0, |col| col.child(div().text_size(px(12.5)).text_color(theme::TEXT_FAINT).child(SharedString::from(format!("{more} more")))))
+                .child(
+                    forward_option("forward-hide-sender", "Hide sender", forward.hide_sender || forward.remove_caption)
+                        .on_click(cx.listener(|this, _, _, cx| this.forward_toggle_hide(cx))),
+                )
+                .child(
+                    forward_option("forward-remove-caption", "Remove caption", forward.remove_caption)
+                        .on_click(cx.listener(|this, _, _, cx| this.forward_toggle_caption(cx))),
+                )
+                .child(primary_button("forward-send", send_label, forward.sending).on_click(cx.listener(|this, _, _, cx| this.forward_confirm(cx))))
+                .into_any_element()
+        } else if rows.is_empty() {
             let text = match forward.forum {
                 Some(forum) if self.topics_pick_loading(forum) => "Loading topics…",
                 Some(_) => "No topics found",
@@ -1005,21 +1060,31 @@ impl Hotline {
                             .items_center()
                             .gap(px(4.))
                             .min_w_0()
-                            .when(forward.forum.is_some(), |title| {
+                            .when(forward.review || forward.forum.is_some(), |title| {
                                 title.child(
                                     icon_button("forward-back", ic::CHEVRON_LEFT, 28.)
-                                        .on_click(cx.listener(|this, _, _, cx| this.forward_back(cx))),
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.convo.forward.as_ref().is_some_and(|f| f.review) {
+                                                this.forward_leave_review(cx);
+                                            } else {
+                                                this.forward_back(cx);
+                                            }
+                                        })),
                                 )
                             })
-                            .child(div().truncate().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(match forward.forum {
-                                Some(forum) => store.chats.get(&forum).map(|c| c.title.clone()).unwrap_or_else(|| "Choose a topic".into()),
-                                None if forward.ids.len() == 1 => "Forward message".into(),
-                                None => SharedString::from("Forward messages"),
+                            .child(div().truncate().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(if forward.review {
+                                SharedString::from("Forward")
+                            } else {
+                                match forward.forum {
+                                    Some(forum) => store.chats.get(&forum).map(|c| c.title.clone()).unwrap_or_else(|| "Choose a topic".into()),
+                                    None if forward.ids.len() == 1 => "Forward message".into(),
+                                    None => SharedString::from("Forward messages"),
+                                }
                             })),
                     )
                     .child(icon_button("forward-close", ic::CLOSE, 32.).on_click(cx.listener(|this, _, window, cx| this.close_forward(window, cx)))),
             )
-            .child(
+            .when(!forward.review, |card| card.child(
                 div().flex_none().px(px(12.)).pb(px(10.)).child(
                     div()
                         .h(px(38.))
@@ -1034,11 +1099,21 @@ impl Hotline {
                         .child(icon(ic::SEARCH, 15., theme::TEXT_FAINT))
                         .child(div().flex_1().min_w_0().child(self.convo.forward_search.clone())),
                 ),
-            )
+            ))
             .when_some(forward.error.clone(), |card, error| {
                 card.child(div().flex_none().px(px(18.)).pb(px(8.)).text_size(px(13.)).text_color(theme::DANGER).child(error))
             })
             .child(body)
+            .when(!forward.review && !forward.dests.is_empty(), |card| {
+                let n = forward.dests.len();
+                let label: SharedString = if n == 1 { "Review".into() } else { format!("Review · {n}").into() };
+                card.child(
+                    div().flex_none().px(px(12.)).pt(px(6.)).child(
+                        primary_button("forward-review", label, false)
+                            .on_click(cx.listener(|this, _, _, cx| this.forward_open_review(cx))),
+                    ),
+                )
+            })
             // Arrow keys move through the list while the search field has focus.
             .capture_action(cx.listener(|this, _: &crate::input::Up, _, cx| {
                 cx.stop_propagation();

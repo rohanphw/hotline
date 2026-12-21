@@ -88,10 +88,6 @@ pub struct State {
     end_sound: bool,
 }
 
-fn call_tag(call_id: i32) -> String {
-    format!("call-{call_id}")
-}
-
 impl Hotline {
     // -- actions -------------------------------------------------------------
 
@@ -374,7 +370,7 @@ impl Hotline {
 
     pub(super) fn clear_call_notification(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.call.notified.take() {
-            cx.dismiss_system_notification(&call_tag(id)).detach();
+            cx.dismiss_system_notification(&super::account_notifications::call_tag(self.account_id, id)).detach();
         }
     }
 
@@ -385,7 +381,7 @@ impl Hotline {
         let Some(call) = self.store.call.clone() else { return };
         if self.call.call_id != Some(call.id) {
             // An incoming call, or an outgoing one whose id we just learned.
-            if call.is_ringing() {
+            if call.is_ringing() && super::account_notifications::call_may_take_focus(self.account_active, self.app_lock.locked) {
                 super::lifecycle::incoming_call(cx);
             }
             let camera = call.outgoing && self.call.camera;
@@ -393,19 +389,26 @@ impl Hotline {
         }
 
         if call.is_ringing() {
-            if !self.window_active && self.call.notified != Some(call.id) {
+            // An inactive account is not the window the user is looking at.
+            if (!self.account_active || !self.window_active) && self.call.notified != Some(call.id) {
                 self.call.notified = Some(call.id);
                 super::bounce_dock_icon();
                 let name = self.store.users.get(&call.user_id).map(|u| u.name.clone()).unwrap_or_default();
+                let redact = super::account_notifications::call_identity_hidden(
+                    self.account_active,
+                    self.app_lock.locked,
+                    self.app_lock.enabled,
+                    super::app_lock::notifications_redacted(),
+                );
                 cx.show_system_notification(SystemNotification {
-                    tag: call_tag(call.id).into(),
-                    title: if self.app_lock.enabled { "Hotline".into() } else { name },
+                    tag: super::account_notifications::call_tag(self.account_id, call.id).into(),
+                    title: super::account_notifications::call_title(redact, name).into(),
                     body: if call.video { "Incoming video call".into() } else { "Incoming call".into() },
                     actions: Vec::new(),
                 });
             }
         } else if let Some(id) = self.call.notified.take() {
-            cx.dismiss_system_notification(&call_tag(id)).detach();
+            cx.dismiss_system_notification(&super::account_notifications::call_tag(self.account_id, id)).detach();
         }
 
         self.sync_call_tone(&call);
@@ -482,6 +485,9 @@ impl Hotline {
 
     /// A call notification was clicked: bring the call screen back.
     pub(super) fn open_call_from_notification(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !super::account_notifications::call_may_take_focus(self.account_active, self.app_lock.locked) {
+            return;
+        }
         window.activate_window();
         self.call.minimized = false;
         cx.notify();

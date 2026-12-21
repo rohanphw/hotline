@@ -345,6 +345,58 @@ pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
             (chat_object(chat), updates)
         }
         "getMessageLinkInfo" => (failure("CHANNEL_PRIVATE"), vec![]),
+        "getMessageLink" => {
+            let found = with_history(|history| messages_of(history, chat_id).is_some_and(|m| m.iter().any(|m| m["id"] == message_id)));
+            if !found {
+                return Some((failure("Message not found"), vec![]));
+            }
+            let n = message_id / STEP;
+            let (link, is_public) = match chat_id {
+                CHANNEL => (format!("https://t.me/demo/latticeeng/{n}"), true),
+                GROUP => (format!("https://t.me/demo/rustmacdevs/{n}"), true),
+                _ => (format!("https://t.me/demo/c/{chat_id}/{n}"), false),
+            };
+            let link = if request["for_album"] == true { format!("{link}?album=1") } else { link };
+            (json!({"@type": "messageLink", "link": link, "is_public": is_public}), vec![])
+        }
+        "translateMessageText" => {
+            let found = with_history(|history| messages_of(history, chat_id).and_then(|m| m.iter().find(|m| m["id"] == message_id).cloned()));
+            let Some(found) = found else { return Some((failure("Message not found"), vec![])) };
+            let source = found["content"]["text"]["text"]
+                .as_str()
+                .or_else(|| found["content"]["caption"]["text"].as_str())
+                .unwrap_or("");
+            if source.is_empty() {
+                return Some((failure("Message has no text"), vec![]));
+            }
+            let lang = request["to_language_code"].as_str().unwrap_or("en");
+            (
+                json!({"@type": "formattedText", "text": format!("Demo translation ({lang}): {source}"), "entities": []}),
+                vec![],
+            )
+        }
+        // Report walks option steps: reasons, then optional text, then ok. Nothing is sent.
+        "reportChat" => {
+            let option = request["option_id"].as_str().unwrap_or("");
+            let text = request["text"].as_str().unwrap_or("");
+            let answer = if option.is_empty() {
+                json!({
+                    "@type": "reportChatResultOptionRequired",
+                    "title": "Demo report: choose a reason",
+                    "options": [
+                        {"@type": "reportOption", "id": "demo-spam", "text": "Demo: spam"},
+                        {"@type": "reportOption", "id": "demo-other", "text": "Demo: something else"},
+                    ],
+                })
+            } else if option == "demo-other" && text.is_empty() {
+                json!({"@type": "reportChatResultTextRequired", "option_id": "demo-other", "is_optional": false})
+            } else if option == "demo-spam" || option == "demo-other" {
+                json!({"@type": "reportChatResultOk"})
+            } else {
+                return Some((failure("OPTION_INVALID"), vec![]));
+            };
+            (answer, vec![])
+        }
         "openChat" if chat_id == GROUP || chat_id == INVITED => {
             let online = if chat_id == GROUP { 37 } else { 9 };
             (ok, vec![json!({"@type": "updateChatOnlineMemberCount", "chat_id": chat_id, "online_member_count": online})])
@@ -444,8 +496,15 @@ pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
                         } else {
                             json!({"@type": "messageOriginUser", "sender_user_id": original["sender_id"]["user_id"]})
                         };
-                        let mut copy = message(next_id(), chat_id, ME, now(), original["content"].clone());
-                        copy["forward_info"] = json!({"@type": "messageForwardInfo", "origin": origin, "date": original["date"]});
+                        let mut content = original["content"].clone();
+                        if request["remove_caption"] == true && content["caption"].is_object() {
+                            content["caption"] = json!({"@type": "formattedText", "text": "", "entities": []});
+                        }
+                        let mut copy = message(next_id(), chat_id, ME, now(), content);
+                        // A copy is a new message; a forward keeps the original author.
+                        if request["send_copy"] != true {
+                            copy["forward_info"] = json!({"@type": "messageForwardInfo", "origin": origin, "date": original["date"]});
+                        }
                         copy
                     })
                     .collect();
@@ -505,6 +564,9 @@ pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
                     "can_be_deleted_only_for_self": personal,
                     "can_be_deleted_for_all_users": outgoing || standing == Standing::Private || standing == Standing::Admin,
                     "can_get_message_thread": chat_id == CHANNEL,
+                    "can_edit_scheduling_state": found["scheduling_state"].is_object(),
+                    "can_get_link": !service && matches!(chat_id, GROUP | CHANNEL),
+                    "can_report_chat": !outgoing && !service && matches!(chat_id, GROUP | CHANNEL),
                 }),
                 vec![],
             )
@@ -835,6 +897,101 @@ mod tests {
         assert_eq!(online[0]["online_member_count"], 37);
         let (missing, _) = demo.handle(&json!({"@type": "getMessageLinkInfo", "url": "https://t.me/c/1/2"}));
         assert_eq!(missing["@type"], "error");
+    }
+
+    #[test]
+    fn scheduled_text_and_media_stay_queued_per_demo() {
+        let demo = Demo::new();
+        let other = Demo::new();
+        let before = history(&demo, 10).len();
+        let at = json!({"@type": "messageSchedulingStateSendAtDate", "send_date": 1_900_000_000, "repeat_period": 0});
+        let (queued, updates) = ask(&demo, json!({
+            "@type": "sendMessage", "chat_id": 10,
+            "input_message_content": {"@type": "inputMessageText", "text": {"@type": "formattedText", "text": "later"}},
+            "options": {"@type": "messageSendOptions", "scheduling_state": at},
+        }));
+        assert_eq!(queued["scheduling_state"], at);
+        assert_eq!(updates[0]["@type"], "updateNewMessage");
+        assert_eq!(updates.len(), 1);
+        assert_eq!(history(&demo, 10).len(), before);
+        let (media, _) = ask(&demo, json!({
+            "@type": "sendMessage", "chat_id": 10,
+            "input_message_content": {"@type": "inputMessagePhoto", "caption": {"@type": "formattedText", "text": "pic"},
+                "photo": {"@type": "inputPhoto", "photo": {"@type": "inputFileLocal", "path": "later.jpg"}, "width": 8, "height": 5}},
+            "options": {"@type": "messageSendOptions", "scheduling_state": {"@type": "messageSchedulingStateSendWhenOnline"}},
+        }));
+        assert_eq!(media["content"]["@type"], "messagePhoto");
+        let (queue, _) = ask(&demo, json!({"@type": "getChatScheduledMessages", "chat_id": 10}));
+        assert_eq!(queue["total_count"], 2);
+        let id = queued["id"].as_i64().unwrap();
+        assert_eq!(ask(&demo, json!({"@type": "getMessageProperties", "chat_id": 10, "message_id": id})).0["can_edit_scheduling_state"], true);
+        let later = json!({"@type": "messageSchedulingStateSendAtDate", "send_date": 1_900_000_100, "repeat_period": 0});
+        ask(&demo, json!({"@type": "editMessageSchedulingState", "chat_id": 10, "message_id": id, "scheduling_state": later}));
+        assert_eq!(ask(&demo, json!({"@type": "getChatScheduledMessages", "chat_id": 10})).0["messages"][0]["scheduling_state"], later);
+        let (_, sent) = ask(&demo, json!({"@type": "editMessageSchedulingState", "chat_id": 10, "message_id": id, "scheduling_state": null}));
+        assert_eq!(sent[0]["@type"], "updateMessageSendSucceeded");
+        assert!(sent[0]["message"].get("scheduling_state").is_none());
+        assert_eq!(history(&demo, 10).len(), before + 1);
+        ask(&demo, json!({"@type": "deleteMessages", "chat_id": 10, "message_ids": [media["id"]]}));
+        assert_eq!(ask(&demo, json!({"@type": "getChatScheduledMessages", "chat_id": 10})).0["total_count"], 0);
+        assert_eq!(ask(&other, json!({"@type": "getChatScheduledMessages", "chat_id": 10})).0["total_count"], 0);
+    }
+
+    #[test]
+    fn forward_copy_drops_author_and_caption() {
+        let demo = Demo::new();
+        let (sent, _) = ask(&demo, json!({"@type": "sendMessage", "chat_id": GROUP, "input_message_content": {
+            "@type": "inputMessagePhoto",
+            "photo": {"@type": "inputPhoto", "photo": {"@type": "inputFileLocal", "path": "a.jpg"}, "width": 4, "height": 3},
+            "caption": {"@type": "formattedText", "text": "keep me"},
+        }}));
+        let (copied, _) = ask(&demo, json!({
+            "@type": "forwardMessages", "chat_id": ME, "from_chat_id": GROUP, "message_ids": [sent["id"]],
+            "send_copy": true, "remove_caption": true,
+        }));
+        assert!(copied["messages"][0].get("forward_info").is_none());
+        assert_eq!(copied["messages"][0]["content"]["caption"]["text"], "");
+        assert_eq!(copied["messages"][0]["content"]["photo"]["sizes"][0]["width"], 4);
+    }
+
+    #[test]
+    fn translate_link_and_report_stay_offline() {
+        let demo = Demo::new();
+        let (sent, _) = ask(&demo, json!({"@type": "sendMessage", "chat_id": GROUP, "input_message_content": {
+            "@type": "inputMessageText", "text": {"@type": "formattedText", "text": "Hello queue"},
+        }}));
+        let id = sent["id"].as_i64().unwrap();
+        let (translated, _) = ask(&demo, json!({
+            "@type": "translateMessageText", "chat_id": GROUP, "message_id": id, "to_language_code": "es",
+        }));
+        assert_eq!(translated["text"], "Demo translation (es): Hello queue");
+        let (link, _) = ask(&demo, json!({"@type": "getMessageLink", "chat_id": GROUP, "message_id": id, "for_album": false}));
+        assert_eq!(link["@type"], "messageLink");
+        assert_eq!(link["is_public"], true);
+        assert!(link["link"].as_str().unwrap().starts_with("https://t.me/demo/rustmacdevs/"));
+        let props = ask(&demo, json!({"@type": "getMessageProperties", "chat_id": GROUP, "message_id": id})).0;
+        assert_eq!(props["can_get_link"], true);
+        assert_eq!(props["can_report_chat"], false);
+        let (reasons, _) = ask(&demo, json!({"@type": "reportChat", "chat_id": GROUP, "option_id": "", "message_ids": [id], "text": ""}));
+        assert_eq!(reasons["title"], "Demo report: choose a reason");
+        assert_eq!(reasons["options"][0]["text"], "Demo: spam");
+        assert_eq!(reasons["options"][1]["text"], "Demo: something else");
+        let (need_text, _) = ask(&demo, json!({"@type": "reportChat", "chat_id": GROUP, "option_id": "demo-other", "message_ids": [id], "text": ""}));
+        assert_eq!(need_text["@type"], "reportChatResultTextRequired");
+        assert_eq!(need_text["option_id"], "demo-other");
+        let (done, _) = ask(&demo, json!({"@type": "reportChat", "chat_id": GROUP, "option_id": "demo-other", "message_ids": [id], "text": "Demo: unwanted"}));
+        assert_eq!(done["@type"], "reportChatResultOk");
+        let (spam, _) = ask(&demo, json!({"@type": "reportChat", "chat_id": CHANNEL, "option_id": "demo-spam", "message_ids": [STEP], "text": ""}));
+        assert_eq!(spam["@type"], "reportChatResultOk");
+        let (post, _) = ask(&demo, json!({"@type": "getMessageLink", "chat_id": CHANNEL, "message_id": 2 * STEP, "for_album": true}));
+        assert_eq!(post["link"], "https://t.me/demo/latticeeng/2?album=1");
+        assert_eq!(post["is_public"], true);
+        let theirs = ask(&demo, json!({"@type": "getMessageProperties", "chat_id": GROUP, "message_id": 3 * STEP})).0;
+        assert_eq!(theirs["can_report_chat"], true);
+        assert_eq!(theirs["can_get_link"], true);
+        assert_eq!(theirs["can_edit_scheduling_state"], false);
+        let missing = demo.handle(&json!({"@type": "getMessageLink", "chat_id": GROUP, "message_id": 777}));
+        assert_eq!(missing.0["@type"], "error");
     }
 
     #[test]

@@ -660,7 +660,12 @@ impl Demo {
                     .iter()
                     .find(|(id, _)| *id == chat_id)
                     .map(|(_, m)| {
-                        m.iter().rev().filter(|m| from == 0 || m["id"].as_i64().unwrap_or(0) < from).cloned().collect()
+                        m.iter()
+                            .rev()
+                            .filter(|m| !m["scheduling_state"].is_object())
+                            .filter(|m| from == 0 || m["id"].as_i64().unwrap_or(0) < from)
+                            .cloned()
+                            .collect()
                     })
                     .unwrap_or_default();
                 (json!({"@type": "messages", "total_count": messages.len(), "messages": messages}), vec![])
@@ -703,8 +708,15 @@ impl Demo {
                         new["reply_to"]["quote"] = quote;
                     }
                 }
+                // A scheduled send stays out of the visible history until it is sent.
+                if request["options"]["scheduling_state"].is_object() {
+                    new["scheduling_state"] = request["options"]["scheduling_state"].clone();
+                }
                 if let Some((_, messages)) = state.history.iter_mut().find(|(id, _)| *id == chat_id) {
                     messages.push(new.clone());
+                }
+                if new["scheduling_state"].is_object() {
+                    return (new.clone(), vec![json!({"@type": "updateNewMessage", "message": new})]);
                 }
                 let order = (now() * 1000 + chat_id).to_string();
                 let mut updates = vec![
@@ -793,6 +805,38 @@ impl Demo {
                     messages.retain(|m| !ids.as_array().is_some_and(|ids| ids.contains(&m["id"])));
                 }
                 (ok, vec![json!({"@type": "updateDeleteMessages", "chat_id": chat_id, "message_ids": ids, "is_permanent": true, "from_cache": false})])
+            }
+            "getChatScheduledMessages" => {
+                let messages: Vec<Value> = state
+                    .history
+                    .iter()
+                    .find(|(id, _)| *id == chat_id)
+                    .map(|(_, m)| m.iter().filter(|m| m["scheduling_state"].is_object()).cloned().collect())
+                    .unwrap_or_default();
+                (json!({"@type": "messages", "total_count": messages.len(), "messages": messages}), vec![])
+            }
+            // A new scheduling state reschedules; null sends the queued message now.
+            "editMessageSchedulingState" => {
+                let message_id = request["message_id"].as_i64().unwrap_or(0);
+                let found = state.history.iter_mut().find(|(id, _)| *id == chat_id).and_then(|(_, messages)| {
+                    messages.iter_mut().find(|m| m["id"] == message_id && m["scheduling_state"].is_object())
+                });
+                let Some(m) = found else {
+                    return (failure("Message not found"), vec![]);
+                };
+                if request["scheduling_state"].is_object() {
+                    m["scheduling_state"] = request["scheduling_state"].clone();
+                    return (ok, vec![]);
+                }
+                m.as_object_mut().map(|m| m.remove("scheduling_state"));
+                m["date"] = json!(now());
+                let sent = m.clone();
+                let order = (now() * 1000 + chat_id).to_string();
+                (ok, vec![
+                    json!({"@type": "updateMessageSendSucceeded", "message": sent, "old_message_id": message_id}),
+                    json!({"@type": "updateChatLastMessage", "chat_id": chat_id, "last_message": sent,
+                           "positions": [{"list": {"@type": "chatListMain"}, "order": order, "is_pinned": false}]}),
+                ])
             }
             // Reading inside a forum topic is the topics' own business.
             "viewMessages" if request["source"]["@type"] != "messageSourceForumTopicHistory" => {

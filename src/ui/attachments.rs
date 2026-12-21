@@ -2,7 +2,7 @@
 //! untouched until the user accepts the selection.
 use super::*;
 use crate::theme::px;
-use gpui::{AnyElement, FontWeight, ObjectFit, img};
+use gpui::{AnyElement, FontWeight, MouseButton, MouseDownEvent, ObjectFit, img};
 use widgets::{ic, icon, icon_button, primary_button, tab_button};
 
 #[derive(PartialEq)]
@@ -131,10 +131,14 @@ pub(super) struct Preview {
     /// Group neighbouring photos and videos into albums.
     album: bool,
     /// Requests are out; wait for their answers before sending again.
-    sending: bool,
+    pub(super) sending: bool,
 }
 
 impl Preview {
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+
     fn append_files(&mut self, files: Vec<File>, mut temp: Temp) {
         if self.sending {
             return;
@@ -393,6 +397,10 @@ impl Hotline {
     }
 
     pub(super) fn confirm_attachments(&mut self, cx: &mut Context<Self>) {
+        self.send_attachments(schedule::Delivery::now(), cx);
+    }
+
+    pub(super) fn send_attachments(&mut self, delivery: schedule::Delivery, cx: &mut Context<Self>) {
         let Some(preview) = &self.attachments else { return };
         // Already on its way: a second press must not send it twice.
         if preview.sending {
@@ -412,8 +420,13 @@ impl Hotline {
         let batches = preview.batches(emoji_text(input.text(), input.custom_emoji()));
         let id = preview.id;
         // All requests go out now, in order; the answers say which to keep.
-        let pending: Vec<_> =
-            batches.into_iter().map(|(files, request)| (files, self.store.td.request(request))).collect();
+        let pending: Vec<_> = batches
+            .into_iter()
+            .map(|(files, mut request)| {
+                schedule::decorate(&mut request, delivery);
+                (files, self.store.td.request(request))
+            })
+            .collect();
         if let Some(preview) = &mut self.attachments {
             preview.sending = true;
             preview.temp.keep_sent(&preview.files);
@@ -430,7 +443,7 @@ impl Hotline {
                 }
             }
             let sent_any = failed.len() < total;
-            this.update(cx, |this, cx| this.attachments_sent(id, failed, sent_any, error, cx)).ok();
+            this.update(cx, |this, cx| this.attachments_sent(id, failed, sent_any, delivery.shows_in_history(), error, cx)).ok();
         })
         .detach();
     }
@@ -442,6 +455,7 @@ impl Hotline {
         id: u64,
         failed: Vec<Files>,
         sent_any: bool,
+        show_in_history: bool,
         error: Option<String>,
         cx: &mut Context<Self>,
     ) {
@@ -463,7 +477,7 @@ impl Hotline {
             self.reply_quote = None;
             self.composer.update(cx, |input, cx| input.clear(cx));
         }
-        if sent_any {
+        if sent_any && show_in_history {
             self.scroll_to_bottom(cx);
         }
         if let Some(error) = error {
@@ -666,6 +680,10 @@ impl Hotline {
                     .child(
                         div().w(px(108.)).child(
                             primary_button("send-files", if preview.sending { "Sending…" } else { "Send" }, preview.sending)
+                                .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_send_menu(schedule::Target::Files, cx);
+                                }))
                                 .on_click(cx.listener(|this, _, _, cx| this.confirm_attachments(cx))),
                         ),
                     ),
@@ -869,6 +887,13 @@ mod tests {
         assert_eq!(retry[0]["@type"], "sendMessageAlbum");
         assert_eq!(retry[0].pointer("/input_message_contents/0/caption"), Some(&caption));
         assert_eq!(retry[0]["reply_to"]["message_id"], 41);
+        let mut scheduled = retry[0].clone();
+        schedule::decorate(&mut scheduled, schedule::Delivery { silent: true, when: schedule::When::Online });
+        assert_eq!(scheduled["@type"], "sendMessageAlbum");
+        assert_eq!(scheduled["topic_id"]["forum_topic_id"], 7);
+        assert_eq!(scheduled["reply_to"]["message_id"], 41);
+        assert_eq!(scheduled["options"]["disable_notification"], true);
+        assert_eq!(scheduled["options"]["scheduling_state"]["@type"], "messageSchedulingStateSendWhenOnline");
         assert_eq!(paths(&retry[0]), ["a.jpg", "b.jpg"]);
 
         // Everything sent: nothing is left to send twice.

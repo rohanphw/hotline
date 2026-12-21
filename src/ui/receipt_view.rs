@@ -1,197 +1,123 @@
-//! Read receipts and reactions in the message info dialog.
+//! Receipt row inside the message context menu.
 
 use super::{
     Hotline,
-    convo::dialog_row,
-    receipts::{Read, Status},
+    native_menu::Item,
     widgets::{avatar, ic, icon},
 };
-use crate::{
-    store::{ReactionKind, Sender},
-    theme, util,
-};
+use crate::theme;
 use crate::theme::px;
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, div, prelude::*};
-
-fn timestamp(date: i64) -> String {
-    if date <= 0 {
-        return "Time unavailable".into();
-    }
-    format!("{} at {}", util::day_label(date), util::clock(date))
-}
-
-fn note(text: &'static str) -> Div {
-    div().flex_none().text_size(px(13.)).text_color(theme::TEXT_DIM).child(text)
-}
-
-fn section(title: &'static str) -> Div {
-    div().flex_none().mt(px(6.)).pt(px(12.)).border_t_1().border_color(theme::EDGE).font_weight(FontWeight::SEMIBOLD).child(title)
-}
-
-fn status(path: &'static str, label: &'static str, detail: impl Into<SharedString>) -> Div {
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .child(icon(path, 17., theme::LINK))
-        .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(label))
-        .child(div().text_size(px(13.)).text_color(theme::TEXT_DIM).child(detail.into()))
-}
+use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*};
 
 impl Hotline {
-    fn receipt_person(&self, sender: Sender, detail: String) -> Div {
-        let mut name = self.store.sender_name(sender);
-        if sender == Sender::User(self.store.me) {
-            name = "You".into();
-        } else if name.is_empty() {
-            name = "Name unavailable".into();
-        }
-        let (photo, accent) = self.store.sender_photo(sender);
-        div().flex_none().flex().items_center().gap(px(10.)).py(px(2.)).child(avatar(&self.store, photo, accent, &name, 34.)).child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(div().truncate().font_weight(FontWeight::MEDIUM).child(name))
-                .when(!detail.is_empty(), |row| row.child(div().text_size(px(12.)).text_color(theme::TEXT_DIM).child(detail))),
-        )
+    fn receipt_paths(&self, photos: &[i32]) -> Vec<String> {
+        photos.iter().filter_map(|id| self.store.file_path_if_ready(*id).map(|path| path.to_string())).collect()
     }
 
-    pub(super) fn render_receipts(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.receipts_open() {
-            return None;
-        }
-        let info = &self.receipts;
-        let message = self.store.find_message(info.id)?;
-        let chat = self.store.chats.get(&message.chat_id)?;
-        let mut body = div().id("receipt-list").max_h(px(280.)).overflow_y_scroll().flex().flex_col().gap(px(9.)).child(status(
-            if message.outgoing { ic::CHECK } else { ic::CLOCK },
-            if message.outgoing { "Sent" } else { "Date" },
-            timestamp(message.date),
-        ));
-
-        if chat.is_channel() || message.channel_post {
-            body = body
-                .when(message.views > 0, |body| body.child(status(ic::EYE, "Views", message.views.to_string())))
-                .child(note("Telegram doesn’t show who viewed a channel post."));
-        } else if message.outgoing && chat.is_group() {
-            let read = self.outbox_read(chat, message);
-            body = body.child(section(if !info.viewers.is_empty() {
-                "Read by"
-            } else if read {
-                "Read by at least one member"
-            } else {
-                "Read receipts"
-            }));
-            body = match info.viewer_status {
-                Status::Loading => body.child(note("Loading readers…")),
-                Status::Failed => body.child(note("Couldn’t load readers.")),
-                Status::Unavailable => body.child(note("Telegram doesn’t show readers for this message.")),
-                Status::Ready if info.viewers.is_empty() => {
-                    body.child(note(if read { "Names unavailable." } else { "No readers reported yet." }))
-                }
-                Status::Ready => {
-                    body.children(info.viewers.iter().map(|&(id, date)| self.receipt_person(Sender::User(id), timestamp(date))))
-                }
-            };
-        } else if let Some(user) = chat.user_id().filter(|&id| message.outgoing && id != self.store.me) {
-            let read = self.outbox_read(chat, message) || matches!(info.read, Read::At(_));
-            if read {
-                let detail = match info.read {
-                    Read::At(date) => timestamp(date),
-                    Read::Loading => "Loading time…".into(),
-                    Read::Hidden => "Time hidden".into(),
-                    Read::Failed => "Couldn’t load time".into(),
-                    Read::Unavailable | Read::Unread => "Time unavailable".into(),
-                };
-                body = body.child(section("Read by")).child(self.receipt_person(Sender::User(user), detail).child(icon(
-                    ic::CHECKS,
-                    18.,
-                    theme::LINK,
-                )));
-            } else {
-                body = body.child(note(match info.read {
-                    Read::Loading => "Checking read status…",
-                    Read::Failed => "Couldn’t load read status.",
-                    Read::Hidden => "Read time hidden.",
-                    _ => "No read receipt yet.",
-                }));
+    pub(super) fn receipt_item(&self, id: i64) -> Option<Item> {
+        let summary = self.receipt_summary(id)?;
+        let stack = self.receipt_paths(&summary.photos);
+        let rows = summary.lines.into_iter().map(|line| {
+            let mut row = Item::new("receipt", line.name, if line.photo.is_some() { "" } else { line.symbol }).subtitle(line.detail);
+            if let Some(photo) = line.photo.and_then(|file| self.store.file_path_if_ready(file)) {
+                row = row.photo(photo.to_string());
+            } else if let Some(emoji) = line.emoji {
+                row = row.emoji(emoji);
             }
+            row
+        }).collect::<Vec<_>>();
+        let mut rows = rows;
+        if summary.more {
+            rows.push(Item::new("receipt-more", "More reactions", "ellipsis.circle"));
         }
+        let mut item = Item::new("", summary.title, summary.symbol).submenu(rows);
+        if !stack.is_empty() {
+            item = item.stack(stack);
+        }
+        Some(item)
+    }
 
-        body = body.child(section("Reactions"));
-        if !message.reactions.is_empty() {
-            body = body.child(div().flex_none().flex().flex_wrap().gap(px(6.)).children(message.reactions.iter().map(|r| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .rounded_full()
-                    .bg(theme::IN_TINT)
-                    .px(px(9.))
-                    .py(px(3.))
-                    .child(self.reaction_art(&r.kind, 16., false))
-                    .child(r.count.to_string())
+    pub(super) fn receipt_disclosure(&self, id: i64, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let summary = self.receipt_summary(id)?;
+        let open = self.receipts.detail && self.receipts.id == id;
+        let paths = summary.photos.clone();
+        let mut row = div()
+            .id("receipt-menu")
+            .h(px(34.))
+            .px(px(10.))
+            .gap(px(8.))
+            .rounded(px(theme::RADIUS_MENU_ITEM))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::hexa(0xffffff, 0.08)))
+            .active(|s| s.bg(theme::hexa(0xffffff, 0.13)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.receipts.id == id {
+                    this.receipts.detail = !this.receipts.detail;
+                    cx.notify();
+                }
+            }));
+        let mark = summary.lines.iter().find_map(|line| line.emoji.clone());
+        if paths.is_empty() {
+            row = match mark {
+                Some(emoji) => row.child(div().w(px(16.)).child(emoji)),
+                None => row.child(icon(if summary.symbol == "checkmark.circle" { ic::CHECKS } else { ic::CHECK }, 16., theme::TEXT_DIM)),
+            };
+        } else {
+            let width = 16. + (paths.len().min(3).saturating_sub(1) as f32) * 10.;
+            row = row.child(div().w(px(width)).h(px(16.)).relative().children(paths.iter().take(3).enumerate().map(|(index, file)| {
+                avatar(&self.store, Some(*file), 0, "", 16.).absolute().left(px(index as f32 * 10.))
             })));
         }
-        let can_list = message.can_get_added_reactions;
-        if can_list {
-            body = body.children(info.reactions.iter().map(|(sender, kind, date)| {
-                self.receipt_person(*sender, timestamp(*date)).child(div().text_size(px(19.)).child(self.reaction_art(kind, 20., false)))
+        row = row.child(div().flex_1().truncate().child(summary.title.clone())).child(icon(
+            if open { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT },
+            12.,
+            theme::TEXT_DIM,
+        ));
+        let mut block = div().flex().flex_col().child(row);
+        if open {
+            block = block.children(summary.lines.iter().map(|line| {
+                let (photo, _) = match line.photo {
+                    Some(_) => (line.photo, 0),
+                    None => (None, 0),
+                };
+                div()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(avatar(&self.store, photo, 0, &line.name, 22.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(line.name.clone()))
+                            .when(!line.detail.is_empty(), |col| {
+                                col.child(div().truncate().text_size(px(11.)).text_color(theme::TEXT_DIM).child(line.detail.clone()))
+                            }),
+                    )
+                    .children(line.emoji.as_ref().map(|emoji| div().text_size(px(14.)).child(SharedString::from(emoji.clone()))))
             }));
-        }
-        let state = if can_list { info.reaction_status } else { Status::Unavailable };
-        match state {
-            Status::Loading => body = body.child(note("Loading reactions…")),
-            Status::Failed => body = body.child(note("Couldn’t load reactions.")),
-            _ => {}
-        }
-        if state != Status::Loading && (!can_list || info.reactions.is_empty()) {
-            let mut recent = message
-                .reactions
-                .iter()
-                .filter(|r| r.kind != ReactionKind::Paid)
-                .flat_map(|r| r.recent.iter().map(move |&sender| (sender, &r.kind)))
-                .peekable();
-            if recent.peek().is_some() {
-                body = body.child(note("Recent reactions")).children(recent.map(|(sender, kind)| {
-                    self.receipt_person(sender, String::new()).child(div().text_size(px(19.)).child(self.reaction_art(kind, 20., false)))
-                }));
-            } else if state != Status::Failed {
-                body = body.child(note(if message.reactions.is_empty() && (!can_list || info.reaction_total == 0) {
-                    "No reactions yet."
-                } else {
-                    "Telegram doesn’t show who reacted."
-                }));
+            if summary.more {
+                block = block.child(
+                    div()
+                        .id("receipt-more")
+                        .px(px(10.))
+                        .h(px(28.))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.))
+                        .text_color(theme::LINK)
+                        .cursor_pointer()
+                        .child("More reactions")
+                        .on_click(cx.listener(|this, _, _, cx| this.load_more_receipts(cx))),
+                );
             }
         }
-        if can_list && info.has_more && state != Status::Loading {
-            let label = if state == Status::Failed { "Try again" } else { "Show more reactions" };
-            body = body.child(
-                dialog_row("receipt-more", label, false).flex_none().on_click(cx.listener(|this, _, _, cx| this.load_more_receipts(cx))),
-            );
-        }
-
-        let card = div()
-            .w(px(388.))
-            .p(px(18.))
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child("Message Info"))
-                    .child(div().truncate().text_size(px(13.)).text_color(theme::TEXT_DIM).child(chat.title.clone())),
-            )
-            .child(body)
-            .when(message.outgoing && chat.user_id() != Some(self.store.me), |card| {
-                card.child(note("Telegram doesn’t report delivery to each device."))
-            })
-            .child(dialog_row("receipt-done", "Done", false).on_click(cx.listener(|this, _, _, cx| this.close_receipts(cx))));
-        Some(self.dialog("message-details", card, |this, _, cx| this.close_receipts(cx), cx))
+        Some(block.into_any_element())
     }
 }

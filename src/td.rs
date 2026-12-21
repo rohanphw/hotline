@@ -1,15 +1,16 @@
 //! Thin, zero-overhead bridge to TDLib's JSON interface (libtdjson).
 //!
-//! A dedicated thread blocks in `td_receive`, parses JSON off the UI thread and
-//! forwards updates over a channel. Requests carry an `@extra` id so responses
-//! can be routed back to the awaiting future.
+//! One process-wide thread blocks in `td_receive` (it must not run twice) and
+//! parses JSON off the UI thread. Each object carries `@client_id`; that routes
+//! it to the matching client's pending map and update channel. Requests carry
+//! an `@extra` id, unique per client, so responses return to the awaiting future.
 
 use std::{
     collections::HashMap,
     ffi::{CStr, CString, c_char, c_double, c_int},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, Once, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -18,9 +19,13 @@ use serde_json::{Value, json};
 
 unsafe extern "C" {
     fn td_create_client_id() -> c_int;
-    fn td_send(client_id: c_int, request: *const c_char);
     fn td_receive(timeout: c_double) -> *const c_char;
     fn td_execute(request: *const c_char) -> *const c_char;
+}
+
+#[cfg(not(test))]
+unsafe extern "C" {
+    fn td_send(client_id: c_int, request: *const c_char);
 }
 
 #[derive(Debug, Clone)]
@@ -62,8 +67,22 @@ pub fn humanize_error(message: &str) -> String {
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
 
-/// The live TDLib client, so the quit hook can close it without a handle.
-static ACTIVE_CLIENT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+struct Route {
+    pending: Pending,
+    updates_tx: async_channel::Sender<Value>,
+    /// Set while the pending lock is held so `request` cannot insert after cancel.
+    retired: Arc<AtomicBool>,
+    /// `close` already sent because the update receiver was dropped.
+    close_sent: AtomicBool,
+}
+
+/// Live TDLib clients. `td_receive` is process-wide, so one thread demuxes by `@client_id`.
+fn routes() -> &'static Mutex<HashMap<c_int, Route>> {
+    static ROUTES: OnceLock<Mutex<HashMap<c_int, Route>>> = OnceLock::new();
+    ROUTES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static RECEIVER: Once = Once::new();
 static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -79,9 +98,15 @@ pub fn shutdown() -> ! {
     while crate::update::INSTALLING.load(Ordering::SeqCst) && std::time::Instant::now() < patience {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    let client_id = ACTIVE_CLIENT.load(Ordering::SeqCst);
-    if client_id != 0 && !QUITTING.swap(true, Ordering::SeqCst) {
-        send_raw(client_id, &json!({"@type": "close"}));
+    if !QUITTING.swap(true, Ordering::SeqCst) {
+        let ids: Vec<c_int> = routes().lock().unwrap().keys().copied().collect();
+        if ids.is_empty() {
+            CLOSED.store(true, Ordering::SeqCst);
+        } else {
+            for client_id in ids {
+                send_raw(client_id, &json!({"@type": "close"}));
+            }
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
         while !CLOSED.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -100,6 +125,7 @@ pub struct Td {
     next_id: AtomicU64,
     pending: Pending,
     updates_tx: async_channel::Sender<Value>,
+    retired: Arc<AtomicBool>,
 }
 
 impl Td {
@@ -107,22 +133,7 @@ impl Td {
     pub fn start() -> (Arc<Td>, async_channel::Receiver<Value>) {
         execute(&json!({"@type": "setLogVerbosityLevel", "new_verbosity_level": 1}));
         let client_id = unsafe { td_create_client_id() };
-        ACTIVE_CLIENT.store(client_id, Ordering::SeqCst);
-        let (updates_tx, updates_rx) = async_channel::unbounded();
-        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
-
-        let td = Arc::new(Td {
-            backend: Backend::Tdlib { client_id },
-            next_id: AtomicU64::new(1),
-            pending: pending.clone(),
-            updates_tx: updates_tx.clone(),
-        });
-
-        std::thread::Builder::new()
-            .name("tdlib-receive".into())
-            .spawn(move || receive_loop(pending, updates_tx))
-            .expect("failed to spawn TDLib receive thread");
-
+        let (td, updates_rx) = register_client(client_id);
         // TDLib does nothing until it receives its first request.
         td.send(json!({"@type": "getOption", "name": "version"}));
         (td, updates_rx)
@@ -140,6 +151,7 @@ impl Td {
             next_id: AtomicU64::new(1),
             pending: Arc::new(Mutex::new(HashMap::new())),
             updates_tx: updates_tx.clone(),
+            retired: Arc::new(AtomicBool::new(false)),
         });
 
         // A little life: someone types, then a message arrives.
@@ -188,7 +200,13 @@ impl Td {
     /// Fire-and-forget request. Errors are logged by the receive loop.
     pub fn send(&self, request: Value) {
         match &self.backend {
-            Backend::Tdlib { client_id } => send_raw(*client_id, &request),
+            Backend::Tdlib { client_id } => {
+                // Hold the pending lock so this cannot pass a retire that is clearing waiters.
+                let _pending = self.pending.lock().unwrap();
+                if !self.retired.load(Ordering::SeqCst) {
+                    send_raw(*client_id, &request);
+                }
+            }
             Backend::Demo(demo) => {
                 self.demo_handle(demo, &request);
             }
@@ -226,10 +244,14 @@ impl Td {
         let (tx, rx) = oneshot::channel();
         match &self.backend {
             Backend::Tdlib { client_id } => {
-                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-                request["@extra"] = json!(id);
-                self.pending.lock().unwrap().insert(id, tx);
-                send_raw(*client_id, &request);
+                // Same lock as `retire`, so a closed client cannot accept a new waiter.
+                let mut pending = self.pending.lock().unwrap();
+                if !self.retired.load(Ordering::SeqCst) {
+                    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                    request["@extra"] = json!(id);
+                    pending.insert(id, tx);
+                    send_raw(*client_id, &request);
+                }
             }
             Backend::Demo(demo) => {
                 let _ = tx.send(self.demo_handle(demo, &request));
@@ -252,12 +274,27 @@ impl Td {
     }
 }
 
+#[cfg(test)]
+static SENT: Mutex<Vec<(c_int, String)>> = Mutex::new(Vec::new());
+
 fn send_raw(client_id: c_int, request: &Value) {
-    // serde_json never emits interior NULs (they're escaped as \u0000).
-    let Ok(text) = CString::new(request.to_string()) else {
+    #[cfg(test)]
+    {
+        // Unit tests must not enter TDLib. Record the call instead.
+        SENT.lock().unwrap().push((
+            client_id,
+            request["@type"].as_str().unwrap_or("").to_string(),
+        ));
         return;
-    };
-    unsafe { td_send(client_id, text.as_ptr()) };
+    }
+    // serde_json never emits interior NULs (they're escaped as \u0000).
+    #[cfg(not(test))]
+    {
+        let Ok(text) = CString::new(request.to_string()) else {
+            return;
+        };
+        unsafe { td_send(client_id, text.as_ptr()) };
+    }
 }
 
 /// Synchronous TDLib call for the handful of methods that support it.
@@ -271,7 +308,40 @@ pub fn execute(request: &Value) -> Option<Value> {
     serde_json::from_slice(bytes).ok()
 }
 
-fn receive_loop(pending: Pending, updates_tx: async_channel::Sender<Value>) {
+fn register_client(client_id: c_int) -> (Arc<Td>, async_channel::Receiver<Value>) {
+    ensure_receiver();
+    let (updates_tx, updates_rx) = async_channel::unbounded();
+    let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+    let retired = Arc::new(AtomicBool::new(false));
+    routes().lock().unwrap().insert(
+        client_id,
+        Route {
+            pending: pending.clone(),
+            updates_tx: updates_tx.clone(),
+            retired: retired.clone(),
+            close_sent: AtomicBool::new(false),
+        },
+    );
+    let td = Arc::new(Td {
+        backend: Backend::Tdlib { client_id },
+        next_id: AtomicU64::new(1),
+        pending,
+        updates_tx,
+        retired,
+    });
+    (td, updates_rx)
+}
+
+fn ensure_receiver() {
+    RECEIVER.call_once(|| {
+        std::thread::Builder::new()
+            .name("tdlib-receive".into())
+            .spawn(receive_loop)
+            .expect("failed to spawn TDLib receive thread");
+    });
+}
+
+fn receive_loop() {
     loop {
         let ptr = unsafe { td_receive(10.0) };
         if ptr.is_null() {
@@ -279,44 +349,86 @@ fn receive_loop(pending: Pending, updates_tx: async_channel::Sender<Value>) {
         }
         // The pointer is valid until the next td_receive call on this thread.
         let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes();
-        let Ok(mut value) = serde_json::from_slice::<Value>(bytes) else {
+        let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
             continue;
         };
+        dispatch(value);
+    }
+}
 
-        if let Some(extra) = value.get("@extra").and_then(Value::as_u64) {
-            if let Some(tx) = pending.lock().unwrap().remove(&extra) {
-                if let Some(object) = value.as_object_mut() {
-                    object.remove("@extra");
-                }
-                let _ = tx.send(value);
-            }
-            continue;
-        }
+/// Route one `td_receive` object to the client named by `@client_id`.
+fn dispatch(mut value: Value) {
+    let Some(client_id) = value.get("@client_id").and_then(Value::as_i64).and_then(|id| c_int::try_from(id).ok())
+    else {
+        return;
+    };
+    let (pending, updates_tx) = {
+        let routes = routes().lock().unwrap();
+        let Some(route) = routes.get(&client_id) else {
+            return;
+        };
+        (route.pending.clone(), route.updates_tx.clone())
+    };
 
-        match value["@type"].as_str() {
-            // Responses to fire-and-forget requests.
-            Some("ok") | Some("optionValueString") | Some("optionValueEmpty") => {}
-            Some("error") => {
-                eprintln!(
-                    "tdlib error {}: {}",
-                    value["code"],
-                    value["message"].as_str().unwrap_or("")
-                );
+    if let Some(extra) = value.get("@extra").and_then(Value::as_u64) {
+        if let Some(tx) = pending.lock().unwrap().remove(&extra) {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("@extra");
             }
-            Some(kind) if kind.starts_with("update") => {
-                let closed = kind == "updateAuthorizationState"
-                    && value["authorization_state"]["@type"] == "authorizationStateClosed";
-                if closed && QUITTING.load(Ordering::SeqCst) {
-                    // The app is quitting: stop touching TDLib and let `shutdown` finish.
-                    CLOSED.store(true, Ordering::SeqCst);
-                    return;
-                }
-                if updates_tx.send_blocking(value).is_err() || closed {
-                    return;
-                }
-            }
-            _ => {}
+            let _ = tx.send(value);
         }
+        return;
+    }
+
+    match value["@type"].as_str() {
+        // Responses to fire-and-forget requests.
+        Some("ok") | Some("optionValueString") | Some("optionValueEmpty") => {}
+        Some("error") => {
+            eprintln!(
+                "tdlib error {}: {}",
+                value["code"],
+                value["message"].as_str().unwrap_or("")
+            );
+        }
+        Some(kind) if kind.starts_with("update") => {
+            let closed = kind == "updateAuthorizationState"
+                && value["authorization_state"]["@type"] == "authorizationStateClosed";
+            if closed {
+                if !QUITTING.load(Ordering::SeqCst) {
+                    let _ = updates_tx.send_blocking(value);
+                }
+                // Logout removes only this client. The receive thread stays up.
+                retire(client_id);
+                return;
+            }
+            if updates_tx.send_blocking(value).is_err() && mark_close_sent(client_id) {
+                // Receiver is gone but TDLib may still be open. Keep the route so
+                // shutdown can wait for authorizationStateClosed.
+                send_raw(client_id, &json!({"@type": "close"}));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// First dropped receiver asks TDLib to close. Later updates must not send again.
+fn mark_close_sent(client_id: c_int) -> bool {
+    let routes = routes().lock().unwrap();
+    match routes.get(&client_id) {
+        Some(route) => !route.close_sent.swap(true, Ordering::SeqCst),
+        None => false,
+    }
+}
+
+fn retire(client_id: c_int) {
+    let mut routes = routes().lock().unwrap();
+    if let Some(route) = routes.remove(&client_id) {
+        let mut pending = route.pending.lock().unwrap();
+        route.retired.store(true, Ordering::SeqCst);
+        pending.clear();
+    }
+    if QUITTING.load(Ordering::SeqCst) && routes.is_empty() {
+        CLOSED.store(true, Ordering::SeqCst);
     }
 }
 
@@ -373,7 +485,170 @@ pub fn format_phone(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_phone;
+    use std::sync::{Mutex, atomic::Ordering};
+
+    use futures::channel::oneshot;
+    use serde_json::json;
+
+    use super::{Pending, format_phone};
+
+    fn isolation() -> std::sync::MutexGuard<'static, ()> {
+        static GATE: Mutex<()> = Mutex::new(());
+        let guard = GATE.lock().unwrap();
+        super::routes().lock().unwrap().clear();
+        super::QUITTING.store(false, Ordering::SeqCst);
+        super::CLOSED.store(false, Ordering::SeqCst);
+        super::SENT.lock().unwrap().clear();
+        guard
+    }
+
+    fn push_route(
+        client_id: i32,
+    ) -> (Pending, async_channel::Receiver<serde_json::Value>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let (updates_tx, updates_rx) = async_channel::unbounded();
+        let pending: Pending = std::sync::Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let retired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        super::routes().lock().unwrap().insert(
+            client_id,
+            super::Route {
+                pending: pending.clone(),
+                updates_tx,
+                retired: retired.clone(),
+                close_sent: std::sync::atomic::AtomicBool::new(false),
+            },
+        );
+        (pending, updates_rx, retired)
+    }
+
+    fn await_one(pending: &Pending, extra: u64) -> oneshot::Receiver<serde_json::Value> {
+        let (tx, rx) = oneshot::channel();
+        pending.lock().unwrap().insert(extra, tx);
+        rx
+    }
+
+    #[test]
+    fn same_extra_stays_on_its_own_client() {
+        let _guard = isolation();
+        let (pending_a, updates_a, _) = push_route(1);
+        let (pending_b, updates_b, _) = push_route(2);
+        let mut wait_a = await_one(&pending_a, 7);
+        let mut wait_b = await_one(&pending_b, 7);
+
+        super::dispatch(json!({"@type": "user", "@client_id": 2, "@extra": 7, "id": 2}));
+        super::dispatch(json!({"@type": "user", "@client_id": 1, "@extra": 7, "id": 1}));
+        super::dispatch(json!({"@type": "updateNewMessage", "@client_id": 1, "message": {"id": 11}}));
+        super::dispatch(json!({"@type": "updateNewMessage", "@client_id": 2, "message": {"id": 22}}));
+
+        let response_b = wait_b.try_recv().unwrap().unwrap();
+        let response_a = wait_a.try_recv().unwrap().unwrap();
+        assert_eq!(response_b["id"], 2);
+        assert_eq!(response_a["id"], 1);
+        assert!(response_a.get("@extra").is_none());
+        assert_eq!(updates_a.try_recv().unwrap()["message"]["id"], 11);
+        assert_eq!(updates_b.try_recv().unwrap()["message"]["id"], 22);
+        assert!(updates_a.try_recv().is_err());
+        assert!(updates_b.try_recv().is_err());
+    }
+
+    #[test]
+    fn closing_one_client_leaves_the_other_running() {
+        let _guard = isolation();
+        let (pending_a, updates_a, _) = push_route(1);
+        let (pending_b, updates_b, _) = push_route(2);
+        let mut wait_a = await_one(&pending_a, 5);
+        let mut wait_b = await_one(&pending_b, 5);
+
+        super::dispatch(json!({
+            "@type": "updateAuthorizationState",
+            "@client_id": 1,
+            "authorization_state": {"@type": "authorizationStateClosed"}
+        }));
+        assert!(updates_a.try_recv().unwrap()["authorization_state"]["@type"] == "authorizationStateClosed");
+        assert!(!super::CLOSED.load(Ordering::SeqCst));
+        assert!(!super::routes().lock().unwrap().contains_key(&1));
+
+        // A late reply for the closed client must not satisfy the other client's same @extra.
+        super::dispatch(json!({"@type": "user", "@client_id": 1, "@extra": 5, "id": 1}));
+        super::dispatch(json!({"@type": "updateNewMessage", "@client_id": 1, "message": {"id": 11}}));
+        super::dispatch(json!({"@type": "user", "@client_id": 2, "@extra": 5, "id": 2}));
+        super::dispatch(json!({"@type": "updateNewMessage", "@client_id": 2, "message": {"id": 22}}));
+
+        assert!(wait_a.try_recv().is_err());
+        assert_eq!(wait_b.try_recv().unwrap().unwrap()["id"], 2);
+        assert!(updates_a.try_recv().is_err());
+        assert_eq!(updates_b.try_recv().unwrap()["message"]["id"], 22);
+
+        // A new client can start after the previous one logged out.
+        let (_pending_c, updates_c, _) = push_route(3);
+        super::dispatch(json!({"@type": "updateNewMessage", "@client_id": 3, "message": {"id": 33}}));
+        assert_eq!(updates_c.try_recv().unwrap()["message"]["id"], 33);
+        assert!(updates_b.try_recv().is_err());
+    }
+
+    #[test]
+    fn quit_closes_every_client_before_the_process_is_done() {
+        let _guard = isolation();
+        let (_pending_a, _updates_a, _) = push_route(1);
+        let (_pending_b, _updates_b, _) = push_route(2);
+        super::QUITTING.store(true, Ordering::SeqCst);
+
+        super::dispatch(json!({
+            "@type": "updateAuthorizationState",
+            "@client_id": 1,
+            "authorization_state": {"@type": "authorizationStateClosed"}
+        }));
+        assert!(!super::CLOSED.load(Ordering::SeqCst));
+        assert!(super::routes().lock().unwrap().contains_key(&2));
+
+        super::dispatch(json!({
+            "@type": "updateAuthorizationState",
+            "@client_id": 2,
+            "authorization_state": {"@type": "authorizationStateClosed"}
+        }));
+        assert!(super::CLOSED.load(Ordering::SeqCst));
+        assert!(super::routes().lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn retire_cancels_waiters_and_a_dropped_receiver_keeps_the_route() {
+        let _guard = isolation();
+        let (pending, updates, retired) = push_route(8);
+        let mut waiting = await_one(&pending, 4);
+        drop(updates);
+
+        super::dispatch(json!({"@type": "updateNewMessage", "@client_id": 8, "message": {"id": 1}}));
+        super::dispatch(json!({"@type": "updateNewMessage", "@client_id": 8, "message": {"id": 2}}));
+        assert_eq!(super::SENT.lock().unwrap().as_slice(), &[(8, "close".to_string())]);
+        assert!(super::routes().lock().unwrap().contains_key(&8));
+        assert!(!retired.load(Ordering::SeqCst));
+        assert!(waiting.try_recv().unwrap().is_none());
+
+        super::dispatch(json!({
+            "@type": "updateAuthorizationState",
+            "@client_id": 8,
+            "authorization_state": {"@type": "authorizationStateClosed"}
+        }));
+        assert!(waiting.try_recv().is_err());
+        assert!(retired.load(Ordering::SeqCst));
+        assert!(!super::routes().lock().unwrap().contains_key(&8));
+
+        let (updates_tx, _updates_rx) = async_channel::unbounded();
+        let td = super::Td {
+            backend: super::Backend::Tdlib { client_id: 8 },
+            next_id: std::sync::atomic::AtomicU64::new(1),
+            pending,
+            updates_tx,
+            retired,
+        };
+        td.send(json!({"@type": "getOption", "name": "version"}));
+        let mut request = std::pin::pin!(td.request(json!({"@type": "getMe"})));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let polled = request.as_mut().poll(&mut cx);
+        assert!(matches!(polled, std::task::Poll::Ready(Err(error)) if error.message == "Telegram connection closed"));
+        assert!(td.pending.lock().unwrap().is_empty());
+        assert_eq!(super::SENT.lock().unwrap().as_slice(), &[(8, "close".to_string())]);
+    }
+
 
     #[test]
     fn formats_phone_numbers_by_country() {
