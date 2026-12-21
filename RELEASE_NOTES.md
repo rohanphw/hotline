@@ -42,6 +42,10 @@
 
 ## Fixed
 
+- The reaction picker follows Telegram’s choices for each message. Expand
+  the row to see more reactions, including available custom emoji stickers.
+  Adding and removing a custom reaction preserves its Telegram ID.
+
 - Forwarding keeps recipient rows spaced apart as the list scrolls.
   Screen sharing and story creation keep controls visible in small windows.
 - Bot menus and reply keyboards use compact icons beside the paperclip.

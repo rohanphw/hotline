@@ -624,11 +624,27 @@ pub struct Reply {
     pub origin: SharedString,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ReactionKind {
+    Emoji(SharedString),
+    Custom(i64),
+    Paid,
+}
+
+impl ReactionKind {
+    pub fn parse(v: &Value) -> Option<Self> {
+        match st(&v["@type"]) {
+            "reactionTypeEmoji" if !st(&v["emoji"]).is_empty() => Some(Self::Emoji(st(&v["emoji"]).to_owned().into())),
+            "reactionTypeCustomEmoji" if int(&v["custom_emoji_id"]) != 0 => Some(Self::Custom(int(&v["custom_emoji_id"]))),
+            "reactionTypePaid" => Some(Self::Paid),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Reaction {
-    /// Custom emoji id (Premium reactions), or 0 for a standard emoji.
-    pub custom: i64,
-    pub emoji: SharedString,
+    pub kind: ReactionKind,
     pub count: i32,
     pub chosen: bool,
 }
@@ -1068,11 +1084,11 @@ impl Store {
 
     fn want_custom_emoji(&mut self, reactions: &[Reaction]) {
         for reaction in reactions {
-            self.want_emoji_id(reaction.custom);
+            if let ReactionKind::Custom(id) = reaction.kind { self.want_emoji_id(id); }
         }
     }
 
-    fn want_emoji_id(&mut self, id: i64) {
+    pub fn want_emoji_id(&mut self, id: i64) {
         if id != 0 && self.requested_custom_emoji.insert(id) {
             self.wanted_custom_emoji.push(id);
         }
@@ -2880,14 +2896,9 @@ fn parse_interaction(v: &Value) -> (i32, Vec<Reaction>, Option<i32>) {
         .into_iter()
         .flatten()
         .filter_map(|r| {
-            let (emoji, custom) = match st(&r["type"]["@type"]) {
-                "reactionTypeEmoji" => (st(&r["type"]["emoji"]).to_string(), 0),
-                "reactionTypePaid" => ("⭐".to_string(), 0),
-                // Custom emoji: artwork is fetched separately; this is the stand-in.
-                _ => ("✨".to_string(), int(&r["type"]["custom_emoji_id"])),
-            };
+            let kind = ReactionKind::parse(&r["type"])?;
             let count = int(&r["total_count"]) as i32;
-            (count > 0).then(|| Reaction { custom, emoji: emoji.into(), count, chosen: boolean(&r["is_chosen"]) })
+            (count > 0).then(|| Reaction { kind, count, chosen: boolean(&r["is_chosen"]) })
         })
         .collect();
     let replies = present(&v["reply_info"]).then(|| int(&v["reply_info"]["reply_count"]) as i32);

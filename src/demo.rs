@@ -751,10 +751,17 @@ impl Demo {
                 }
                 (ok, updates)
             }
-            "addMessageReaction" => {
+            "getMessageAvailableReactions" => {
+                let top = ["👍", "❤", "🔥", "👏", "🎉", "😁", "🤔"].map(|emoji|
+                    json!({"@type": "availableReaction", "type": {"@type": "reactionTypeEmoji", "emoji": emoji}}));
+                (json!({"@type": "availableReactions", "top_reactions": top, "allow_custom_emoji": true}), vec![])
+            }
+            "addMessageReaction" | "removeMessageReaction" => {
                 let message_id = request["message_id"].as_i64().unwrap_or(0);
-                let info = json!({"view_count": 0, "reactions": {"reactions": [
-                    {"type": request["reaction_type"], "total_count": 1, "is_chosen": true}]}});
+                let reactions = if request["@type"] == "addMessageReaction" {
+                    vec![json!({"type": request["reaction_type"], "total_count": 1, "is_chosen": true})]
+                } else { Vec::new() };
+                let info = json!({"view_count": 0, "reactions": {"reactions": reactions}});
                 (ok, vec![json!({"@type": "updateMessageInteractionInfo", "chat_id": chat_id, "message_id": message_id, "interaction_info": info})])
             }
             // -- settings ---------------------------------------------------

@@ -192,7 +192,7 @@ pub(super) fn effect_options(id: i64) -> Value {
 
 fn emoji_request(chat_id: i64, query: &str) -> Value {
     json!({"@type": "getStickers", "sticker_type": {"@type": "stickerTypeCustomEmoji"},
-        "query": if query.is_empty() { "✨" } else { query }, "limit": 60, "chat_id": chat_id})
+        "query": query, "limit": 60, "chat_id": chat_id})
 }
 
 pub struct State {
@@ -422,7 +422,7 @@ impl Hotline {
             Tab::Stickers | Tab::Emoji => {
                 self.picker.searching = true;
                 let request = if self.picker.tab == Tab::Emoji {
-                    emoji_request(chat_id, &query)
+                    emoji_request(chat_id, if query.is_empty() { "✨" } else { &query })
                 } else {
                     json!({
                         "@type": "getStickers", "sticker_type": {"@type": "stickerTypeRegular"},
@@ -502,8 +502,31 @@ impl Hotline {
         self.scroll_to_bottom(cx);
     }
 
-    fn premium(&self) -> bool {
+    pub(super) fn premium(&self) -> bool {
         self.store.users.get(&self.store.me).is_some_and(|user| user.premium)
+    }
+
+    pub(super) fn reaction_stickers(&mut self, chat_id: i64, message_id: i64, cx: &mut Context<Self>) {
+        let Some(open) = self.store.open.as_ref() else { return };
+        if open.chat_id != chat_id || !(self.demo || self.premium()) {
+            return;
+        }
+        let (td, epoch) = (self.store.td.clone(), open.epoch);
+        self.picker_request(emoji_request(chat_id, ""), cx, move |this, result, cx| {
+            let Ok(found) = result else { return };
+            if !std::sync::Arc::ptr_eq(&td, &this.store.td) || !this.store.window_is(chat_id, epoch) {
+                return;
+            }
+            this.store.note_custom_emoji(&found);
+            let ids = found["stickers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|s| int(&s["full_type"]["custom_emoji_id"]))
+                .filter(|&id| id != 0)
+                .collect();
+            this.add_reaction_stickers(chat_id, message_id, ids, cx);
+        });
     }
 
     fn effect_hint(&self, cx: &Context<Self>) -> Option<&'static str> {

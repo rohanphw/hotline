@@ -20,7 +20,6 @@ const MEDIA_MAX_W: f32 = 320.;
 const MEDIA_MAX_H: f32 = 380.;
 /// Width of the image in a link preview card.
 const PREVIEW_W: f32 = 300.;
-const QUICK_REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "🔥", "😮", "😢"];
 
 thread_local! {
     /// The open chat and its newest message as of the last render, to tell a
@@ -1194,7 +1193,10 @@ impl Hotline {
         let reactions = (!message.reactions.is_empty()).then(|| {
             div().flex().flex_wrap().gap(px(4.)).px(px(if bare { 0. } else { 10. })).pb(px(8.)).children(
                 message.reactions.iter().enumerate().map(|(ix, reaction)| {
-                    let emoji = reaction.emoji.clone();
+                    let kind = reaction.kind.clone();
+                    let chat_id = message.chat_id;
+                    let interactive = kind != crate::store::ReactionKind::Paid
+                        && self.secret_allows(chat.kind, super::secret::Feature::React);
                     div()
                         .id(ElementId::NamedInteger(format!("reaction-{ix}").into(), id as u64))
                         .h(px(26.))
@@ -1203,21 +1205,16 @@ impl Hotline {
                         .rounded_full()
                         .flex()
                         .items_center()
-                        .cursor_pointer()
                         .text_size(px(13.))
-                        .hover(|s| s.opacity(0.85))
-                        .active(|s| s.opacity(0.65))
+                        .when(interactive, |chip| chip.cursor_pointer().hover(|s| s.opacity(0.85)).active(|s| s.opacity(0.65)))
                         .map(|chip| match (reaction.chosen, outgoing || bare) {
                             (true, true) => chip.bg(theme::hex(0xffffff)).text_color(theme::BUBBLE_OUT),
                             (true, false) => chip.bg(theme::ACCENT).text_color(theme::hex(0xffffff)),
                             (false, _) => chip.bg(if bare { theme::BUBBLE_IN } else { tint }),
                         })
-                        .map(|chip| match store.custom_emoji_path(reaction.custom) {
-                            Some(path) => chip.child(img(PathBuf::from(path.as_ref())).size(px(18.)).object_fit(ObjectFit::Contain)),
-                            None => chip.child(reaction.emoji.clone()),
-                        })
+                        .child(self.reaction_art(&kind, 18., false))
                         .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(12.)).child(SharedString::from(util::compact_count(reaction.count))))
-                        .on_click(cx.listener(move |this, _, _, cx| this.react(id, emoji.clone(), cx)))
+                        .when(interactive, |chip| chip.on_click(cx.listener(move |this, _, _, cx| this.tap_reaction(chat_id, id, kind.clone(), cx))))
                 }),
             )
         });
@@ -1278,6 +1275,7 @@ impl Hotline {
                     this.menu = Some(Menu { position: event.position, target: MenuTarget::Message(id) });
                     // Ask what this message allows; the menu refines itself.
                     this.fetch_props(id, cx);
+                    this.load_reactions(id, cx);
                     cx.notify();
                 }),
             )
@@ -1537,27 +1535,8 @@ impl Hotline {
                 let can_delete = props.delete_all || props.delete_self;
                 let can_reply = self.bottom_bar(chat) == convo::BottomBar::Composer;
                 let pinned = message.pinned;
-                let can_react = self.secret_allows(chat.kind, super::secret::Feature::React);
-
                 panel = panel
-                    .when(can_react, |p| p.child(div().flex().justify_between().px(px(2.)).pb(px(4.)).children(QUICK_REACTIONS.iter().enumerate().map(|(ix, emoji)| {
-                        let emoji: SharedString = (*emoji).into();
-                        div()
-                            .id(("quick-reaction", ix))
-                            .map(crate::ui::widgets::tab_button)
-                            .size(px(33.))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(19.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme::hexa(0xffffff, 0.1)))
-                            .active(|s| s.bg(theme::hexa(0xffffff, 0.16)).opacity(0.8))
-                            .child(emoji.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| this.react(id, emoji.clone(), cx)))
-                    }))))
-                    .when(can_react, |p| p.child(div().h(px(1.)).mx(px(4.)).my(px(4.)).bg(theme::hexa(0xffffff, 0.07))))
+                    .children(self.reaction_menu(chat_id, id, cx))
                     .when(message.can_resend, |p| p.child(menu_item("resend", ic::SEND, "Resend", false).on_click(cx.listener(move |this, _, _, cx| this.resend_message(chat_id, id, cx)))))
                     .when(can_reply, |p| p.child(menu_item("reply", ic::REPLY, "Reply", false).on_click(cx.listener(move |this, _, window, cx| this.start_reply(id, window, cx)))))
                     .when(can_copy, |p| p.child(menu_item("copy", ic::COPY, "Copy Text", false).on_click(cx.listener(move |this, _, _, cx| this.copy_message(id, cx)))))

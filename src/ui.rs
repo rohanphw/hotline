@@ -15,6 +15,7 @@ pub mod lifecycle;
 mod manage;
 mod motion;
 mod player;
+mod reactions;
 mod recorder;
 mod picker;
 mod keyboard;
@@ -352,6 +353,7 @@ pub struct Hotline {
     notice: Option<SharedString>,
     notice_seq: u64,
     menu: Option<Menu>,
+    reactions: reactions::Choices,
     viewer: Option<SharedString>,
     drop_hover: bool,
     attachments: Option<attachments::Preview>,
@@ -545,6 +547,7 @@ impl Hotline {
             notice: None,
             notice_seq: 0,
             menu: None,
+            reactions: reactions::Choices::default(),
             viewer: None,
             drop_hover: false,
             attachments: None,
@@ -1495,26 +1498,6 @@ impl Hotline {
             }),
             cx,
         );
-        cx.notify();
-    }
-
-    fn react(&mut self, message_id: i64, emoji: SharedString, cx: &mut Context<Self>) {
-        self.menu = None;
-        let Some(chat_id) = self.store.open.as_ref().map(|o| o.chat_id) else { return };
-        let chosen = self
-            .store
-            .find_message(message_id)
-            .is_some_and(|m| m.reactions.iter().any(|r| r.chosen && r.emoji == emoji));
-        let kind = if chosen { "removeMessageReaction" } else { "addMessageReaction" };
-        let mut request = json!({
-            "@type": kind, "chat_id": chat_id, "message_id": message_id,
-            "reaction_type": {"@type": "reactionTypeEmoji", "emoji": emoji.to_string()},
-        });
-        if !chosen {
-            request["is_big"] = json!(false);
-            request["update_recent_reactions"] = json!(true);
-        }
-        self.request_logged(request, cx);
         cx.notify();
     }
 
