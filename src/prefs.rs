@@ -16,6 +16,7 @@ pub struct Prefs {
     pub dock_bounce: bool,
     /// Turn off interface animations.
     pub reduce_motion: bool,
+    pub twelve_hour: bool,
     /// Animated stickers loop a few times (off: they play once).
     pub loop_stickers: bool,
     /// Play the ringtone and other call sounds.
@@ -24,7 +25,7 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { auto_update: true, banners: true, dock_badge: true, dock_bounce: true, reduce_motion: false, call_sounds: true, loop_stickers: true }
+        Prefs { auto_update: true, banners: true, dock_badge: true, dock_bounce: true, reduce_motion: false, twelve_hour: false, call_sounds: true, loop_stickers: true }
     }
 }
 
@@ -44,6 +45,7 @@ impl Prefs {
             banners: flag("banners", defaults.banners),
             dock_badge: flag("dock_badge", defaults.dock_badge),
             dock_bounce: flag("dock_bounce", defaults.dock_bounce),
+            twelve_hour: flag("twelve_hour", defaults.twelve_hour),
             reduce_motion: flag("reduce_motion", defaults.reduce_motion),
             loop_stickers: flag("loop_stickers", defaults.loop_stickers),
             call_sounds: flag("call_sounds", defaults.call_sounds),
@@ -56,6 +58,7 @@ impl Prefs {
             "banners": self.banners,
             "dock_badge": self.dock_badge,
             "dock_bounce": self.dock_bounce,
+            "twelve_hour": self.twelve_hour,
             "reduce_motion": self.reduce_motion,
             "loop_stickers": self.loop_stickers,
             "call_sounds": self.call_sounds,

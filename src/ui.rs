@@ -639,6 +639,7 @@ impl Hotline {
 
         let prefs = Prefs::load();
         motion::set_reduced(prefs.reduce_motion);
+        util::set_twelve_hour(prefs.twelve_hour);
         motion::set_window_active(window.is_window_active());
         stickers::set_loop(prefs.loop_stickers);
         stickers::install(cx);

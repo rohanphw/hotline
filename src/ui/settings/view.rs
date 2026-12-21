@@ -203,6 +203,7 @@ fn toggle_key(toggle: Toggle) -> usize {
     match toggle {
         Toggle::AutoUpdate => 0,
         Toggle::ReduceMotion => 1,
+        Toggle::TwelveHour => 7,
         Toggle::Banners => 2,
         Toggle::DockBadge => 3,
         Toggle::DockBounce => 4,
@@ -618,6 +619,12 @@ impl Hotline {
             section(
                 Some("Appearance"),
                 vec![
+                    self.toggle_row(
+                        "Use 12-hour time",
+                        Some("Show 6:15 PM instead of 18:15"),
+                        Toggle::TwelveHour,
+                        cx,
+                    ),
                     self.toggle_row(
                         "Reduce motion",
                         Some("Turn off interface animations"),
