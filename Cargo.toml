@@ -21,10 +21,10 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 libc = "0.2.192"
 log = "0.4.35"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSDockTile", "NSResponder"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSDockTile", "NSImage", "NSResponder"] }
 objc2-core-foundation = { version = "0.3", default-features = false }
 objc2-core-video = { version = "0.3", default-features = false, features = ["CVBuffer", "CVImageBuffer", "CVPixelBuffer"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSData", "NSString"] }
 ogg = "0.9"
 opus = "0.4"
 opusic-sys = "0.7"

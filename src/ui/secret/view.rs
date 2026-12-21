@@ -24,6 +24,7 @@ pub const GREEN: Rgba = theme::hex(0x45d483);
 fn bar_button(id: &'static str, label: impl Into<SharedString>, color: Rgba) -> Stateful<Div> {
     div()
         .id(id)
+        .map(crate::ui::widgets::tab_button)
         .px(px(18.))
         .h(px(36.))
         .rounded_full()
@@ -79,6 +80,7 @@ fn switch(on: bool) -> Div {
 fn sheet_row(id: impl Into<ElementId>, label: impl Into<SharedString>, chosen: bool) -> Stateful<Div> {
     div()
         .id(id)
+        .map(crate::ui::widgets::tab_button)
         .h(px(40.))
         .px(px(14.))
         .rounded(px(theme::RADIUS_INSET))
@@ -128,6 +130,7 @@ impl Hotline {
         let control = if timer > 0 {
             div()
                 .id("secret-timer")
+                .map(crate::ui::widgets::tab_button)
                 .h(px(28.))
                 .px(px(10.))
                 .gap(px(5.))
@@ -166,6 +169,7 @@ impl Hotline {
         let nav = |id: &'static str, glyph: &'static str, title: &'static str, value: Option<SharedString>| {
             row()
                 .id(id)
+                .map(crate::ui::widgets::tab_button)
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::RAISED))
                 .active(|s| s.bg(theme::ROW_ACTIVE))
@@ -191,6 +195,7 @@ impl Hotline {
         rows.push(
             row()
                 .id("secret-previews")
+                .map(crate::ui::widgets::tab_button)
                 .cursor_pointer()
                 .child(icon(ic::LINK, 18., theme::TEXT_DIM))
                 .child(titled(
@@ -213,6 +218,7 @@ impl Hotline {
         };
         let card = card
             .id("secret-sheet")
+            .track_focus(&self.keyboard.dialog).tab_group()
             .w(px(340.))
             .p(px(18.))
             .flex()

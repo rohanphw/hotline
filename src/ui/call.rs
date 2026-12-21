@@ -340,6 +340,8 @@ impl Hotline {
                     let local = self.call.camera || self.call.sharing;
                     self.call.local_frame = if local { session.local_frame() } else { None };
                 }
+                self.regions.notify_overlays(cx);
+                return;
             }
             calls::Event::ScreenEnded => {
                 if self.call.sharing {
@@ -376,6 +378,9 @@ impl Hotline {
         let Some(call) = self.store.call.clone() else { return };
         if self.call.call_id != Some(call.id) {
             // An incoming call, or an outgoing one whose id we just learned.
+            if call.is_ringing() {
+                super::lifecycle::incoming_call(cx);
+            }
             let camera = call.outgoing && self.call.camera;
             self.call = State { camera, call_id: Some(call.id), ..State::default() };
         }
@@ -452,7 +457,7 @@ impl Hotline {
                     let live = this.update(cx, |this, cx| {
                         let live = this.store.call.as_ref().is_some_and(|call| !call.is_over());
                         if live {
-                            cx.notify();
+                            this.regions.notify_overlays(cx);
                         } else {
                             this.call.ticking = false;
                         }
@@ -478,6 +483,10 @@ impl Hotline {
     /// Escape while the call screen is up tucks it away (once answered).
     pub(super) fn minimize_call(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(call) = &self.store.call else { return false };
+        if self.call.picker.take().is_some() {
+            cx.notify();
+            return true;
+        }
         if self.call.minimized || call.is_ringing() || call.is_over() {
             return false;
         }
@@ -700,6 +709,7 @@ impl Hotline {
             deferred(
                 div()
                     .id("call")
+                    .track_focus(&self.keyboard.call).tab_group()
                     .occlude()
                     .absolute()
                     .top_0()
@@ -817,6 +827,7 @@ pub(super) fn sharing_pill(
         .child(
             div()
                 .id(id)
+                .map(crate::ui::widgets::tab_button)
                 .h(px(24.))
                 .px(px(10.))
                 .rounded_full()
@@ -844,6 +855,7 @@ pub(super) fn screen_picker(sources: &[CaptureSource], group: bool, cx: &mut Con
         let key = source.key.clone();
         div()
             .id(("screen-source", ix))
+            .map(crate::ui::widgets::tab_button)
             .h(px(38.))
             .px(px(12.))
             .rounded(px(10.))
@@ -929,6 +941,7 @@ pub(super) fn call_button(id: &'static str, glyph: &'static str, label: &'static
     };
     div()
         .id(id)
+        .map(crate::ui::widgets::tab_button)
         .w(px(76.))
         .flex()
         .flex_col()

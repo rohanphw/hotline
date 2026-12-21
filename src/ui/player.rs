@@ -132,11 +132,9 @@ pub struct State {
     muted: bool,
     movie_speed: f32,
     /// Keyboard focus for the viewer, and what had it before.
-    focus: Option<gpui::FocusHandle>,
+    pub(super) focus: Option<gpui::FocusHandle>,
     /// A call or a recording was going on at the last look.
     interrupted: bool,
-    /// Redraws the media viewer alone.
-    pulse: Option<gpui::Entity<viewer::Pulse>>,
     /// What the conversation column last showed of playback.
     shown: Option<Shown>,
 }
@@ -185,7 +183,6 @@ impl State {
             movie_speed: 1.,
             focus: None,
             interrupted: false,
-            pulse: None,
             shown: None,
         }
     }
@@ -733,7 +730,7 @@ impl Hotline {
                 self.regions.notify(super::region::Kind::Main, cx);
             }
             if viewer {
-                self.redraw_media_viewer(cx);
+                self.regions.notify_overlays(cx);
             }
         }
         more

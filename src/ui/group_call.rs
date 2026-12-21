@@ -312,7 +312,7 @@ impl Hotline {
                     let active = this.group_call.active.as_mut().filter(|a| a.call_id == call_id)?;
                     active.session.as_ref()?.stream_part(time, duration as i32, &sound, &picture);
                     active.connected = true;
-                    cx.notify();
+                    this.regions.notify_overlays(cx);
                     Some(())
                 }).ok().flatten().is_none() {
                     return;
@@ -725,7 +725,7 @@ impl Hotline {
                     }));
                 }
                 active.reported_speaking = speaking;
-                cx.notify();
+                self.regions.notify_overlays(cx);
             }
         }
     }
@@ -734,7 +734,9 @@ impl Hotline {
     pub(super) fn minimize_group_call(&mut self, cx: &mut Context<Self>) -> bool {
         match &mut self.group_call.active {
             Some(active) if !active.minimized => {
-                active.minimized = true;
+                if active.picker.take().is_none() {
+                    active.minimized = true;
+                }
                 cx.notify();
                 true
             }
@@ -1144,6 +1146,7 @@ impl Hotline {
             deferred(
                 div()
                     .id("group-call")
+                    .track_focus(&self.keyboard.call).tab_group()
                     .occlude()
                     .absolute()
                     .top_0()

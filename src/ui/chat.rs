@@ -177,6 +177,7 @@ impl Hotline {
                 .child(
                     div()
                         .id("jump")
+                        .map(crate::ui::widgets::tab_button)
                         .size(px(40.))
                         .rounded_full()
                         .bg(theme::RAISED)
@@ -404,6 +405,7 @@ impl Hotline {
         // the header still moves the window.
         let identity = div()
             .id("chat-identity")
+            .map(crate::ui::widgets::tab_button)
             .min_w_0()
             .gap(px(12.))
             .flex()
@@ -454,6 +456,7 @@ impl Hotline {
         let back = thread.is_some().then(|| {
             div()
                 .id("thread-back")
+                .map(crate::ui::widgets::tab_button)
                 .flex_none()
                 .h(px(32.))
                 .pl(px(6.))
@@ -496,6 +499,7 @@ impl Hotline {
                 bar.child(div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(
                     div()
                         .id("header-video-chat")
+                        .map(crate::ui::widgets::tab_button)
                         .h(px(30.))
                         .px(px(12.))
                         .rounded_full()
@@ -660,6 +664,7 @@ impl Hotline {
                     } else {
                         div()
                             .id("send")
+                            .map(crate::ui::widgets::tab_button)
                             .size(px(40.))
                             .flex_none()
                             .rounded_full()
@@ -1478,11 +1483,17 @@ impl Hotline {
 
     // -- overlays -----------------------------------------------------------
 
-    pub(super) fn render_menu(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.menu?;
+        if !self.call_in_front() && self.viewer.is_none() && !self.keyboard.popup.contains_focused(window, cx) {
+            self.keyboard.popup_return = window.focused(cx);
+            window.focus(&self.keyboard.popup, cx);
+        }
         let store = &self.store;
         let mut panel = div()
             .id("menu")
+            .track_focus(&self.keyboard.popup)
+            .tab_group()
             .occlude()
             .w(px(232.))
             .p(px(6.))
@@ -1516,6 +1527,7 @@ impl Hotline {
                         let emoji: SharedString = (*emoji).into();
                         div()
                             .id(("quick-reaction", ix))
+                            .map(crate::ui::widgets::tab_button)
                             .size(px(33.))
                             .rounded_full()
                             .flex()
@@ -1577,6 +1589,7 @@ impl Hotline {
         let path = self.viewer.clone()?;
         let viewer = div()
             .id("viewer")
+            .when_some(self.player.focus.clone(), |viewer, focus| viewer.track_focus(&focus).tab_group())
             .occlude()
             .absolute()
             .top_0()
@@ -1586,10 +1599,7 @@ impl Hotline {
             .bg(theme::SCRIM)
             .cursor_pointer()
             .child(img(PathBuf::from(path.as_ref())).size_full().rounded(px(theme::RADIUS_ROW)).object_fit(ObjectFit::Contain))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.viewer = None;
-                cx.notify();
-            }));
+            .on_click(cx.listener(|this, _, window, cx| this.close_media_viewer(window, cx)));
         // The scrim fades in while the photo grows the last few percent into
         // place (the padding around it shrinks).
         let viewer = motion::animate(viewer, "viewer-in", motion::MEDIUM, |viewer, t| {
@@ -1834,6 +1844,7 @@ fn menu_item(id: &'static str, glyph: &'static str, label: &'static str, danger:
     let color: Rgba = if danger { theme::DANGER } else { theme::TEXT };
     div()
         .id(id)
+        .map(tab_button)
         .h(px(34.))
         .px(px(10.))
         .gap(px(11.))

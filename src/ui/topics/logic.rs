@@ -1,6 +1,7 @@
 //! Rules of forum topics that need no UI: reading TDLib's topic objects,
 //! the order of the list, who may do what, and the requests that do it.
 
+use crate::store::parse_draft;
 use gpui::SharedString;
 use serde_json::{Value, json};
 
@@ -63,7 +64,7 @@ pub struct Topic {
     pub last_read_outbox: i64,
     /// `None` when the topic follows the group's own setting.
     pub muted: Option<bool>,
-    pub draft: SharedString,
+    pub draft: crate::store::RichText,
     pub last: Option<Last>,
 }
 
@@ -99,14 +100,6 @@ pub(super) fn parse_muted(settings: &Value) -> Option<bool> {
     } else {
         Some(int(&settings["mute_for"]) > 0)
     }
-}
-
-fn parse_draft(draft: &Value) -> SharedString {
-    if !draft.is_object() {
-        return SharedString::default();
-    }
-    let content = if draft["content"].is_object() { &draft["content"] } else { &draft["input_message_text"] };
-    text(&content["text"]["text"]).to_string().into()
 }
 
 /// Read a `forumTopic` (all but its last message, which needs the store).
@@ -468,19 +461,20 @@ pub fn link_request(chat_id: i64, topic: i32) -> Value {
     json!({"@type": "getForumTopicLink", "chat_id": chat_id, "forum_topic_id": topic})
 }
 
-pub fn draft_request(chat_id: i64, topic: i32, text: &str, now: i64) -> Value {
-    let draft = if text.is_empty() {
+pub fn draft_request(chat_id: i64, topic: i32, text: Value, now: i64) -> Value {
+    let draft = if text["text"] == "" {
         Value::Null
     } else {
         json!({
             "@type": "draftMessage", "date": now,
-            "content": {"@type": "draftMessageContentText", "text": {"@type": "formattedText", "text": text}},
+            "content": {"@type": "draftMessageContentText", "text": text},
         })
     };
-    json!({
-        "@type": "setChatDraftMessage", "chat_id": chat_id,
-        "topic_id": {"@type": "messageTopicForum", "forum_topic_id": topic}, "draft_message": draft,
-    })
+    let mut request = json!({"@type": "setChatDraftMessage", "chat_id": chat_id, "draft_message": draft});
+    if topic != 0 {
+        request["topic_id"] = json!({"@type": "messageTopicForum", "forum_topic_id": topic});
+    }
+    request
 }
 
 /// Turn topics on or off for a supergroup, leaving how they are laid out alone.
@@ -553,7 +547,7 @@ mod tests {
         assert!(t.mine && t.closed && t.pinned && !t.general && !t.hidden);
         assert_eq!((t.order, t.unread, t.mentions, t.reactions), (9007199254740991, 3, 1, 2));
         assert_eq!((t.last_read_inbox, t.last_read_outbox, t.muted), (40, 41, Some(true)));
-        assert_eq!(t.draft.as_ref(), "half");
+        assert_eq!(t.draft.text.as_ref(), "half");
         assert_eq!(t.initial().as_ref(), "D");
 
         let general = parse_topic(&json!({"info": {"forum_topic_id": 1, "name": "", "is_general": true},
@@ -766,10 +760,10 @@ mod tests {
         assert_eq!(delete_request(-5, 7)["forum_topic_id"], 7);
         assert_eq!(mute_request(-5, 7, true)["notification_settings"]["mute_for"], 366 * 86_400);
         assert_eq!(link_request(-5, 7)["@type"], "getForumTopicLink");
-        let draft = draft_request(-5, 7, "hi", 100);
+        let draft = draft_request(-5, 7, json!({"@type": "formattedText", "text": "hi"}), 100);
         assert_eq!(draft["topic_id"], json!({"@type": "messageTopicForum", "forum_topic_id": 7}));
         assert_eq!(draft["draft_message"]["content"]["text"]["text"], "hi");
-        assert!(draft_request(-5, 7, "", 100)["draft_message"].is_null());
+        assert!(draft_request(-5, 7, json!({"@type": "formattedText", "text": ""}), 100)["draft_message"].is_null());
         let forum = forum_request(42, true, false, false);
         assert_eq!((forum["supergroup_id"].as_i64(), forum["is_forum"].as_bool()), (Some(42), Some(true)));
     }

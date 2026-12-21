@@ -816,6 +816,7 @@ impl Hotline {
 
         let cancel = div()
             .id("record-cancel")
+            .map(crate::ui::widgets::tab_button)
             .h(px(40.))
             .px(px(16.))
             .flex_none()
@@ -837,6 +838,7 @@ impl Hotline {
 
         let send = div()
             .id("record-send")
+            .when(recording, crate::ui::widgets::tab_button)
             .size(px(40.))
             .flex_none()
             .rounded_full()
@@ -861,8 +863,8 @@ impl Hotline {
             .pt(px(8.))
             .pb(px(12.))
             .track_focus(&self.recorder.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.modifiers.modified() {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if !this.recorder.focus.is_focused(window) || event.keystroke.modifiers.modified() {
                     return;
                 }
                 match event.keystroke.key.as_str() {

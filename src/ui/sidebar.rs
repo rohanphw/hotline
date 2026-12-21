@@ -74,6 +74,7 @@ impl Hotline {
                         let color: Rgba = if selected { theme::ACCENT } else { theme::TEXT_DIM };
                         div()
                             .id(("rail-item", ix))
+                            .map(crate::ui::widgets::tab_button)
                             .h(px(58.))
                             .flex_none()
                             .relative()
@@ -213,7 +214,16 @@ impl Hotline {
             },
         );
 
-        let search = div().px(px(12.)).pb(px(10.)).flex_none().child(
+        let search = div().px(px(12.)).pb(px(10.)).flex_none()
+            .capture_action(cx.listener(|this, _: &crate::input::Down, window, cx| {
+                this.focus_chats(window, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &crate::input::Up, window, cx| {
+                this.focus_chats(window, cx);
+                cx.stop_propagation();
+            }))
+            .child(
             div()
                 .h(px(36.))
                 .pl(px(13.))
@@ -234,6 +244,7 @@ impl Hotline {
                     field.child(
                         div()
                             .id("clear-search")
+                            .map(crate::ui::widgets::tab_button)
                             .size(px(18.))
                             .flex_none()
                             .rounded_full()
@@ -253,6 +264,7 @@ impl Hotline {
                 }),
         );
 
+        let selected = if self.keyboard.list.is_focused(window) { self.selected_row() } else { None };
         let list: AnyElement = if count == 0 {
             let loading = !searching && self.loading_lists.contains(&self.list_key);
             let message = if searching {
@@ -288,7 +300,7 @@ impl Hotline {
                             this.store.chat_list(key).get(range.clone()).map(|s| s.to_vec()).unwrap_or_default()
                         }
                     };
-                    ids.into_iter().map(|id| this.render_chat_row(id, cx)).collect::<Vec<_>>()
+                    ids.into_iter().map(|id| this.render_chat_row(id, selected == Some(id), cx)).collect::<Vec<_>>()
                 }),
             )
             .track_scroll(&self.chats_scroll)
@@ -308,11 +320,14 @@ impl Hotline {
             .child(header)
             .child(search)
             .children(self.render_story_strip(cx))
-            .child(list)
+            .child(div().id("chat-list").flex().flex_1().min_h_0().flex_col()
+                .track_focus(&self.keyboard.list)
+                .when(count == 0, |list| list.focus_visible(|s| s.border_1().border_color(theme::ACCENT)))
+                .child(list))
             .into_any_element()
     }
 
-    fn render_chat_row(&self, chat_id: i64, cx: &mut Context<Self>) -> AnyElement {
+    fn render_chat_row(&self, chat_id: i64, selected: bool, cx: &mut Context<Self>) -> AnyElement {
         let store = &self.store;
         let row = div()
             .id(ElementId::NamedInteger("chat".into(), chat_id as u64))
@@ -398,7 +413,7 @@ impl Hotline {
         } else if !chat.draft.is_empty() && !active {
             div()
                 .child(line().text_color(theme::DANGER).child("Draft"))
-                .child(line().text_color(dim).child(chat.draft.clone()))
+                .child(line().text_color(dim).child(chat.draft.text.clone()))
         } else if let Some(topic) = self.topic_of_last_message(chat) {
             // In a forum: the topic, then who wrote what in it.
             let text: SharedString = if chat.preview_sender.is_empty() {
@@ -483,8 +498,10 @@ impl Hotline {
                 .flex()
                 .items_center()
                 .cursor_pointer()
+                .id("chat-row-hover")
                 .when(!active, |inner| inner.hover(|s| s.bg(theme::HOVER)))
                 .children(highlight)
+                .when(selected, |inner| inner.child(div().absolute().inset_0().rounded(px(theme::RADIUS_ROW)).border_2().border_color(theme::ACCENT)))
                 .child(picture)
                 .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.)).child(top).child(bottom)),
         )

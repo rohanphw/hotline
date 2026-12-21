@@ -151,9 +151,15 @@ pub fn logo(size: f32) -> gpui::Img {
     gpui::img("images/logo.png").size(px(size)).flex_none().rounded(px((size * 0.3).round())).border_1().border_color(theme::EDGE)
 }
 
+/// GPUI turns Enter and Space into clicks on a focused button.
+pub fn tab_button(button: Stateful<Div>) -> Stateful<Div> {
+    button.tab_index(0).focus_visible(|s| s.border_2().border_color(theme::ACCENT))
+}
+
 pub fn icon_button(id: impl Into<ElementId>, path: &'static str, size: f32) -> Stateful<Div> {
     div()
         .id(id)
+        .map(tab_button)
         .size(px(size))
         .flex_none()
         .rounded_full()
@@ -181,7 +187,7 @@ pub fn primary_button(id: impl Into<ElementId>, label: impl Into<SharedString>, 
         .text_color(gpui::white())
         .font_weight(FontWeight::SEMIBOLD)
         .when(busy, |b| b.opacity(0.6))
-        .when(!busy, |b| b.cursor_pointer().hover(|s| s.opacity(0.92)).active(|s| s.opacity(0.75)))
+        .when(!busy, |b| tab_button(b).cursor_pointer().hover(|s| s.opacity(0.92)).active(|s| s.opacity(0.75)))
         .child(label.into())
 }
 

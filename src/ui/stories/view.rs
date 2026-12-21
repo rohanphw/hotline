@@ -51,6 +51,7 @@ fn ringed(picture: Div, size: f32, unread: Option<bool>) -> Div {
 fn glass_button(id: impl Into<ElementId>, size: f32) -> Stateful<Div> {
     div()
         .id(id)
+        .map(crate::ui::widgets::tab_button)
         .occlude()
         .size(px(size))
         .flex_none()
@@ -67,6 +68,7 @@ fn glass_button(id: impl Into<ElementId>, size: f32) -> Stateful<Div> {
 fn sheet_row(id: impl Into<ElementId>) -> Stateful<Div> {
     div()
         .id(id)
+        .map(crate::ui::widgets::tab_button)
         .w_full()
         .min_h(px(44.))
         .px(px(14.))
@@ -83,6 +85,7 @@ fn sheet_row(id: impl Into<ElementId>) -> Stateful<Div> {
 fn choice(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     div()
         .id(id)
+        .map(crate::ui::widgets::tab_button)
         .h(px(32.))
         .px(px(13.))
         .flex()
@@ -140,6 +143,7 @@ impl Hotline {
             // A small "+" posts another story; the picture opens the ones up.
             let plus = div()
                 .id("story-add")
+                .map(crate::ui::widgets::tab_button)
                 .absolute()
                 .right(px(-3.))
                 .bottom(px(-3.))
@@ -268,7 +272,9 @@ impl Hotline {
             .items_center()
             .justify_center()
             .track_focus(&self.stories.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .tab_group()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if !this.stories.focus.is_focused(window) { return; }
                 let Some(viewer) = this.stories.viewer.as_mut() else { return };
                 if viewer.typing || matches!(viewer.sheet, Some(Sheet::Share { .. })) || event.keystroke.modifiers.modified() {
                     return;
@@ -668,6 +674,7 @@ impl Hotline {
                         let on = chosen.as_deref() == Some(emoji.as_str());
                         div()
                             .id(("story-reaction", ix))
+                            .map(crate::ui::widgets::tab_button)
                             .size(px(42.))
                             .flex()
                             .items_center()
@@ -857,6 +864,7 @@ impl Hotline {
                         .child(
                             div()
                                 .id("story-delete-cancel")
+                                .map(crate::ui::widgets::tab_button)
                                 .flex_1()
                                 .h(px(38.))
                                 .rounded_full()
@@ -872,6 +880,7 @@ impl Hotline {
                         .child(
                             div()
                                 .id("story-delete-confirm")
+                                .map(crate::ui::widgets::tab_button)
                                 .flex_1()
                                 .h(px(38.))
                                 .rounded_full()
@@ -984,6 +993,7 @@ impl Hotline {
         let on_profile = composer.on_profile;
         let profile_toggle = div()
             .id("story-on-profile")
+            .map(crate::ui::widgets::tab_button)
             .flex()
             .items_center()
             .gap(px(10.))
@@ -1028,6 +1038,7 @@ impl Hotline {
 
         let dialog = div()
             .id("story-composer")
+            .track_focus(&self.stories.focus).tab_group()
             .occlude()
             .w(px(420.))
             .max_w_full()
@@ -1168,6 +1179,7 @@ impl Hotline {
 fn strip_item(id: impl Into<ElementId>, picture: AnyElement, label: SharedString, bright: bool) -> Stateful<Div> {
     div()
         .id(id)
+        .map(crate::ui::widgets::tab_button)
         .w(px(70.))
         .h_full()
         .flex_none()

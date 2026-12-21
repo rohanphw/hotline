@@ -9,7 +9,7 @@ mod view;
 use std::time::Duration;
 
 use gpui::{
-    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, PathPromptOptions, ScrollStrategy, SharedString,
+    App, ClipboardItem, Context, Entity, FocusHandle, PathPromptOptions, ScrollStrategy, SharedString,
     Subscription, UniformListScrollHandle, Window, prelude::*,
 };
 use serde_json::Value;
@@ -368,7 +368,7 @@ impl State {
 }
 
 impl Hotline {
-    pub(super) fn open_create(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.create.open {
             return;
         }
@@ -377,6 +377,7 @@ impl Hotline {
         self.create.clear_fields(cx);
         self.create.pending_open = None;
         self.create.refocus_app = false;
+        self.keyboard.create_return = window.focused(cx);
         self.create.open = true;
         self.create.open_seq += 1;
         self.load_contacts(cx);
@@ -762,19 +763,13 @@ impl Hotline {
         }
     }
 
-    /// Tab and Shift-Tab move between the page's fields.
+    /// Keep traversal inside the dialog, including actions and search results.
     fn create_tab(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let fields = self.create.fields();
-        if fields.is_empty() {
-            return;
+        let previous = window.focused(cx);
+        if backwards { window.focus_prev(cx); } else { window.focus_next(cx); }
+        if !self.create.focus.contains_focused(window, cx) {
+            window.focus(previous.as_ref().unwrap_or(&self.create.focus), cx);
         }
-        let focused = fields.iter().position(|field| self.create.input(*field).focus_handle(cx).is_focused(window));
-        let next = match focused {
-            Some(ix) if backwards => (ix + fields.len() - 1) % fields.len(),
-            Some(ix) => (ix + 1) % fields.len(),
-            None => 0,
-        };
-        window.focus(&self.create.input(fields[next]).focus_handle(cx), cx);
         cx.notify();
     }
 

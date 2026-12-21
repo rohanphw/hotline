@@ -268,7 +268,7 @@ impl Hotline {
         let account = self.secret.account;
         // Closing first tells the other side the chat is over; a chat that
         // already ended needs no closing.
-        let known = self.secret.by_chat.contains_key(&chat_id);
+        let known = self.secret.of(chat_id).is_some();
         let close = self
             .secret
             .of(chat_id)

@@ -45,15 +45,37 @@ impl Render for Region {
     }
 }
 
+/// A zero-sized child of the root. Notifying this child invalidates its
+/// ancestors (including all overlays drawn directly by Hotline) without
+/// firing the columns' observers of Hotline.
+pub(super) struct Pulse;
+
+impl Render for Pulse {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().absolute().size_0()
+    }
+}
+
 /// The region views, created the first time each is shown.
 #[derive(Default)]
 pub struct Regions {
+    overlays: Option<Entity<Pulse>>,
     sidebar: Option<Entity<Region>>,
     main: Option<Entity<Region>>,
     side: Option<Entity<Region>>,
 }
 
 impl Regions {
+    pub(super) fn overlay_pulse(&mut self, cx: &mut Context<Hotline>) -> Entity<Pulse> {
+        self.overlays.get_or_insert_with(|| cx.new(|_| Pulse)).clone()
+    }
+
+    pub(super) fn notify_overlays(&self, cx: &mut App) {
+        if let Some(pulse) = &self.overlays {
+            cx.notify(pulse.entity_id());
+        }
+    }
+
     /// The view for `kind`, laid out at `style` and cached between frames.
     pub fn view(&mut self, kind: Kind, style: StyleRefinement, cx: &mut Context<Hotline>) -> AnyElement {
         let slot = match kind {

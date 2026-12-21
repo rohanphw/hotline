@@ -473,6 +473,8 @@ impl Demo {
         let mut out = vec![
             json!({"@type": "updateOption", "name": "my_id", "value": {"@type": "optionValueInteger", "value": ME.to_string()}}),
             me_update(&account()),
+            json!({"@type": "updateAvailableMessageEffects",
+                "reaction_effect_ids": [crate::demo_ext::stickers::CONFETTI_EFFECT_ID.to_string()], "sticker_effect_ids": []}),
             user(2, "Maya", "Okafor", 2, online.clone()),
             user(3, "Tomás", "Rivera", 0, offline(600)),
             user(4, "Ingrid", "Solberg", 3, online.clone()),
@@ -672,6 +674,9 @@ impl Demo {
                     _ => extra::media_sent(&mut state.extra, content).unwrap_or_else(|| text("Message")),
                 };
                 let mut new = message(id, chat_id, ME, now(), body);
+                if let Some(id) = request["options"]["effect_id"].as_str() {
+                    new["effect_id"] = json!(id);
+                }
                 // A comment keeps its place in its thread.
                 if request["topic_id"].is_object() {
                     new["topic_id"] = request["topic_id"].clone();

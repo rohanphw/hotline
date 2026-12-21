@@ -14,6 +14,7 @@ mod motion;
 mod player;
 mod recorder;
 mod picker;
+mod keyboard;
 mod secret;
 mod region;
 mod settings;
@@ -53,7 +54,7 @@ use crate::{
 
 actions!(
     hotline,
-    [Quit, FocusSearch, NextChat, PreviousChat, Dismiss, HideApp, Minimize, LogOut, OpenSettings, CheckForUpdates, NewChat, ChatInfo]
+    [Quit, FocusSearch, NextChat, PreviousChat, Dismiss, HideApp, Minimize, LogOut, OpenSettings, CheckForUpdates, NewChat, ChatInfo, FocusChats, FocusComposer, NextFolder, PreviousFolder, ChatMenu]
 );
 
 pub fn bind_keys(cx: &mut App) {
@@ -61,6 +62,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-h", HideApp, None),
         KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("cmd-l", FocusChats, None),
+        KeyBinding::new("cmd-j", FocusComposer, None),
+        // macOS delivers shifted punctuation as the resulting character.
+        KeyBinding::new("cmd-}", NextFolder, None),
+        KeyBinding::new("cmd-{", PreviousFolder, None),
+        KeyBinding::new("shift-f10", ChatMenu, None),
         KeyBinding::new("cmd-k", FocusSearch, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-n", NewChat, None),
@@ -171,6 +178,20 @@ impl Swipe {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn drafts_and_captions_keep_only_valid_custom_emoji_after_trimming() {
+        let text = emoji_text("  😀✨ ", &[(0..1, 2), (3..4, 3), (6..9, 4), (9..10, 5), (10..17, 6)]);
+        let caption = attachment_content(std::path::Path::new("photo.jpg"), text.clone());
+        assert_eq!(caption["caption"]["entities"].as_array().unwrap().len(), 1);
+        assert_eq!(caption["caption"]["entities"][0]["offset"], 2);
+        for topic in [0, 7] {
+            let request = topics::logic::draft_request(42, topic, text.clone(), 100);
+            assert_eq!(request["topic_id"].is_object(), topic != 0);
+            let draft = crate::store::parse_draft(&request["draft_message"]);
+            assert_eq!(draft.custom_emoji, vec![(4..7, 4)]);
+        }
+    }
+
+    #[test]
     fn attachments_wrap_local_files_in_tdlib_media_objects() {
         for (name, field, wrapper) in [
             ("photo 1.PNG", "photo", "inputPhoto"),
@@ -179,7 +200,7 @@ mod tests {
             ("report.pdf", "document", "inputDocument"),
             ("README", "document", "inputDocument"),
         ] {
-            let content = super::attachment_content(std::path::Path::new(name), "caption".into());
+            let content = super::attachment_content(std::path::Path::new(name), emoji_text("caption", &[]));
             assert_eq!(content[field]["@type"], wrapper);
             assert_eq!(content[field][field]["@type"], "inputFileLocal");
             assert_eq!(content[field][field]["path"], name);
@@ -253,6 +274,7 @@ pub struct Hotline {
     config: Option<Config>,
     demo: bool,
     focus: FocusHandle,
+    keyboard: keyboard::Navigation,
 
     // Login
     api_id: Entity<TextInput>,
@@ -361,6 +383,11 @@ impl Hotline {
         let composer = cx.new(|cx| TextInput::new(cx, "Message").multiline(10).markdown());
 
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.on_focus_lost(window, |this, window, cx| {
+            if window.focused(cx).is_none_or(|h| !h.is_rendered(window)) {
+                window.focus(&this.focus, cx);
+            }
+        }));
         for entity in [&api_id, &api_hash, &phone, &code, &password, &email, &first_name, &last_name] {
             subscriptions.push(cx.subscribe_in(entity, window, |this, _, event, window, cx| {
                 match event {
@@ -387,7 +414,7 @@ impl Hotline {
         }));
         subscriptions.push(cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
             InputEvent::Changed => this.run_search(cx),
-            InputEvent::Submit => this.open_first_result(window, cx),
+            InputEvent::Submit => this.open_result(window, cx),
             InputEvent::Escape => this.dismiss(window, cx),
             InputEvent::UpWhenEmpty => {}
         }));
@@ -413,6 +440,9 @@ impl Hotline {
 
         // Nothing keeps playing while the app shuts down.
         subscriptions.push(cx.on_app_quit(|this, cx| {
+            this.recorder_shutdown();
+            this.end_call(cx);
+            this.leave_group_call(cx);
             this.stop_playback(cx);
             async {}
         }));
@@ -451,6 +481,7 @@ impl Hotline {
             config: Config::load(),
             demo,
             focus: cx.focus_handle(),
+            keyboard: keyboard::Navigation::new(cx),
             api_id,
             api_hash,
             phone,
@@ -840,41 +871,29 @@ impl Hotline {
         }
         // A call screen covers the window: swiping back tucks it into its bar,
         // and nothing behind it should move.
-        let call_in_front = (self.store.call.is_some() && !self.call.minimized)
-            || self.group_call_in_front();
-        if call_in_front {
+        if self.call_in_front() {
             if back {
-                let _ = self.minimize_call(cx) || self.minimize_group_call(cx);
+                self.dismiss(window, cx);
             }
             return;
         }
         if self.stories_swiped(back, cx) {
             return;
         }
-        if self.viewer.is_some() || self.menu.is_some() {
+        if self.viewer.is_some() || self.menu.is_some() || self.secret.sheet.is_some() || self.picker_is_open() {
             if back {
-                self.viewer = None;
-                self.menu = None;
-                cx.notify();
+                self.dismiss(window, cx);
             }
         } else if self.create.open || self.convo_overlay_open() || self.topics_overlay_open() {
             // A dialog is in front: the swipe is not for what is behind it.
         } else if self.settings.open {
             if back {
-                self.close_settings(cx);
+                self.dismiss(window, cx);
             }
+        } else if self.recorder_busy() {
+            // A swipe must never discard a recording.
         } else if over_sidebar {
-            // Folders in the order the rail shows them.
-            let mut keys = vec![ListKey::Main];
-            keys.extend(self.store.folders.iter().map(|f| ListKey::Folder(f.id)));
-            keys.push(ListKey::Archive);
-            let current = keys.iter().position(|k| *k == self.list_key).unwrap_or(0);
-            let next = if back { current.checked_sub(1) } else { Some(current + 1).filter(|ix| *ix < keys.len()) };
-            if let Some(ix) = next {
-                self.clear_search(cx);
-                self.select_list(keys[ix], cx);
-                cx.notify();
-            }
+            self.step_folder(back, window, cx);
         } else if back && self.manage.open.is_some() {
             // A side panel is showing: back means one step back in it.
             self.close_manage(cx);
@@ -999,15 +1018,16 @@ impl Hotline {
     }
 
     /// Chat ids currently shown in the sidebar (search results or the list).
-    fn visible_chats(&mut self) -> Vec<i64> {
+    fn visible_chats(&mut self) -> &[i64] {
         match &self.results {
-            Some(results) => results.clone(),
-            None => self.store.chat_list(self.list_key).to_vec(),
+            Some(results) => results,
+            None => self.store.chat_list(self.list_key),
         }
     }
 
     fn run_search(&mut self, cx: &mut Context<Self>) {
         let query = self.search.read(cx).text().trim().to_string();
+        self.keyboard.cursor = None;
         self.search_seq += 1;
         let seq = self.search_seq;
         if query.is_empty() {
@@ -1054,39 +1074,44 @@ impl Hotline {
     }
 
     fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.keyboard.cursor = None;
         self.search_seq += 1;
         self.results = None;
         self.search.update(cx, |input, cx| input.clear(cx));
     }
 
-    fn open_first_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(chat_id) = self.visible_chats().first().copied() {
+    fn open_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(chat_id) = self.selected_row() {
             self.select_chat(chat_id, window, cx);
         }
     }
 
     fn step_chat(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.navigation_blocked() { return; }
+        let open = self.store.open.as_ref().map(|o| o.chat_id);
         let chats = self.visible_chats();
         if chats.is_empty() {
             return;
         }
-        let current = self.store.open.as_ref().and_then(|o| chats.iter().position(|id| *id == o.chat_id));
+        let current = open.and_then(|chat| chats.iter().position(|id| *id == chat));
         let next = match current {
             Some(ix) => (ix as isize + delta).clamp(0, chats.len() as isize - 1) as usize,
             None => 0,
         };
+        let chat_id = chats[next];
         self.chats_scroll.scroll_to_item(next, ScrollStrategy::Center);
-        self.select_chat(chats[next], window, cx);
+        self.select_chat(chat_id, window, cx);
     }
 
     // -- open chat ----------------------------------------------------------
 
     fn select_chat(&mut self, chat_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.keyboard.cursor = None;
         // Opening a chat always shows it, even from Settings.
         self.settings.open = false;
         self.menu = None;
         if self.store.open.as_ref().is_some_and(|o| o.chat_id == chat_id && o.thread.is_none()) {
-            window.focus(&self.composer.focus_handle(cx), cx);
+            self.focus_composer(window, cx);
             cx.notify();
             return;
         }
@@ -1118,7 +1143,7 @@ impl Hotline {
             "Message"
         };
         self.composer.update(cx, |input, cx| {
-            input.set_text(draft, cx);
+            input.set_draft(draft, cx);
             input.set_placeholder(placeholder, cx);
         });
 
@@ -1149,8 +1174,7 @@ impl Hotline {
         }
 
         self.load_history(cx);
-        window.focus(&self.composer.focus_handle(cx), cx);
-        self.topics_focus(window, cx);
+        self.focus_composer(window, cx);
         cx.notify();
     }
 
@@ -1175,27 +1199,16 @@ impl Hotline {
             return;
         }
         let chat_id = open.chat_id;
-        let text = self.composer.read(cx).text().trim().to_string();
-        let existing = self.store.chats.get(&chat_id).map(|c| c.draft.to_string()).unwrap_or_default();
-        if text == existing {
-            return;
+        let input = self.composer.read(cx);
+        let text = emoji_text(input.text(), input.custom_emoji());
+        let draft = crate::store::RichText::parse(&text);
+        if let Some(chat) = self.store.chats.get_mut(&chat_id) {
+            if chat.draft.text == draft.text && chat.draft.custom_emoji == draft.custom_emoji {
+                return;
+            }
+            chat.draft = draft;
         }
-        let draft = if text.is_empty() {
-            Value::Null
-        } else {
-            json!({
-                "@type": "draftMessage",
-                "date": util::now(),
-                "content": {
-                    "@type": "draftMessageContentText",
-                    "text": {"@type": "formattedText", "text": text},
-                },
-            })
-        };
-        self.request_logged(
-            json!({"@type": "setChatDraftMessage", "chat_id": chat_id, "draft_message": draft}),
-            cx,
-        );
+        self.request_logged(topics::logic::draft_request(chat_id, 0, text, util::now()), cx);
     }
 
     fn load_history(&mut self, cx: &mut Context<Self>) {
@@ -1279,14 +1292,19 @@ impl Hotline {
         if self.convo_intercept_submit(cx) {
             return;
         }
+        self.send_composed(None, cx);
+    }
+
+    fn send_composed(&mut self, effect: Option<i64>, cx: &mut Context<Self>) {
         let Some(chat_id) = self.store.open.as_ref().map(|o| o.chat_id) else { return };
-        let raw = self.composer.read(cx).text().trim().to_string();
-        if raw.is_empty() {
+        let input = self.composer.read(cx);
+        if input.text().trim().is_empty() {
             return;
         }
+        let formatted = format_with_emoji(input.text(), input.custom_emoji());
         let content = json!({
             "@type": "inputMessageText",
-            "text": self.convo_outgoing_text(format_outgoing(&raw)),
+            "text": self.convo_outgoing_text(formatted),
             "clear_draft": true,
         });
 
@@ -1305,6 +1323,9 @@ impl Hotline {
             if let Some(reply) = self.reply_to.take() {
                 request["reply_to"] = json!({"@type": "inputMessageReplyToMessage", "message_id": reply});
             }
+            if let Some(id) = effect {
+                request["options"] = picker::effect_options(id);
+            }
             self.convo_decorate_send(&mut request);
             self.secret_decorate_send(&mut request);
             self.request_logged(request, cx);
@@ -1317,16 +1338,17 @@ impl Hotline {
 
     fn send_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let Some(chat_id) = self.store.open.as_ref().map(|o| o.chat_id) else { return };
-        let mut caption = self.composer.read(cx).text().trim().to_string();
+        let input = self.composer.read(cx);
+        let mut caption = emoji_text(input.text(), input.custom_emoji());
         for path in paths.into_iter().filter(|p| p.is_file()) {
-            let content = attachment_content(&path, std::mem::take(&mut caption));
+            let content = attachment_content(&path, std::mem::replace(&mut caption, json!({"@type": "formattedText", "text": ""})));
             let mut request = json!({
                 "@type": "sendMessage", "chat_id": chat_id, "input_message_content": content,
             });
             if let Some(reply) = self.reply_to.take() {
                 request["reply_to"] = json!({"@type": "inputMessageReplyToMessage", "message_id": reply});
             }
-            self.topics_decorate_send(&mut request);
+            self.convo_decorate_send(&mut request);
             self.request_logged(request, cx);
         }
         self.composer.update(cx, |input, cx| input.clear(cx));
@@ -1369,7 +1391,7 @@ impl Hotline {
         self.menu = None;
         self.editing = None;
         self.reply_to = Some(message_id);
-        window.focus(&self.composer.focus_handle(cx), cx);
+        self.focus_composer(window, cx);
         cx.notify();
     }
 
@@ -1379,8 +1401,8 @@ impl Hotline {
         let text = message.markdown_source();
         self.reply_to = None;
         self.editing = Some(message_id);
-        self.composer.update(cx, |input, cx| input.set_text(text, cx));
-        window.focus(&self.composer.focus_handle(cx), cx);
+        self.composer.update(cx, |input, cx| input.set_draft(text, cx));
+        self.focus_composer(window, cx);
         cx.notify();
     }
 
@@ -1582,30 +1604,40 @@ impl Hotline {
 
     /// Escape: close the innermost thing that is open.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.recorder_dismiss(cx) {
-            // A recording in progress is what Escape cancels first.
+        if self.call_in_front() {
+            // A ringing call cannot be minimized. Still consume Escape.
+            let _ = self.minimize_group_call(cx) || self.minimize_call(cx);
         } else if self.stories_dismiss(cx) {
-        } else if self.viewer.take().is_some() || self.menu.take().is_some() {
+        } else if self.viewer.is_some() {
+            self.close_media_viewer(window, cx);
+        } else if self.menu.take().is_some() {
+            self.restore_popup_focus(window, cx);
             cx.notify();
-        } else if self.minimize_call(cx) || self.minimize_group_call(cx) {
-        } else if self.close_picker(window, cx) {
+        } else if self.secret_dismiss(cx) {
         } else if self.create.open {
             self.close_create(cx);
-        } else if self.secret_dismiss(cx) {
+        } else if self.topics_overlay_open() {
+            self.topics_dismiss(window, cx);
+        } else if self.convo_overlay_open() {
+            self.convo_dismiss(cx);
+        } else if self.settings.open {
+            self.settings_escape(cx);
+            if !self.settings.open {
+                self.restore_settings_focus(window, cx);
+            }
+        } else if self.close_picker(window, cx) || self.recorder_dismiss(cx) {
         } else if self.topics_dismiss(window, cx) || self.convo_dismiss(cx) {
         } else if self.manage.open.is_some() {
             self.close_manage(cx);
         } else if self.info.open.is_some() {
             // One screen back; closes the panel from its first screen.
             self.info_back(cx);
-        } else if self.settings.open {
-            self.settings_escape(cx);
         } else if self.reply_to.is_some() || self.editing.is_some() {
             self.cancel_compose_mode(cx);
         } else if self.results.is_some() || !self.search.read(cx).is_empty() {
             self.clear_search(cx);
             if self.store.open.is_some() {
-                window.focus(&self.composer.focus_handle(cx), cx);
+                self.focus_composer(window, cx);
             }
             cx.notify();
         } else if self.store.open.is_some() {
@@ -1615,16 +1647,16 @@ impl Hotline {
     }
 
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.open = false;
+        if self.navigation_blocked() { return; }
+        self.close_settings(cx);
         window.focus(&self.search.focus_handle(cx), cx);
         cx.notify();
     }
 }
 
-fn attachment_content(path: &std::path::Path, caption: String) -> Value {
+fn attachment_content(path: &std::path::Path, caption: Value) -> Value {
     let path = path.to_string_lossy();
     let file = json!({"@type": "inputFileLocal", "path": path});
-    let caption = json!({"@type": "formattedText", "text": caption});
     match util::extension(&path).as_str() {
         "jpg" | "jpeg" | "png" | "webp" | "heic" => json!({
             "@type": "inputMessagePhoto",
@@ -1689,10 +1721,35 @@ fn window_is_active(cx: &App) -> bool {
     cx.active_window().is_some()
 }
 
+/// TDLib counts UTF-16 units in the trimmed text. Ignore any entity that
+/// doesn't survive trimming or no longer points to a valid byte range.
+fn emoji_text(raw: &str, emoji: &[(std::ops::Range<usize>, i64)]) -> Value {
+    let text = raw.trim();
+    let start = raw.len() - raw.trim_start().len();
+    let mut plain = json!({"@type": "formattedText", "text": text});
+    if !emoji.is_empty() {
+        let entities: Vec<_> = emoji.iter().filter_map(|(span, id)| {
+            if span.is_empty() || span.end > start + text.len() {
+                return None;
+            }
+            let offset = raw.get(start..span.start)?.encode_utf16().count();
+            let length = raw.get(span.clone())?.encode_utf16().count();
+            Some(json!({"@type": "textEntity", "offset": offset, "length": length,
+                "type": {"@type": "textEntityTypeCustomEmoji", "custom_emoji_id": id.to_string()}}))
+        }).collect();
+        plain["entities"] = json!(entities);
+    }
+    plain
+}
+
 /// Apply Telegram markdown (**bold**, __italic__, `code`, links) via TDLib's
 /// synchronous parser; fall back to plain text if it doesn't parse.
 fn format_outgoing(text: &str) -> Value {
-    let plain = json!({"@type": "formattedText", "text": text});
+    format_with_emoji(text, &[])
+}
+
+fn format_with_emoji(raw: &str, emoji: &[(std::ops::Range<usize>, i64)]) -> Value {
+    let plain = emoji_text(raw, emoji);
     match td::execute(&json!({"@type": "parseMarkdown", "text": plain})) {
         Some(parsed) if parsed["@type"] == "formattedText" => parsed,
         _ => plain,
@@ -1704,8 +1761,10 @@ impl Render for Hotline {
         let frame = frame_log::begin();
         let ready = self.store.auth == Auth::Ready;
         self.track_motion();
+        self.sync_modal_focus(window, cx);
+        // An id here would make GPUI track pressed state across the entire
+        // window and refresh every cached region on mouse down and up.
         let root = div()
-            .id("root")
             .size_full()
             .bg(theme::BG)
             .text_color(theme::TEXT)
@@ -1713,25 +1772,31 @@ impl Render for Hotline {
             .line_height(gpui::px(20.))
             .font_family(".SystemUIFont")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &Quit, _, cx| {
-                this.recorder_shutdown();
+            .on_key_down(cx.listener(Self::navigate))
+            .on_action(cx.listener(|this, _: &FocusChats, window, cx| this.focus_chats(window, cx)))
+            .on_action(cx.listener(|this, _: &FocusComposer, window, cx| this.focus_composer(window, cx)))
+            .on_action(cx.listener(|this, _: &NextFolder, window, cx| this.step_folder(false, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousFolder, window, cx| this.step_folder(true, window, cx)))
+            .on_action(cx.listener(|this, _: &ChatMenu, window, cx| this.chat_menu(window, cx)))
+            .on_action(cx.listener(|_, _: &Quit, _, cx| {
                 cx.quit();
             }))
             .on_action(cx.listener(|_, _: &HideApp, _, cx| cx.hide()))
             .on_action(cx.listener(|_, _: &Minimize, window, _| window.minimize_window()))
             .on_action(cx.listener(|this, _: &LogOut, _, cx| this.log_out(cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
-                if this.store.auth == Auth::Ready {
+                if !this.navigation_blocked() {
                     this.open_settings(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| this.check_for_updates(true, cx)))
             .on_action(cx.listener(|this, _: &NewChat, window, cx| {
-                if this.store.auth == Auth::Ready {
+                if !this.navigation_blocked() {
                     this.open_create(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ChatInfo, window, cx| {
+                if this.navigation_blocked() { return; }
                 if this.info.open.is_some() || this.manage.open.is_some() {
                     // Close fully, whatever sub-page is showing.
                     this.close_manage_fully(cx);
@@ -1796,10 +1861,18 @@ impl Render for Hotline {
             .children(self.render_secret_sheet(cx))
             .children(self.render_root_notice(window))
             .children(self.render_menu(window, cx))
+            .child(self.regions.overlay_pulse(cx))
             .children(self.render_viewer(cx))
             .children(self.render_stories(window, cx))
             .children(self.render_call(cx))
             .children(self.render_group_call(window, cx));
+        // Keep a narrow drag target above full-window overlays without
+        // intercepting their controls or the traffic lights.
+        let root = root.when(ready && self.navigation_blocked(), |root| {
+            let strip = div().id("overlay-drag").absolute().top_0().left_0().w_full().h(gpui::px(theme::GAP))
+                .child(auth::drag_strip().h_full().occlude());
+            root.child(gpui::deferred(strip).with_priority(4))
+        });
         frame_log::wrap(root, frame)
     }
 }

@@ -682,7 +682,7 @@ impl Hotline {
         self.topics.menu = None;
         self.settings.open = false;
         let (last_read, draft) =
-            self.topic(chat_id, topic).map(|t| (t.last_read_inbox, t.draft.clone())).unwrap_or((0, SharedString::default()));
+            self.topic(chat_id, topic).map(|t| (t.last_read_inbox, t.draft.clone())).unwrap_or_default();
         self.show_thread(chat_id, Thread::topic(topic, last_read), None, draft, window, cx);
         self.retract_notification(chat_id, topic, cx);
         // Nothing known of it yet (opened from a link or a banner): fetch it.
@@ -755,22 +755,16 @@ impl Hotline {
     /// Keep what is typed in a topic as that topic's draft.
     pub(super) fn topics_save_draft(&mut self, cx: &mut Context<Self>) {
         let Some((chat_id, topic)) = self.store.open.as_ref().and_then(|o| Some((o.chat_id, o.thread.as_ref()?.topic))) else { return };
-        let text = self.composer.read(cx).text().trim().to_string();
-        let existing = self.topic(chat_id, topic).map(|t| t.draft.to_string()).unwrap_or_default();
-        if topic == 0 || text == existing {
-            return;
-        }
+        let input = self.composer.read(cx);
+        let text = super::emoji_text(input.text(), input.custom_emoji());
+        let draft = crate::store::RichText::parse(&text);
         if let Some(known) = self.topic_mut(chat_id, topic) {
-            known.draft = text.clone().into();
+            if known.draft.text == draft.text && known.draft.custom_emoji == draft.custom_emoji {
+                return;
+            }
+            known.draft = draft;
         }
-        self.request_logged(logic::draft_request(chat_id, topic, &text, util::now()), cx);
-    }
-
-    /// Files sent while a topic is open go into it.
-    pub(super) fn topics_decorate_send(&self, request: &mut Value) {
-        if self.shown_topic().is_some() {
-            self.convo_decorate_send(request);
-        }
+        self.request_logged(logic::draft_request(chat_id, topic, text, util::now()), cx);
     }
 
     /// "Typing…" shows in the topic being written in.

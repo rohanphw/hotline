@@ -97,6 +97,15 @@ fn handle_stickers(state: &mut State, request: &Value) -> Option<(Value, Vec<Val
             let set = STICKER_SETS.iter().find(|set| set.0 == id)?;
             json!({"@type": "stickerSet", "id": set.0.to_string(), "title": set.1, "name": set.1.to_lowercase(), "stickers": set_stickers(set)})
         }
+        "getStickers" if request["sticker_type"]["@type"] == "stickerTypeCustomEmoji" => {
+            let query = request["query"].as_str().unwrap_or("");
+            let ids = if query.is_empty() || query == "✨" || "sparkles".starts_with(query) {
+                vec![crate::demo_ext::stickers::SPARKLE_EMOJI_ID.to_string()]
+            } else {
+                vec![]
+            };
+            return crate::demo_ext::stickers::handle(&json!({"@type": "getCustomEmojiStickers", "custom_emoji_ids": ids}));
+        }
         // Search by emoji, or by the name of the set.
         "getStickers" => {
             let query = request["query"].as_str().unwrap_or("").trim().to_lowercase();

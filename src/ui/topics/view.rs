@@ -45,6 +45,7 @@ fn menu_item(id: &'static str, glyph: &'static str, label: &'static str, danger:
     let color: Rgba = if danger { theme::DANGER } else { theme::TEXT };
     div()
         .id(id)
+        .map(crate::ui::widgets::tab_button)
         .h(px(34.))
         .px(px(10.))
         .gap(px(11.))
@@ -106,6 +107,7 @@ impl Hotline {
         let create = rights.create.then(|| {
             div()
                 .id("new-topic")
+                .map(crate::ui::widgets::tab_button)
                 .flex_none()
                 .h(px(36.))
                 .pl(px(10.))
@@ -175,7 +177,7 @@ impl Hotline {
     }
 
     fn render_topic_row(&self, chat_id: i64, id: i32, cx: &mut Context<Self>) -> AnyElement {
-        let row = div().id(("topic", id as u64)).h(px(ROW_HEIGHT)).w_full().px(px(8.)).py(px(1.));
+        let row = div().id(("topic", id as u64)).map(crate::ui::widgets::tab_button).h(px(ROW_HEIGHT)).w_full().px(px(8.)).py(px(1.));
         let (Some(chat), Some(topic)) = (self.store.chats.get(&chat_id), self.topic(chat_id, id)) else {
             return row.into_any_element();
         };
@@ -205,7 +207,7 @@ impl Hotline {
         let preview: Div = if !topic.draft.is_empty() {
             line()
                 .child(div().flex_none().text_color(theme::DANGER).child("Draft: "))
-                .child(div().text_color(dim).truncate().child(topic.draft.clone()))
+                .child(div().text_color(dim).truncate().child(topic.draft.text.clone()))
                 .flex()
         } else if let Some(last) = topic.last.as_ref() {
             let text: SharedString =
@@ -260,6 +262,7 @@ impl Hotline {
                 .flex()
                 .items_center()
                 .cursor_pointer()
+                .id("topic-row-hover")
                 .hover(|s| s.bg(theme::HOVER))
                 .child(icon_for(Some(topic), 44.))
                 .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.)).child(top).child(bottom)),
@@ -301,6 +304,7 @@ impl Hotline {
 
         let panel = div()
             .id("topic-menu")
+            .track_focus(&self.keyboard.dialog).tab_group()
             .occlude()
             .w(px(232.))
             .p(px(6.))
@@ -385,6 +389,7 @@ impl Hotline {
                 let chosen = color == editor.color;
                 div()
                     .id(("topic-color", ix))
+                    .map(crate::ui::widgets::tab_button)
                     .size(px(28.))
                     .rounded_full()
                     .flex()

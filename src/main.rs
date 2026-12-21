@@ -52,6 +52,9 @@ fn main() {
     // Clicking the Dock icon while the window is closed brings it back.
     app.on_reopen(ui::lifecycle::reopen);
     app.run(move |cx: &mut App| {
+        if !cx.app_path().is_ok_and(|path| path.extension().is_some_and(|ext| ext == "app")) {
+            ui::lifecycle::set_dock_icon();
+        }
         input::bind_keys(cx);
         ui::bind_keys(cx);
         // Every way of quitting (menu, Dock, logout, update) ends here.
@@ -77,6 +80,11 @@ fn main() {
                 MenuItem::action("Chat Info", ui::ChatInfo),
                 MenuItem::separator(),
                 MenuItem::action("Search", ui::FocusSearch),
+                MenuItem::action("Focus Chat List", ui::FocusChats),
+                MenuItem::action("Focus Composer", ui::FocusComposer),
+                MenuItem::action("Chat Menu", ui::ChatMenu),
+                MenuItem::action("Next Folder", ui::NextFolder),
+                MenuItem::action("Previous Folder", ui::PreviousFolder),
                 MenuItem::action("Next Chat", ui::NextChat),
                 MenuItem::action("Previous Chat", ui::PreviousChat),
             ]),

@@ -1,4 +1,4 @@
-//! Sticker and GIF picker: a panel that opens above the composer.
+//! Sticker, GIF, emoji and effect picker: a panel that opens above the composer.
 //!
 //! Stickers come from the recently used ones and the installed sets; GIFs
 //! from the saved ones, or from Telegram's GIF search. Animated stickers and
@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use super::{Hotline, motion, stickers, widgets::*};
 use crate::{
     input::{InputEvent, TextInput},
-    store::{Animated, Store},
+    store::{Animated, ChatKind, Store},
     theme,
 };
 
@@ -52,6 +52,7 @@ fn still(store: &mut Store, thumbnail: &Value) -> i32 {
 pub struct Sticker {
     /// The sticker itself, to send.
     pub file: i32,
+    pub custom_id: i64,
     /// What to draw: the sticker if it is a still image, else its thumbnail.
     pub image: i32,
     pub emoji: SharedString,
@@ -65,6 +66,7 @@ pub fn parse_sticker(store: &mut Store, v: &Value) -> Sticker {
     let file = store.register_file(&v["sticker"]);
     let image = if st(&v["format"]["@type"]) == "stickerFormatWebp" { file } else { still(store, &v["thumbnail"]) };
     Sticker {
+        custom_id: int(&v["full_type"]["custom_emoji_id"]),
         file,
         image,
         emoji: st(&v["emoji"]).to_string().into(),
@@ -180,6 +182,17 @@ pub fn gif_content(gif: &Gif) -> Value {
 enum Tab {
     Stickers,
     Gifs,
+    Emoji,
+    Effects,
+}
+
+pub(super) fn effect_options(id: i64) -> Value {
+    json!({"@type": "messageSendOptions", "effect_id": id.to_string()})
+}
+
+fn emoji_request(chat_id: i64, query: &str) -> Value {
+    json!({"@type": "getStickers", "sticker_type": {"@type": "stickerTypeCustomEmoji"},
+        "query": if query.is_empty() { "✨" } else { query }, "limit": 60, "chat_id": chat_id})
 }
 
 pub struct State {
@@ -275,16 +288,19 @@ impl Hotline {
             return;
         }
         let Some(chat_id) = self.store.open.as_ref().map(|o| o.chat_id) else { return };
+        self.keyboard.popup_return = window.focused(cx);
+        window.focus(&self.picker.search.focus_handle(cx), cx);
         self.picker.open_for = Some(chat_id);
         self.picker.opened_seq += 1;
         self.picker.found_stickers = None;
         self.picker.found_gifs = None;
         self.picker.search.update(cx, |input, cx| input.clear(cx));
         self.load_sticker_picker(cx);
+        self.load_picker_tab(cx);
         cx.notify();
     }
 
-    /// Close the picker, if open, and hand the keyboard back to the composer.
+    /// Close the picker and restore focus to the control that opened it.
     pub(super) fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.picker.open_for.take().is_none() {
             return false;
@@ -292,9 +308,7 @@ impl Hotline {
         self.picker.seq += 1;
         self.picker.searching = false;
         self.picker.closed_at = Some(Instant::now());
-        if self.store.open.is_some() {
-            window.focus(&self.composer.focus_handle(cx), cx);
-        }
+        self.restore_popup_focus(window, cx);
         cx.notify();
         true
     }
@@ -339,7 +353,7 @@ impl Hotline {
                 this.picker.sets = parse_sets(&mut this.store, &found);
                 this.picker.loaded = true;
                 // Nothing used recently: start on the first set instead.
-                if this.picker.recent.is_empty() && this.picker.set.is_none() {
+                if this.picker.tab == Tab::Stickers && this.picker.recent.is_empty() && this.picker.set.is_none() {
                     if let Some(first) = this.picker.sets.first().map(|set| set.id.clone()) {
                         this.select_picker_set(Some(first), cx);
                     }
@@ -368,8 +382,23 @@ impl Hotline {
     fn select_picker_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if self.picker.tab != tab {
             self.picker.tab = tab;
-            self.picker_search(cx);
+            self.load_picker_tab(cx);
         }
+    }
+
+    fn load_picker_tab(&mut self, cx: &mut Context<Self>) {
+        if self.picker.tab == Tab::Effects && self.effect_hint(cx).is_none() {
+            for id in self.store.available_effects.clone() {
+                if !self.store.effects.contains_key(&id) {
+                    self.picker_request(stickers::effect_request(id), cx, |this, result, _| {
+                        if let Ok(effect) = result {
+                            this.store.note_effect(&effect);
+                        }
+                    });
+                }
+            }
+        }
+        self.picker_search(cx);
     }
 
     fn picker_search(&mut self, cx: &mut Context<Self>) {
@@ -379,17 +408,27 @@ impl Hotline {
         let seq = self.picker.seq;
         self.picker.searching = !query.is_empty();
         cx.notify();
-        if query.is_empty() {
-            self.picker.found_stickers = None;
+        self.picker.found_stickers = None;
+        if self.picker.tab == Tab::Effects {
+            self.picker.searching = false;
+            return;
+        }
+        if query.is_empty() && self.picker.tab != Tab::Emoji {
             self.picker.found_gifs = None;
             return;
         }
         match self.picker.tab {
-            Tab::Stickers => {
-                let request = json!({
-                    "@type": "getStickers", "sticker_type": {"@type": "stickerTypeRegular"},
-                    "query": query, "limit": 60, "chat_id": chat_id,
-                });
+            Tab::Effects => unreachable!(),
+            Tab::Stickers | Tab::Emoji => {
+                self.picker.searching = true;
+                let request = if self.picker.tab == Tab::Emoji {
+                    emoji_request(chat_id, &query)
+                } else {
+                    json!({
+                        "@type": "getStickers", "sticker_type": {"@type": "stickerTypeRegular"},
+                        "query": query, "limit": 60, "chat_id": chat_id,
+                    })
+                };
                 self.picker_request(request, cx, move |this, result, _| {
                     if this.picker.seq != seq {
                         return;
@@ -463,8 +502,33 @@ impl Hotline {
         self.scroll_to_bottom(cx);
     }
 
+    fn premium(&self) -> bool {
+        self.store.users.get(&self.store.me).is_some_and(|user| user.premium)
+    }
+
+    fn effect_hint(&self, cx: &Context<Self>) -> Option<&'static str> {
+        let chat = self.picker_chat().and_then(|id| self.store.chats.get(&id));
+        if !matches!(chat.map(|c| c.kind), Some(ChatKind::Private { user_id }) if user_id != self.store.me) {
+            Some("Effects are available in private chats")
+        } else if self.editing.is_some() {
+            Some("Effects are available for new messages")
+        } else if self.composer.read(cx).text().trim().is_empty() {
+            Some("Type a message first, then choose an effect")
+        } else {
+            None
+        }
+    }
+
     fn send_sticker(&mut self, sticker: Sticker, window: &mut Window, cx: &mut Context<Self>) {
         let Some(chat_id) = self.picker_chat() else { return };
+        if self.picker.tab == Tab::Emoji {
+            if sticker.custom_id != 0 && !sticker.emoji.is_empty() && (self.premium() || self.demo || chat_id == self.store.me) {
+                self.composer.update(cx, |input, cx| input.insert_custom_emoji(&sticker.emoji, sticker.custom_id, cx));
+                self.close_picker(window, cx);
+                self.focus_composer(window, cx);
+            }
+            return;
+        }
         let request = json!({"@type": "sendMessage", "chat_id": chat_id, "input_message_content": sticker_content(&sticker)});
         self.picker_send(request, window, cx);
     }
@@ -496,6 +560,7 @@ impl Hotline {
         let open = self.picker_is_open();
         div()
             .id("picker-toggle")
+            .map(crate::ui::widgets::tab_button)
             .size(px(28.))
             .flex_none()
             .rounded_full()
@@ -528,7 +593,7 @@ impl Hotline {
     }
 
     pub(super) fn render_picker(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.picker_chat()?;
+        let chat_id = self.picker_chat()?;
         let picker = &self.picker;
         let tab = picker.tab;
 
@@ -536,6 +601,7 @@ impl Hotline {
             let active = tab == target;
             div()
                 .id(id)
+                .map(crate::ui::widgets::tab_button)
                 .h(px(28.))
                 .px(px(13.))
                 .rounded_full()
@@ -550,7 +616,7 @@ impl Hotline {
         let header = div()
             .flex_none()
             .flex()
-            .items_center()
+            .flex_col()
             .gap(px(8.))
             .child(
                 div()
@@ -560,11 +626,14 @@ impl Hotline {
                     .bg(theme::BG)
                     .flex()
                     .child(tab_button("picker-stickers", "Stickers", Tab::Stickers, cx))
-                    .child(tab_button("picker-gifs", "GIFs", Tab::Gifs, cx)),
+                    .justify_center()
+                    .child(tab_button("picker-gifs", "GIFs", Tab::Gifs, cx))
+                    .child(tab_button("picker-emoji", "Emoji", Tab::Emoji, cx))
+                    .child(tab_button("picker-effects", "Effects", Tab::Effects, cx)),
             )
             .child(
                 div()
-                    .flex_1()
+                    .flex_none()
                     .min_w_0()
                     .h(px(32.))
                     .px(px(11.))
@@ -584,9 +653,43 @@ impl Hotline {
         let mut strip = None;
 
         match tab {
-            Tab::Stickers => {
+            Tab::Effects => {
+                let query = picker.search.read(cx).text().trim();
+                let effects: Vec<_> = self.store.available_effects.iter().filter_map(|&id| {
+                    let effect = self.store.effects.get(&id)?;
+                    effect.emoji.contains(query).then_some((id, effect))
+                }).collect();
+                if let Some(hint) = self.effect_hint(cx) {
+                    body = body.child(note(hint));
+                } else if effects.is_empty() {
+                    body = body.child(note("No effects available"));
+                } else {
+                    body = body.child(div().text_size(px(13.)).text_color(theme::TEXT_DIM).child("Choose an effect to send your message"))
+                        .child(div().flex().flex_wrap().children(effects.into_iter().enumerate().map(|(ix, (id, effect))| {
+                            let locked = effect.premium && !self.premium();
+                            div().id(("effect", ix)).map(crate::ui::widgets::tab_button)
+                                .size(px(CELL)).rounded(px(theme::RADIUS_INSET)).flex().flex_col().items_center()
+                                .justify_center().cursor_pointer().hover(|s| s.bg(theme::ACCENT_SOFT))
+                                .child(self.picture(effect.icon, 40., effect.emoji.clone()))
+                                .when(locked, |cell| cell.text_size(px(11.)).text_color(theme::TEXT_DIM).child("Premium"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if locked {
+                                        this.show_notice("This effect requires Telegram Premium", cx);
+                                    } else if this.effect_hint(cx).is_none() {
+                                        this.close_picker(window, cx);
+                                        this.send_composed(Some(id), cx);
+                                    }
+                                }))
+                        })));
+                }
+            }
+            Tab::Emoji if !(self.premium() || self.demo || chat_id == self.store.me) => {
+                body = body.child(note("Custom emoji require Premium outside Saved Messages"));
+            }
+            Tab::Stickers | Tab::Emoji => {
                 let searching = picker.found_stickers.is_some() || picker.searching;
                 let (stickers, empty): (Vec<Sticker>, &'static str) = match (&picker.found_stickers, &picker.set) {
+                    (Some(found), _) if tab == Tab::Emoji => (found.clone(), "Try searching for an emoji"),
                     (Some(found), _) => (found.clone(), "No stickers found"),
                     (None, _) if picker.searching => (Vec::new(), "Searching…"),
                     (None, None) => (picker.recent.clone(), "Stickers you send will show up here"),
@@ -607,6 +710,7 @@ impl Hotline {
                         };
                         div()
                             .id(("sticker", ix))
+                            .map(crate::ui::widgets::tab_button)
                             .size(px(CELL))
                             .flex_none()
                             .rounded(px(theme::RADIUS_INSET))
@@ -624,6 +728,7 @@ impl Hotline {
                     let chip = |ix: usize, selected: bool| {
                         div()
                             .id(("picker-set", ix))
+                            .map(crate::ui::widgets::tab_button)
                             .size(px(36.))
                             .flex_none()
                             .rounded(px(theme::RADIUS_INSET))
@@ -669,6 +774,7 @@ impl Hotline {
                     body.child(div().flex().flex_wrap().gap(px(6.)).children(gifs.into_iter().enumerate().map(|(ix, gif)| {
                         let tile = div()
                             .id(("gif", ix))
+                            .map(crate::ui::widgets::tab_button)
                             .w(px(width))
                             .h(px(104.))
                             .flex_none()
@@ -707,6 +813,8 @@ impl Hotline {
 
         let panel = div()
             .id("picker")
+            .track_focus(&self.keyboard.popup)
+            .tab_group()
             .occlude()
             .w(px(PANEL_W))
             .h(px(PANEL_H))
@@ -719,6 +827,14 @@ impl Hotline {
             .shadow_xl()
             .flex()
             .flex_col()
+            .capture_action(cx.listener(|this, _: &crate::input::Down, window, cx| {
+                this.move_focus(false, window, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &crate::input::Up, window, cx| {
+                this.move_focus(true, window, cx);
+                cx.stop_propagation();
+            }))
             .child(header)
             .children(strip)
             .child(body)
@@ -808,7 +924,7 @@ mod tests {
 
     #[test]
     fn content_uses_the_wrapped_input_types() {
-        let sticker = Sticker { file: 7, image: 7, emoji: "😀".into(), width: 512, height: 480, animated: None };
+        let sticker = Sticker { custom_id: 0, file: 7, image: 7, emoji: "😀".into(), width: 512, height: 480, animated: None };
         let content = sticker_content(&sticker);
         assert_eq!(content["@type"], "inputMessageSticker");
         assert_eq!(content["sticker"]["@type"], "inputSticker");
@@ -820,6 +936,26 @@ mod tests {
         assert_eq!(content["animation"]["@type"], "inputAnimation");
         assert_eq!(content["animation"]["animation"]["id"], 21);
         assert_eq!(content["animation"]["duration"], 3);
+    }
+
+    #[test]
+    fn custom_emoji_and_effect_round_trip() {
+        let demo = crate::demo::Demo::new();
+        let mut store = store();
+        let update = demo.initial_updates().into_iter().find(|u| u["@type"] == "updateAvailableMessageEffects").unwrap();
+        store.apply(&update, &mut Default::default());
+        let effect = store.available_effects[0];
+        let found = demo.handle(&emoji_request(10, "")).0;
+        let emoji = parse_stickers(&mut store, &found).remove(0);
+        assert_eq!(emoji.custom_id, crate::demo_ext::stickers::SPARKLE_EMOJI_ID);
+        let raw = "  😀 **yes** ✨";
+        let text = super::super::format_with_emoji(raw, &[(raw.find('✨').unwrap()..raw.len(), emoji.custom_id)]);
+        let (sent, _) = demo.handle(&json!({"@type": "sendMessage", "chat_id": 10, "options": effect_options(effect),
+            "input_message_content": {"@type": "inputMessageText", "text": text}}));
+        assert_eq!(sent["effect_id"], effect.to_string());
+        assert_eq!(text["text"], "😀 yes ✨");
+        assert_eq!(text["entities"][1]["offset"], 7);
+        assert_eq!(text["entities"][1]["type"]["custom_emoji_id"], emoji.custom_id.to_string());
     }
 
     /// The offline backend has stickers to pick and shows what was sent.

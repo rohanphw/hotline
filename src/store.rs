@@ -261,7 +261,7 @@ pub struct Chat {
     pub preview: SharedString,
     /// Sender prefix for the preview ("You", "Alice"), if it should be shown.
     pub preview_sender: SharedString,
-    pub draft: SharedString,
+    pub draft: RichText,
     /// The group's video chat (group call id), or 0 when there is none.
     pub video_chat: i32,
     /// Someone is in the video chat right now.
@@ -338,7 +338,7 @@ pub enum Entity {
     Accent,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RichText {
     pub text: SharedString,
     /// UTF-8 byte ranges, sorted by start.
@@ -357,7 +357,7 @@ impl RichText {
     }
 
     /// Rebuild Telegram markdown from the entities, for editing a sent message.
-    pub fn to_markdown(&self) -> String {
+    pub fn to_markdown(&self) -> RichText {
         // (byte offset, is_close, order, marker)
         let mut inserts: Vec<(usize, bool, usize, String)> = Vec::new();
         for (order, (range, entity)) in self.entities.iter().enumerate() {
@@ -395,13 +395,23 @@ impl RichText {
             })
         });
         let mut out = self.text.to_string();
+        let mut custom_emoji = self.custom_emoji.clone();
         for (offset, _, _, marker) in inserts {
             out.insert_str(offset, &marker);
+            custom_emoji.retain_mut(|(span, _)| {
+                if span.start >= offset {
+                    span.start += marker.len();
+                    span.end += marker.len();
+                    true
+                } else {
+                    span.end <= offset
+                }
+            });
         }
-        out
+        RichText { custom_emoji, ..RichText::plain(out) }
     }
 
-    fn parse(v: &Value) -> RichText {
+    pub fn parse(v: &Value) -> RichText {
         let text = st(&v["text"]);
         let Some(raw) = v["entities"].as_array().filter(|a| !a.is_empty()) else {
             return RichText::plain(text.to_string());
@@ -501,6 +511,7 @@ pub struct Animated {
 /// animation played over the message.
 #[derive(Clone, Debug, Default)]
 pub struct Effect {
+    pub premium: bool,
     pub emoji: SharedString,
     /// Still picture of the icon (a WebP sticker or a thumbnail), or 0.
     pub icon: i32,
@@ -670,10 +681,10 @@ impl Message {
     }
 
     /// Message text as editable markdown (formatting turned back into syntax).
-    pub fn markdown_source(&self) -> String {
+    pub fn markdown_source(&self) -> RichText {
         match &self.content {
             Content::Text(text) => text.to_markdown(),
-            _ => self.copy_text().to_string(),
+            _ => RichText::plain(self.copy_text().to_string()),
         }
     }
 }
@@ -893,6 +904,7 @@ pub struct Store {
     custom_emoji_animated: HashMap<i64, Animated>,
     /// Message effects by id, once fetched.
     pub effects: HashMap<i64, Effect>,
+    pub available_effects: Vec<i64>,
     wanted_effects: Vec<i64>,
     requested_effects: HashSet<i64>,
     wanted_custom_emoji: Vec<i64>,
@@ -944,6 +956,7 @@ impl Store {
             custom_emoji: HashMap::new(),
             custom_emoji_animated: HashMap::new(),
             effects: HashMap::new(),
+            available_effects: Vec::new(),
             wanted_effects: Vec::new(),
             requested_effects: HashSet::new(),
             wanted_custom_emoji: Vec::new(),
@@ -1064,7 +1077,12 @@ impl Store {
             }
             _ => None,
         };
-        self.effects.insert(id, Effect { emoji: st(&effect["emoji"]).to_string().into(), icon, animation });
+        self.effects.insert(id, Effect {
+            premium: boolean(&effect["is_premium"]),
+            emoji: st(&effect["emoji"]).to_string().into(),
+            icon,
+            animation,
+        });
     }
 
     /// The moving form of a sticker object, if it is TGS or WebM.
@@ -1487,6 +1505,11 @@ impl Store {
                     "connectionStateWaitingForNetwork" => Connection::WaitingForNetwork,
                     _ => Connection::Connecting,
                 };
+            }
+            "updateAvailableMessageEffects" => {
+                self.available_effects = ["reaction_effect_ids", "sticker_effect_ids"].iter()
+                    .flat_map(|key| update[*key].as_array().into_iter().flatten())
+                    .map(int).filter(|id| *id != 0).collect();
             }
             "updateOption" => {
                 if st(&update["name"]) == "my_id" {
@@ -2664,13 +2687,10 @@ fn parse_status(v: &Value) -> Status {
     }
 }
 
-fn parse_draft(v: &Value) -> SharedString {
-    if !present(v) {
-        return SharedString::default();
-    }
+pub fn parse_draft(v: &Value) -> RichText {
     // Field name differs across TDLib versions; accept both.
     let content = if present(&v["content"]) { &v["content"] } else { &v["input_message_text"] };
-    st(&content["text"]["text"]).to_string().into()
+    RichText::parse(&content["text"])
 }
 
 fn parse_interaction(v: &Value) -> (i32, Vec<Reaction>, Option<i32>) {
@@ -2769,8 +2789,9 @@ mod tests {
         assert_eq!(text.custom_emoji.len(), 1);
         let (range, id) = &text.custom_emoji[0];
         assert_eq!((&text.text[range.clone()], *id), ("✨", 5368324170671202286));
-        // Editing keeps the placeholder emoji as plain text.
-        assert_eq!(text.to_markdown(), "😀 **bo** ✨ x");
+        let edited = text.to_markdown();
+        assert_eq!(&edited.text[edited.custom_emoji[0].0.clone()], "✨");
+        assert_eq!(text.to_markdown().text.as_ref(), "😀 **bo** ✨ x");
     }
 
     #[test]
@@ -2839,16 +2860,16 @@ mod tests {
             "a bold and code x",
             json!([entity(2, 4, "textEntityTypeBold"), entity(11, 4, "textEntityTypeCode")]),
         );
-        assert_eq!(text.to_markdown(), "a **bold** and `code` x");
+        assert_eq!(text.to_markdown().text.as_ref(), "a **bold** and `code` x");
 
         let link = rich("see docs", json!([{"offset": 4, "length": 4, "type": {"@type": "textEntityTypeTextUrl", "url": "https://example.com"}}]));
-        assert_eq!(link.to_markdown(), "see [docs](https://example.com)");
+        assert_eq!(link.to_markdown().text.as_ref(), "see [docs](https://example.com)");
 
         let bare = rich("go to example.com", json!([entity(6, 11, "textEntityTypeUrl")]));
-        assert_eq!(bare.to_markdown(), "go to example.com");
+        assert_eq!(bare.to_markdown().text.as_ref(), "go to example.com");
 
         let nested = rich("bi", json!([entity(0, 2, "textEntityTypeBold"), entity(0, 2, "textEntityTypeItalic")]));
-        assert_eq!(nested.to_markdown(), "**__bi__**");
+        assert_eq!(nested.to_markdown().text.as_ref(), "**__bi__**");
     }
 
     #[test]
@@ -2955,7 +2976,7 @@ mod tests {
         // A mention by name leads to that user.
         let Content::Text(text) = &message.content else { panic!("not text") };
         assert_eq!(text.entities, vec![(3..6, Entity::Link("tg://user?id=12".into()))]);
-        assert_eq!(text.to_markdown(), "hi [Sam](tg://user?id=12)");
+        assert_eq!(text.to_markdown().text.as_ref(), "hi [Sam](tg://user?id=12)");
 
         let pin = store.parse_message(&json!({
             "id": 60, "chat_id": -100, "sender_id": {"@type": "messageSenderUser", "user_id": 3},

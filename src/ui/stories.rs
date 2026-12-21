@@ -172,7 +172,7 @@ pub struct State {
     posted: HashSet<i32>,
     /// The converted file being uploaded, deleted once the post is over.
     upload_temp: Option<prepare::Prepared>,
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
     reply: Entity<TextInput>,
     share_search: Entity<TextInput>,
     caption: Entity<TextInput>,
@@ -574,7 +574,7 @@ impl Hotline {
         self.in_story_window(cx, |this, window, cx| {
             if this.stories.viewer.is_none() && this.stories.composer.is_none() {
                 if this.store.open.is_some() {
-                    window.focus(&this.composer.focus_handle(cx), cx);
+                    this.focus_composer(window, cx);
                 } else {
                     window.focus(&this.focus, cx);
                 }
@@ -751,7 +751,7 @@ impl Hotline {
         }
         // A paused story repaints nothing.
         if changed || done {
-            cx.notify();
+            self.regions.notify_overlays(cx);
         }
         self.stories.viewer.is_some() || self.stop_ticking()
     }

@@ -24,6 +24,7 @@ fn until_text(until: i32) -> String {
 pub(in crate::ui) fn bar_button(id: &'static str, label: impl Into<SharedString>, color: Rgba) -> Stateful<Div> {
     div()
         .id(id)
+        .map(crate::ui::widgets::tab_button)
         .px(px(18.))
         .h(px(36.))
         .rounded_full()
@@ -42,6 +43,7 @@ pub(in crate::ui) fn bar_button(id: &'static str, label: impl Into<SharedString>
 pub(in crate::ui) fn dialog_row(id: &'static str, label: impl Into<SharedString>, danger: bool) -> Stateful<Div> {
     div()
         .id(id)
+        .map(crate::ui::widgets::tab_button)
         .h(px(40.))
         .px(px(14.))
         .rounded(px(theme::RADIUS_INSET))
@@ -360,6 +362,7 @@ impl Hotline {
     ) -> AnyElement {
         let card = card
             .id(name)
+            .track_focus(&self.keyboard.dialog).tab_group()
             .rounded(px(theme::RADIUS_PANEL))
             .bg(theme::FIELD)
             .border_1()

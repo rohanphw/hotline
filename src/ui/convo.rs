@@ -1554,7 +1554,7 @@ impl Hotline {
 
     pub(super) fn close_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.convo.forward.take().is_some() && self.store.open.is_some() {
-            window.focus(&self.composer.focus_handle(cx), cx);
+            self.focus_composer(window, cx);
         }
         cx.notify();
     }
@@ -1702,7 +1702,7 @@ impl Hotline {
                         }
                         this.in_window(cx, |this, window, cx| {
                             if this.store.open.is_some() {
-                                window.focus(&this.composer.focus_handle(cx), cx);
+                                this.focus_composer(window, cx);
                             }
                         });
                     }
@@ -1751,7 +1751,7 @@ impl Hotline {
                 let thread_id = int(&info["message_thread_id"]);
                 this.when_chat_known(group_id, cx, move |this, window, cx| {
                     let thread = Thread { thread_id, channel_id, post_id, oldest: 0, root: Vec::new(), topic: 0, last_read: 0 };
-                    this.show_thread(group_id, thread, Some(&info), "".into(), window, cx);
+                    this.show_thread(group_id, thread, Some(&info), Default::default(), window, cx);
                 });
             })
             .ok();
@@ -1766,7 +1766,7 @@ impl Hotline {
         group_id: i64,
         thread: Thread,
         info: Option<&Value>,
-        draft: SharedString,
+        draft: crate::store::RichText,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1782,7 +1782,7 @@ impl Hotline {
         self.editing = None;
         self.at_bottom = true;
         self.composer.update(cx, |input, cx| {
-            input.set_text(draft, cx);
+            input.set_draft(draft, cx);
             input.set_placeholder(placeholder, cx);
         });
         if let Some(open) = &self.store.open {
@@ -1811,7 +1811,7 @@ impl Hotline {
         }
         self.convo_chat_opened(group_id, cx);
         self.load_history(cx);
-        window.focus(&self.composer.focus_handle(cx), cx);
+        self.focus_composer(window, cx);
         cx.notify();
     }
 

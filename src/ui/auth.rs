@@ -413,6 +413,7 @@ fn heading(title: &'static str, subtitle: impl Into<SharedString>) -> Div {
 fn link(id: &'static str, label: &'static str) -> Stateful<Div> {
     div()
         .id(id)
+        .map(crate::ui::widgets::tab_button)
         .mt(px(4.))
         .text_color(theme::ACCENT)
         .cursor_pointer()

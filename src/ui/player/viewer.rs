@@ -23,7 +23,7 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Context, ElementId, Focusable, FontWeight, KeyDownEvent, ObjectFit, SharedString, Stateful, Window, div, img,
+    AnyElement, Context, ElementId, FontWeight, KeyDownEvent, ObjectFit, SharedString, Stateful, Window, div, img,
     prelude::*, px, surface,
 };
 use serde_json::json;
@@ -49,15 +49,12 @@ use crate::{
 /// and the viewer offers to try again.
 const STALL: Duration = Duration::from_secs(15);
 
-/// An empty view inside the viewer. Notifying it redraws the viewer (it is
-/// drawn by the window's root) without asking the columns underneath to
-/// redraw, which notifying the root itself would.
-pub(in crate::ui) struct Pulse;
-
-impl Render for Pulse {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
+fn movie_stalled(moved: &mut (f32, i64, Instant), progress: f32, position: i64, paused: bool, now: Instant) -> bool {
+    if paused || progress != moved.0 || position != moved.1 {
+        *moved = (progress, position, now);
+        return false;
     }
+    now.duration_since(moved.2) >= STALL
 }
 
 /// What the viewer shows that changes by itself, rounded to what can be
@@ -151,7 +148,7 @@ pub struct Playback {
     /// The viewer started the download (and so stops it when it closes).
     started: bool,
     /// The download's progress when it last moved, and when that was.
-    moved: (i32, Instant),
+    moved: (f32, i64, Instant),
     /// The download stopped moving: no timer, a retry button instead.
     stalled: bool,
     /// What the last redraw showed.
@@ -212,6 +209,7 @@ impl Hotline {
     }
 
     fn focus_media_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.keyboard.viewer_return = window.focused(cx);
         let focus = self.player.focus.get_or_insert_with(|| cx.focus_handle()).clone();
         window.focus(&focus, cx);
     }
@@ -252,7 +250,7 @@ impl Hotline {
             autoplay: true,
             opened: false,
             started: false,
-            moved: (0, Instant::now()),
+            moved: (0., 0, Instant::now()),
             stalled: false,
             shown: Shown::default(),
         };
@@ -289,11 +287,13 @@ impl Hotline {
 
     /// Close the viewer from inside it (Escape, a click on the backdrop):
     /// the keyboard goes back to where it was.
-    fn close_media_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn close_media_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.viewer = None;
         self.release_media_viewer();
-        if self.store.open.is_some() {
-            window.focus(&self.composer.focus_handle(cx), cx);
+        if let Some(handle) = self.keyboard.viewer_return.take().filter(|h| h.is_rendered(window)) {
+            window.focus(&handle, cx);
+        } else if self.store.open.is_some() {
+            self.focus_composer(window, cx);
         } else {
             window.focus(&self.focus, cx);
         }
@@ -338,6 +338,7 @@ impl Hotline {
         match playback.movie.as_mut() {
             Some(movie) if movie.is_playing() => movie.pause(),
             Some(_) => {
+                playback.moved.2 = Instant::now();
                 self.hush_others(Sound::Movie, cx);
                 if let Some(movie) = self.viewer_movie() {
                     movie.play();
@@ -395,7 +396,7 @@ impl Hotline {
     fn retry_movie_download(&mut self, cx: &mut Context<Self>) {
         let Some(playback) = self.player.view.as_mut().and_then(|v| v.video.as_mut()) else { return };
         playback.stalled = false;
-        playback.moved = (playback.moved.0, Instant::now());
+        playback.moved.2 = Instant::now();
         playback.asked = Some(0);
         self.store.td.send(json!({
             "@type": "downloadFile", "file_id": playback.file, "priority": 32,
@@ -437,13 +438,19 @@ impl Hotline {
                 playback.movie = Movie::open(std::path::Path::new(path.as_ref()));
                 fresh = playback.movie.is_some();
                 dirty = true;
-            } else {
-                let now = (progress.unwrap_or(0.) * 1000.) as i32;
-                if now != playback.moved.0 {
-                    playback.moved = (now, Instant::now());
-                } else if playback.moved.1.elapsed() >= STALL {
-                    playback.stalled = true;
-                }
+            }
+        }
+        // A streaming AVPlayer can keep a range request pending indefinitely.
+        // Track actual progress, including playback of already buffered bytes.
+        if ready.is_none() && !playback.stalled {
+            let position = playback.movie.as_ref().map_or(0, |m| m.position() as i64);
+            let progress = progress.unwrap_or(0.);
+            let paused = playback.movie.as_ref().is_some_and(|m| !m.is_playing());
+            if movie_stalled(&mut playback.moved, progress, position, paused, Instant::now()) {
+                playback.movie = None;
+                playback.streaming = false;
+                playback.stalled = true;
+                dirty = true;
             }
         }
 
@@ -488,7 +495,14 @@ impl Hotline {
                 if ready.is_some() || !playback.streaming {
                     give_up = true;
                 } else {
-                    // Couldn't be played as it arrived: wait for all of it.
+                    // A seek may have left TDLib downloading only the suffix.
+                    // Explicitly ask for the whole file even if already tracked.
+                    store.td.send(json!({
+                        "@type": "downloadFile", "file_id": playback.file, "priority": 32,
+                        "offset": 0, "limit": 0, "synchronous": false,
+                    }));
+                    playback.asked = Some(0);
+                    playback.moved.2 = Instant::now();
                     playback.movie = None;
                     playback.streaming = false;
                 }
@@ -524,20 +538,10 @@ impl Hotline {
         dirty
     }
 
-    /// Redraw the viewer alone (see [`Pulse`]).
-    pub(super) fn redraw_media_viewer(&mut self, cx: &mut Context<Self>) {
-        match &self.player.pulse {
-            Some(pulse) => pulse.update(cx, |_, cx| cx.notify()),
-            None => cx.notify(),
-        }
-    }
-
     // -- the viewer -----------------------------------------------------------
 
     /// The viewer, if it is showing something this module knows about.
     pub(in crate::ui) fn render_media_viewer(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.player.view.as_ref()?;
-        let pulse = self.player.pulse.get_or_insert_with(|| cx.new(|_| Pulse)).clone();
         let view = self.player.view.as_ref()?;
         let open = self.store.open.as_ref().filter(|o| o.chat_id == view.chat_id);
         let message = open.and_then(|o| o.index_of(view.message_id).map(|ix| &o.messages[ix]));
@@ -576,6 +580,7 @@ impl Hotline {
                     .child(
                         div()
                             .id((id, 1usize))
+                            .map(crate::ui::widgets::tab_button)
                             .size(px(44.))
                             .rounded_full()
                             .flex()
@@ -605,7 +610,7 @@ impl Hotline {
             .size_full()
             .bg(theme::SCRIM)
             .cursor_pointer()
-            .when_some(focus, |viewer, focus| viewer.track_focus(&focus))
+            .when_some(focus, |viewer, focus| viewer.track_focus(&focus).tab_group())
             .on_action(cx.listener(|this, _: &crate::ui::Dismiss, window, cx| this.close_media_viewer(window, cx)))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 let keys = &event.keystroke;
@@ -614,7 +619,7 @@ impl Hotline {
                     return;
                 }
                 match keys.key.as_str() {
-                    "space" => this.toggle_movie(cx),
+                    "space" if this.player.focus.as_ref().is_some_and(|f| f.is_focused(window)) => this.toggle_movie(cx),
                     "left" if is_video && !shift => this.skip_movie(-5., cx),
                     "right" if is_video && !shift => this.skip_movie(5., cx),
                     "left" => this.step_media_viewer(-1, cx),
@@ -659,8 +664,7 @@ impl Hotline {
                     })),
                 ),
             )
-            .children(controls)
-            .child(pulse);
+            .children(controls);
         Some(motion::animate(viewer, "viewer-in", motion::MEDIUM, |viewer, t| viewer.opacity(t)))
     }
 
@@ -685,6 +689,7 @@ impl Hotline {
             Some(
                 div()
                     .id("viewer-retry")
+                    .map(crate::ui::widgets::tab_button)
                     .h(px(40.))
                     .px(px(18.))
                     .gap(px(8.))
@@ -761,6 +766,7 @@ impl Hotline {
         let button = |id: &'static str| {
             div()
                 .id(id)
+                .map(tab_button)
                 .size(px(34.))
                 .flex_none()
                 .rounded_full()
@@ -793,6 +799,7 @@ impl Hotline {
             }));
         let speed = div()
             .id("movie-speed")
+            .map(crate::ui::widgets::tab_button)
             .h(px(24.))
             .min_w(px(42.))
             .px(px(8.))
@@ -953,6 +960,31 @@ mod tests {
 
     use super::*;
     use crate::store::Store;
+
+    #[test]
+    fn movie_stalls_only_after_a_full_timeout_without_progress() {
+        let start = Instant::now();
+        let mut moved = (0., 0, start);
+        assert!(!movie_stalled(&mut moved, 0., 0, false, start + STALL - Duration::from_millis(1)));
+        assert!(movie_stalled(&mut moved, 0., 0, false, start + STALL));
+    }
+
+    #[test]
+    fn download_and_buffered_playback_each_reset_the_timeout() {
+        let start = Instant::now();
+        let mut moved = (0., 0, start);
+        assert!(!movie_stalled(&mut moved, 0.5, 0, false, start + STALL));
+        assert!(!movie_stalled(&mut moved, 0.5, 1, false, start + STALL * 2));
+        assert!(movie_stalled(&mut moved, 0.5, 1, false, start + STALL * 3));
+    }
+
+    #[test]
+    fn pause_does_not_count_towards_a_stall() {
+        let start = Instant::now();
+        let mut moved = (0.5, 1, start);
+        assert!(!movie_stalled(&mut moved, 0.5, 1, true, start + STALL * 2));
+        assert!(!movie_stalled(&mut moved, 0.5, 1, false, start + STALL * 2 + Duration::from_secs(1)));
+    }
 
     fn messages(kinds: &[(i64, &str)]) -> Vec<Message> {
         let mut store = Store::new(crate::td::Td::start_demo().0);

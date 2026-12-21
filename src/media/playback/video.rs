@@ -3,7 +3,7 @@
 //!
 //! Main thread only, like the player it wraps.
 
-use std::{path::Path, ptr};
+use std::{ffi::c_void, path::Path, ptr};
 
 use objc2::{
     Encode, Encoding, RefEncode, class, msg_send,
@@ -17,12 +17,12 @@ use objc2_foundation::NSString;
 #[link(name = "CoreVideo", kind = "framework")]
 unsafe extern "C" {
     fn CMTimeGetSeconds(time: CMTime) -> f64;
-    fn CVPixelBufferLockBaseAddress(buffer: *mut CVBuffer, flags: u64) -> i32;
-    fn CVPixelBufferUnlockBaseAddress(buffer: *mut CVBuffer, flags: u64) -> i32;
-    fn CVPixelBufferGetBaseAddress(buffer: *mut CVBuffer) -> *const u8;
-    fn CVPixelBufferGetBytesPerRow(buffer: *mut CVBuffer) -> usize;
-    fn CVPixelBufferGetWidth(buffer: *mut CVBuffer) -> usize;
-    fn CVPixelBufferGetHeight(buffer: *mut CVBuffer) -> usize;
+    fn CVPixelBufferLockBaseAddress(buffer: *mut c_void, flags: u64) -> i32;
+    fn CVPixelBufferUnlockBaseAddress(buffer: *mut c_void, flags: u64) -> i32;
+    fn CVPixelBufferGetBaseAddress(buffer: *mut c_void) -> *mut c_void;
+    fn CVPixelBufferGetBytesPerRow(buffer: *mut c_void) -> usize;
+    fn CVPixelBufferGetWidth(buffer: *mut c_void) -> usize;
+    fn CVPixelBufferGetHeight(buffer: *mut c_void) -> usize;
     fn CVPixelBufferRelease(buffer: *mut CVBuffer);
     static kCVPixelBufferPixelFormatTypeKey: *const AnyObject;
 }
@@ -168,7 +168,7 @@ impl Video {
             if buffer.is_null() {
                 return None;
             }
-            let frame = copy_pixels(buffer);
+            let frame = copy_pixels(buffer.cast());
             CVPixelBufferRelease(buffer);
             frame
         }
@@ -184,14 +184,14 @@ impl Drop for Video {
     }
 }
 
-unsafe fn copy_pixels(buffer: *mut CVBuffer) -> Option<Frame> {
+unsafe fn copy_pixels(buffer: *mut c_void) -> Option<Frame> {
     unsafe {
         if CVPixelBufferLockBaseAddress(buffer, LOCK_READ_ONLY) != 0 {
             return None;
         }
         let (width, height) = (CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer));
         let stride = CVPixelBufferGetBytesPerRow(buffer);
-        let base = CVPixelBufferGetBaseAddress(buffer);
+        let base = CVPixelBufferGetBaseAddress(buffer).cast::<u8>();
         let frame = (!base.is_null() && width > 0 && height > 0 && stride >= width * 4 && width <= 4096 && height <= 4096).then(|| {
             // Rows may be padded: copy the picture part of each.
             let mut bgra = Vec::with_capacity(width * height * 4);

@@ -251,7 +251,7 @@ impl State {
 }
 
 impl Hotline {
-    pub(super) fn open_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.open {
             return;
         }
@@ -259,6 +259,8 @@ impl Hotline {
         // they would swallow Escape without anything visibly closing.
         self.close_manage_fully(cx);
         self.close_info(cx);
+        self.keyboard.settings_return = window.focused(cx);
+        window.focus(&self.focus, cx);
         self.settings.open = true;
         self.close_password_form(cx);
         self.clear_password_inputs(cx);

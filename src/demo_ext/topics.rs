@@ -600,7 +600,7 @@ mod tests {
         assert_eq!(updates[0]["notification_settings"]["use_default_mute_for"], false);
         let (link, _) = ask(&demo, logic::link_request(FORUM, id));
         assert_eq!(link["link"], format!("https://t.me/hotlinebeta/{id}"));
-        let (_, updates) = ask(&demo, logic::draft_request(FORUM, id, "later", 1));
+        let (_, updates) = ask(&demo, logic::draft_request(FORUM, id, json!({"@type": "formattedText", "text": "later"}), 1));
         assert_eq!(updates[0]["draft_message"]["content"]["text"]["text"], "later");
 
         let (_, updates) = ask(&demo, logic::delete_request(FORUM, id));

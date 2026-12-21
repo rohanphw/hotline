@@ -173,7 +173,7 @@ pub(super) fn pill(
         .whitespace_nowrap()
         .map(|b| {
             if enabled {
-                b.cursor_pointer().hover(|s| s.opacity(0.85)).on_click(on_click)
+                crate::ui::widgets::tab_button(b).cursor_pointer().hover(|s| s.opacity(0.85)).on_click(on_click)
             } else {
                 b.opacity(0.45)
             }
@@ -239,6 +239,7 @@ impl Hotline {
 
         let profile = div()
             .id("settings-profile")
+            .map(crate::ui::widgets::tab_button)
             .mx(px(12.))
             .p(px(14.))
             .gap(px(12.))
@@ -299,6 +300,7 @@ impl Hotline {
             let dim: Rgba = if selected { theme::OUT_DIM } else { theme::TEXT_FAINT };
             div()
                 .id(("settings-menu", ix))
+                .map(crate::ui::widgets::tab_button)
                 .h(px(44.))
                 .px(px(10.))
                 .gap(px(11.))
@@ -426,7 +428,7 @@ impl Hotline {
             .child(titled(title, subtitle.map(Into::into)))
             .child(switch(value.unwrap_or(false), slide))
             .map(|row| match value {
-                Some(_) => row.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.flip(toggle, cx))),
+                Some(_) => crate::ui::widgets::tab_button(row).cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.flip(toggle, cx))),
                 None => row.opacity(0.5),
             })
             .into_any_element()
@@ -734,7 +736,7 @@ impl Hotline {
                                     }
                                 })
                                 .when(!active && !inert, |segment| {
-                                    segment
+                                    crate::ui::widgets::tab_button(segment)
                                         .cursor_pointer()
                                         .hover(|s| s.text_color(theme::TEXT))
                                         .on_click(cx.listener(move |this, _, _, cx| this.set_privacy(ix, base, cx)))
