@@ -7,80 +7,108 @@
 <p align="center">A fast, native Telegram client for macOS, written in Rust.</p>
 
 <p align="center">
+  <a href="https://github.com/rohanphw/hotline/releases/latest">Download for Apple silicon</a> ·
+  <a href="RELEASE_NOTES.md">Release notes</a> ·
+  <a href="#keyboard-shortcuts">Keyboard shortcuts</a> ·
+  <a href="#build-from-source">Build from source</a>
+</p>
+
+Hotline is an independent, unofficial Telegram client for Apple silicon Macs.
+It renders the interface with [GPUI](https://www.gpui.rs) and connects directly
+to Telegram through [TDLib](https://core.telegram.org/tdlib).
+
+<p align="center">
   <img src="assets/screenshot.jpg" width="820" alt="Hotline showing a group chat">
 </p>
 
-Hotline is an independent, unofficial Telegram client. It is built for speed:
-the interface is GPU-rendered with [GPUI](https://www.gpui.rs), lists are
-virtualized, and Telegram's own [TDLib](https://core.telegram.org/tdlib) is
-linked straight into the app. There is no web view, no helper process and no
-server in between: one binary talks directly to Telegram.
+## Install or update
 
-## Install
+Requires **macOS 12 or later on Apple silicon**. The release includes the call
+engine and is signed with Developer ID and notarized by Apple.
 
-Download the latest `Hotline-x.y.z.dmg` from
-[Releases](../../releases), open it, and drag Hotline into Applications.
+1. Download the `.dmg` from the [latest release](https://github.com/rohanphw/hotline/releases/latest).
+2. Open the disk image and drag Hotline into Applications.
+3. Launch Hotline and sign in with a QR code or your phone number.
 
-Requires macOS 12 or later on Apple silicon.
+**Already using Hotline?** Open **Settings → General → Check for updates**.
+Automatic checks run shortly after launch and every four hours when enabled.
+Hotline checks the download checksum, signing identity, app identifier and
+version before installing. If you tried a local preview with the same version
+number, quit Hotline and replace the copy in Applications manually.
 
-## Features
+## Messaging
 
-- **Sign in** with a QR code or phone number (formatted for your country as you type), login code (with resend),
-  two-step verification password (with e-mail recovery), login e-mail and
-  new-account sign-up
-- **Chats**: folders, archive, pinned chats, unread and mention counters,
-  drafts, typing indicators, online status, search across your chats and
-  public usernames
-- **Messages**: text with full formatting, replies, forwards, edits, deletes,
-  reactions, polls, photos (with an in-app viewer), videos, GIFs, stickers,
-  files, voice and audio messages, contacts, calls, service messages
-- **Markdown** as you type: `**bold**`, `__italic__`, `` `code` ``,
-  `~~strike~~`, `||spoiler||`, `[label](url)`, with ⌘B / ⌘I / ⇧⌘X / ⇧⌘M / ⇧⌘P
-- **Sending**: text, replies, edits (↑ in an empty box edits your last
-  message), files and photos by picker or drag and drop
-- **Premium**: Premium emoji statuses, verified badges, custom-emoji reactions, voice
-  message transcription; server-side Premium benefits (larger uploads, higher
-  limits) apply automatically
-- **Groups and channels**: chat info (⌘I), members and admin tools, creating
-  chats, groups and channels (⌘N), pinned messages, forwarding, mentions,
-  comments, and `t.me` links that open inside the app
-- **Voice and video messages**: play them in the app, and record your own from
-  the composer
-- **Link previews** with site, title, description and image
-- **Calls**: one-to-one voice and video calls, and group video chats with a
-  participant grid, speaking indicators and video tiles; start or end a video
-  chat, share your screen or a window, watch live streams and control call sounds
-- **Stickers and GIFs**: a picker in the message field with recent stickers,
-  your sets, search, saved GIFs and GIF search; animated stickers, custom
-  emoji, GIFs that play in place, and message effects. Use Emoji to insert a
-  custom emoji or Effects to send a private text message with an effect.
-- **Video and music**: videos play in an in-app viewer and start before the
-  download finishes; music plays in a bar above the chat with a playlist,
-  seeking, speed and the Mac's media keys
-- **Secret chats**: end-to-end encrypted chats with a key picture to compare,
-  self-destruct timers, and no forwarding
-- **Stories**: watch, react, reply and share; post your own photo or video
-  stories and see who viewed them
-- **Forum topics**: groups with topics open as a topic list, each with its own
-  history, drafts and unread count; create and manage topics
-- **Settings** (⌘,): edit your name, bio, username and photo; notification
-  preferences; privacy rules; blocked users; two-step verification; chat
-  folders; active devices; storage and cache
-- **Automatic updates** check GitHub Releases shortly after launch and every
-  four hours. Hotline verifies the download checksum, Developer ID, app
-  identity and version before installing and restarting. Use Settings →
-  General to change this preference or check manually.
-- **Mac-native**: notifications with a Dock badge, keyboard navigation (⌘K
-  search, ⌘L chat list, ⌘J composer, ⌥↑ / ⌥↓ switch chats, ⇧⌘[ / ⇧⌘]
-  switch folders), ⌘W to close the window while Hotline keeps running,
-  two-finger swipes, a true-black theme with
-  quick, subtle animations (and a Reduce Motion switch)
+- **Chats and topics** — Organize chats in folders, pin or archive them, and
+  search conversations and public usernames. Forum topics keep separate
+  histories, drafts, unread counts and notifications. Recordings stay in
+  the topic where you started them.
+- **Messages** — Reply, edit, forward to a chat or topic, vote in polls and
+  comment on channel posts. Press ↑ in an empty composer to edit your last
+  message. Hover over a timestamp for the full date and time.
+- **Attachments** — Drag files into a chat or use the paperclip. Review the
+  destination, remove files or add a caption before sending. Right-click
+  failed messages or uploads to retry when Telegram allows it.
+- **Bots** — Open the bot menu or type `/` to filter commands. Press Tab to
+  complete a command. Bots can show reply keyboards and inline buttons.
+- **Stickers and reactions** — Search sticker sets and GIFs, play animated
+  stickers, use custom emoji and send message effects. The reaction picker
+  shows choices available for the message. Some require Telegram Premium.
+- **Groups and channels** — Create groups and channels, manage members and
+  topics, pin messages and follow `t.me` links inside Hotline.
 
-### Not there yet
+## Media and calls
 
-Live streams use the first available video channel. Music shuffle, setting
-your own emoji status, editing a posted story, self-destructing photos in secret chats
-and changing the app language are unavailable.
+- Right-click an open photo to save it, copy it, jump to the original message
+  or send it as a sticker. Copy Subject requires macOS 14 or later. Protected
+  content and secret chats restrict some actions.
+- Record voice and video notes, play videos while they download and control
+  the music queue with the Mac’s media keys. Premium users can transcribe
+  voice messages. Custom emoji statuses appear alongside names.
+- Post photo and video stories, see who viewed them, and reply or react to stories.
+- Make voice and video calls, start group video chats, share a screen or
+  window and watch live streams. Configure ringtones and call sounds in Settings.
+
+## Privacy and security
+
+Enable **App Lock** in **Settings → Privacy and Security** to unlock Hotline
+with Touch ID or your Mac password. Press ⇧⌘L to lock immediately. Auto-Lock
+defaults to one minute of inactivity. Choose 5 minutes, 15 minutes, 1 hour
+or **Never** to change it. Never leaves manual locking and authentication
+at launch enabled.
+
+With App Lock enabled, notifications hide message previews and caller names.
+Calls continue while locked. App Lock protects the interface. It does not
+encrypt the local database in `~/Library/Application Support/Hotline`.
+
+Start a **secret chat** from a profile or the new-chat dialog for end-to-end
+encryption, key comparison and self-destruct timers. In Settings you can
+also manage two-step verification, active devices, blocked users and storage.
+
+## Keyboard shortcuts
+
+| Action | Shortcut |
+| --- | --- |
+| Search / new chat | ⌘K / ⌘N |
+| Focus chat list / composer | ⌘L / ⌘J |
+| Previous / next chat, including read-only channels | ⌥↑ / ⌥↓ |
+| Previous / next folder | ⇧⌘[ / ⇧⌘] |
+| Open chat menu | ⇧F10 |
+| Open settings | ⌘, |
+| Lock Hotline when App Lock is enabled | ⇧⌘L |
+| Close / reopen the window without quitting | ⌘W / ⌘0 |
+| Quit Hotline | ⌘Q |
+
+You can also reopen the window from the Dock. In the composer, format text
+with `**bold**`, `__italic__`, `` `code` ``, `~~strike~~`, `||spoiler||` and
+`[label](url)`.
+
+## Known limitations
+
+Bot web apps open in the browser. Embedded Mini Apps, bot payments, bot login
+and contact or location sharing are unavailable. Live streams use the first
+available video channel. Hotline does not yet support music shuffle, setting
+your own emoji status, editing published stories, self-destructing photos
+in secret chats or changing the interface language.
 
 ## Build from source
 
@@ -140,6 +168,16 @@ the engine up on its own. Everything runs inside the app; there is no helper
 process. Set `HOTLINE_CALL_LOG` to a file path to capture the engine's log
 for a call.
 
+### Tests
+
+Run the default suite with the engine selected by your build environment.
+To exercise the build without calls, point Cargo at an empty directory.
+
+```bash
+cargo test --locked
+HOTLINE_CALLS_PREFIX="$(mktemp -d)" cargo test --locked
+```
+
 ### Packaging
 
 ```bash
@@ -168,8 +206,6 @@ are generated from `assets/logo-source.svg` by `scripts/make_art.py`.
 | `src/calls.rs`, `engine/` | Call media: a small C interface over the media engine |
 | `src/update.rs` | Self-update from GitHub releases, with signature verification |
 | `src/demo.rs` | Offline data source used by `--demo` |
-
-Your session is stored locally in `~/Library/Application Support/Hotline`.
 
 ## License
 

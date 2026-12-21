@@ -35,7 +35,7 @@ Hotline into Applications. Replace the previous copy when prompted.
 - **Bots** now have Start and Menu controls, reply keyboards and inline
   buttons. Type `/` to filter commands, Tab to complete or click to send.
 - **Reactions** reflect what Telegram allows on each message. Expand the
-  picker for more choices, including custom emoji. Hearts display in color.
+  picker for more choices, including custom emoji.
 - **Photos** keep their proportions in chat. Right-click an open photo to
   save it, copy it, jump to its message or send it as a sticker. Copy Subject
   requires macOS 14 or later. Protected and secret chats limit these actions.
@@ -61,6 +61,8 @@ Hotline into Applications. Replace the previous copy when prompted.
   app version before replacing Hotline.
 
 ## Known limitations
+
+The red heart reaction can appear as a white symbol in the message reaction button.
 
 Bot web apps open in the browser. Embedded Mini Apps, bot payments, login
 and contact or location sharing are unavailable. Live streams use the first
