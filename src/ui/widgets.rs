@@ -146,6 +146,11 @@ pub fn name_badges(premium: bool, verified: bool, size: f32) -> impl IntoIterato
 }
 
 /// Circular icon button with a hover background.
+/// The app's logo as a rounded tile.
+pub fn logo(size: f32) -> gpui::Img {
+    gpui::img("images/logo.png").size(px(size)).flex_none().rounded(px((size * 0.3).round())).border_1().border_color(theme::EDGE)
+}
+
 pub fn icon_button(id: impl Into<ElementId>, path: &'static str, size: f32) -> Stateful<Div> {
     div()
         .id(id)

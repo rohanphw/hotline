@@ -206,6 +206,8 @@ fn toggle_key(toggle: Toggle) -> usize {
         Toggle::Banners => 2,
         Toggle::DockBadge => 3,
         Toggle::DockBounce => 4,
+        Toggle::LoopStickers => 6,
+        Toggle::CallSounds => 5,
         Toggle::ScopeEnabled(ix) => 10 + ix * 2,
         Toggle::ScopePreview(ix) => 11 + ix * 2,
     }
@@ -610,12 +612,20 @@ impl Hotline {
             ),
             section(
                 Some("Appearance"),
-                vec![self.toggle_row(
-                    "Reduce motion",
-                    Some("Turn off interface animations"),
-                    Toggle::ReduceMotion,
-                    cx,
-                )],
+                vec![
+                    self.toggle_row(
+                        "Reduce motion",
+                        Some("Turn off interface animations"),
+                        Toggle::ReduceMotion,
+                        cx,
+                    ),
+                    self.toggle_row(
+                        "Loop animated stickers",
+                        Some("Play stickers a few times instead of once"),
+                        Toggle::LoopStickers,
+                        cx,
+                    ),
+                ],
                 None,
             ),
         ]
@@ -635,6 +645,7 @@ impl Hotline {
                     Toggle::DockBounce,
                     cx,
                 ),
+                self.toggle_row("Call sounds", Some("Ringtone and tones for calls and video chats"), Toggle::CallSounds, cx),
             ],
             None,
         )];

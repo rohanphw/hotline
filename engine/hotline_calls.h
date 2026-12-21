@@ -32,6 +32,9 @@ typedef struct hc_events {
     void (*frame)(void *ctx, int source, void *pixel_buffer);
     // The engine has shut down; no callback follows this one.
     void (*stopped)(void *ctx);
+    // Screen sharing stopped on its own (the screen or window went away, or
+    // capture failed).
+    void (*screen_ended)(void *ctx);
 } hc_events;
 
 typedef struct hc_server {
@@ -67,10 +70,32 @@ int hc_max_layer(void);
 // the user has not decided yet. Returns at once; the system shows its prompt.
 void hc_request_access(int video);
 
+// ---------------------------------------------------------------------------
+// Screen sharing
+// ---------------------------------------------------------------------------
+
+// Whether the app may record the screen. With `request` set and no decision
+// made yet, macOS shows its prompt (the answer applies after a relaunch).
+int hc_screen_access(int request);
+
+typedef struct hc_capture_source {
+    char key[64];     // what hc_call_set_screen / hc_group_screen_start take
+    char title[192];  // empty for screens
+    int is_window;
+    int64_t id;
+} hc_capture_source;
+
+// Screens first, then windows that have a title. Returns how many were
+// written (at most `capacity`).
+size_t hc_capture_sources(hc_capture_source *out, size_t capacity);
+
 hc_call *hc_call_start(const hc_config *config, const hc_events *events);
 void hc_call_receive_signaling(hc_call *call, const uint8_t *data, size_t len);
 void hc_call_set_muted(hc_call *call, int muted);
 void hc_call_set_video(hc_call *call, int enabled);
+// Send a screen or window (a key from hc_capture_sources) instead of the
+// camera. NULL or "" stops sharing; the camera then follows `camera`.
+void hc_call_set_screen(hc_call *call, const char *source_key, int camera);
 int64_t hc_call_relay_id(hc_call *call);
 // Shuts the call down and frees it; `stopped` fires when that is complete.
 void hc_call_stop(hc_call *call);
@@ -100,6 +125,11 @@ typedef struct hc_group_events {
     // endpoint, or from our own camera when `endpoint` is empty.
     void (*frame)(void *ctx, const char *endpoint, void *pixel_buffer);
     void (*stopped)(void *ctx);
+    // Answer to hc_group_screen_start: what to send to Telegram to start
+    // sharing (startGroupCallScreenSharing).
+    void (*screen_payload)(void *ctx, uint32_t audio_ssrc, const char *json);
+    // Screen sharing stopped on its own.
+    void (*screen_ended)(void *ctx);
 } hc_group_events;
 
 typedef struct hc_ssrc_group {
@@ -126,6 +156,14 @@ void hc_group_set_video(hc_group *group, int enabled);
 void hc_group_set_video_channels(hc_group *group, const hc_video_channel *channels, size_t count);
 // More participants are known now: retry audio sources that could not be resolved.
 void hc_group_participants_changed(hc_group *group);
+// Screen sharing runs as a second connection beside the call. Starting it
+// emits `screen_payload`; Telegram's answer goes to
+// hc_group_screen_set_join_response. Frames of our own share arrive through
+// `frame` with the endpoint HC_SCREEN_ENDPOINT.
+#define HC_SCREEN_ENDPOINT "#screen"
+void hc_group_screen_start(hc_group *group, const char *source_key);
+void hc_group_screen_set_join_response(hc_group *group, const char *json);
+void hc_group_screen_stop(hc_group *group);
 void hc_group_stop(hc_group *group);
 
 #ifdef __cplusplus

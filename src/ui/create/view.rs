@@ -184,6 +184,7 @@ impl Hotline {
             Page::ChannelDetails => self.channel_details_page(cx),
             Page::ChannelType => self.channel_type_page(cx),
             Page::Contact => self.contact_page(cx),
+            Page::SecretPeople => self.secret_people_page(window, cx),
         };
         // Every page fills the same box, so the dialog keeps its place and
         // size (and its main button stays put) from one page to the next.
@@ -624,13 +625,36 @@ impl Hotline {
             .flex()
             .child(choice(0, ic::GROUP, 0x34c759, "New Group", Page::GroupMembers, cx))
             .child(choice(1, ic::MEGAPHONE, 0xff9f0a, "New Channel", Page::ChannelDetails, cx))
-            .child(choice(2, ic::USER_ADD, 0x3b8bff, "New Contact", Page::Contact, cx));
+            .child(choice(2, ic::USER_ADD, 0x3b8bff, "New Contact", Page::Contact, cx))
+            .child(choice(3, ic::LOCK, 0x45d483, "Secret Chat", Page::SecretPeople, cx));
 
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(choices)
+            .child(self.create_search_field(window, cx))
+            .child(self.create_people(cx))
+            .children(self.create_error().map(|error| div().flex_none().px(px(16.)).pt(px(8.)).pb(px(14.)).child(error)))
+            .into_any_element()
+    }
+
+    /// Choosing someone to start a secret chat with.
+    fn secret_people_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(16.))
+                    .pb(px(10.))
+                    .text_size(px(12.5))
+                    .line_height(px(17.))
+                    .text_color(theme::TEXT_DIM)
+                    .child("End-to-end encrypted, kept on this Mac and their device only. Nothing can be forwarded out of it."),
+            )
             .child(self.create_search_field(window, cx))
             .child(self.create_people(cx))
             .children(self.create_error().map(|error| div().flex_none().px(px(16.)).pt(px(8.)).pb(px(14.)).child(error)))

@@ -2,7 +2,7 @@
 //! jumping to a message, forwarding, mentions, Telegram links, comment
 //! threads and delete options. Rendering of the dialogs lives in `overlay`.
 
-mod logic;
+pub(crate) mod logic;
 mod overlay;
 
 use std::{collections::HashMap, ops::Range, time::Duration};
@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use logic::TgLink;
 pub(super) use logic::{BottomBar, Gone};
+pub(super) use overlay::dialog_row;
 
 use super::Hotline;
 use crate::{
@@ -53,6 +54,10 @@ pub(super) struct Forward {
     seq: u64,
     sending: bool,
     error: Option<SharedString>,
+    /// A forum was picked: its topics are offered next.
+    pub(super) forum: Option<i64>,
+    /// The search text while topics are offered, lower case.
+    pub(super) topic_query: String,
 }
 
 impl Forward {
@@ -105,8 +110,8 @@ pub struct State {
     pub(super) pinned: Vec<Pin>,
     pub(super) pinned_ix: usize,
     pinned_seq: u64,
-    /// Chat -> newest pinned message when the user hid the bar.
-    pinned_hidden: HashMap<i64, i64>,
+    /// (Chat, topic) -> newest pinned message when the user hid the bar.
+    pinned_hidden: HashMap<logic::PinPlace, i64>,
 
     /// Administrators of the open group: user -> title to show.
     admins: HashMap<i64, SharedString>,
@@ -158,7 +163,13 @@ impl State {
         let subscription = cx.subscribe_in(&forward_search, window, |this, _, event, window, cx| match event {
             InputEvent::Changed => this.forward_search_changed(cx),
             InputEvent::Submit => this.forward_pick_selected(cx),
-            InputEvent::Escape => this.close_forward(window, cx),
+            InputEvent::Escape => {
+                if this.convo.forward.as_ref().is_some_and(|f| f.forum.is_some()) {
+                    this.forward_back(cx);
+                } else {
+                    this.close_forward(window, cx);
+                }
+            }
             InputEvent::UpWhenEmpty => {}
         });
         State {
@@ -244,7 +255,7 @@ impl Hotline {
 
     /// Run `f` with the window, from somewhere that has none (a finished
     /// request, an update). Runs on the next turn of the event loop.
-    fn in_window(
+    pub(super) fn in_window(
         &self,
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
@@ -265,7 +276,7 @@ impl Hotline {
         let Some(kind) = update["@type"].as_str() else { return };
         match kind {
             "updateMessageIsPinned" => {
-                if int(&update["chat_id"]) == self.convo.chat_id && self.shows_whole_chat() {
+                if int(&update["chat_id"]) == self.convo.chat_id && self.pins_here() {
                     self.reload_pinned_soon(cx);
                 }
             }
@@ -295,10 +306,8 @@ impl Hotline {
                 let detached = self.store.open.as_ref().is_some_and(|o| {
                     o.chat_id == int(&message["chat_id"])
                         && !o.at_tail
-                        && o.thread.as_ref().is_none_or(|t| {
-                            message["topic_id"]["@type"] == "messageTopicThread"
-                                && int(&message["topic_id"]["message_thread_id"]) == t.thread_id
-                        })
+                        && !o.topic_list
+                        && o.thread.as_ref().is_none_or(|t| logic::in_thread(message, t.thread_id, t.topic))
                 });
                 if detached && message["is_outgoing"].as_bool().unwrap_or(false) {
                     self.jump_to_latest(cx);
@@ -342,9 +351,21 @@ impl Hotline {
         false
     }
 
-    /// Whether the open conversation is a chat's own history (not a thread).
+    /// Whether the open conversation is a chat's own history (not a thread,
+    /// nor a forum's list of topics).
     fn shows_whole_chat(&self) -> bool {
-        self.store.open.as_ref().is_some_and(|o| o.thread.is_none())
+        self.store.open.as_ref().is_some_and(|o| o.thread.is_none() && !o.topic_list)
+    }
+
+    /// Whether the conversation on screen has pinned messages of its own: a
+    /// chat's history or one forum topic, but not a comment thread.
+    fn pins_here(&self) -> bool {
+        self.shows_whole_chat() || self.shown_topic().is_some()
+    }
+
+    /// The forum topic on screen, if one is.
+    pub(super) fn shown_topic(&self) -> Option<i32> {
+        self.store.open.as_ref().and_then(|o| o.thread.as_ref()).map(|t| t.topic).filter(|topic| *topic != 0)
     }
 
     /// A chat (or comment thread) was just put on screen.
@@ -388,7 +409,7 @@ impl Hotline {
                 }
                 let Some(chat) = this.store.chats.get(&chat_id) else { return };
                 let (group, secret) = (chat.is_group(), matches!(chat.kind, ChatKind::Secret { .. }));
-                if this.shows_whole_chat() && !secret {
+                if this.pins_here() && !secret {
                     this.load_pinned(cx);
                 }
                 if group {
@@ -414,7 +435,7 @@ impl Hotline {
                     return;
                 }
                 this.convo.pinned_reload = None;
-                if this.convo.chat_id == chat_id && this.shows_whole_chat() {
+                if this.convo.chat_id == chat_id && this.pins_here() {
                     this.load_pinned(cx);
                 }
             })
@@ -432,6 +453,9 @@ impl Hotline {
 
     /// What belongs under the messages of the open conversation.
     pub(super) fn bottom_bar(&self, chat: &Chat) -> BottomBar {
+        if self.secret_blocks_composer(chat) {
+            return BottomBar::Secret;
+        }
         let group = self.store.group(chat);
         let bar = logic::bottom_bar(chat.kind, group, chat.permissions);
         // Comments are open to everyone unless the group insists on joining.
@@ -439,16 +463,21 @@ impl Hotline {
         if thread && matches!(bar, BottomBar::Join { .. } | BottomBar::Gone(Gone::Left)) && group.is_some_and(|g| !g.join_to_send) {
             return BottomBar::Composer;
         }
+        // A closed topic takes messages only from its creator and admins.
+        if bar == BottomBar::Composer && self.topic_closed_to_me(chat.id) {
+            return BottomBar::TopicClosed;
+        }
         bar
     }
 
     /// Whether messages can be sent to a chat (for the forward picker).
     fn can_write(&self, chat: &Chat) -> bool {
         logic::bottom_bar(chat.kind, self.store.group(chat), chat.permissions) == BottomBar::Composer
+            && !self.secret_blocks_composer(chat)
     }
 
     pub(super) fn can_pin_here(&self, chat: &Chat) -> bool {
-        self.shows_whole_chat() && logic::can_pin(chat.kind, self.store.group(chat), chat.permissions)
+        self.pins_here() && logic::can_pin(chat.kind, self.store.group(chat), chat.permissions)
     }
 
     pub(super) fn join_chat(&mut self, chat_id: i64, cx: &mut Context<Self>) {
@@ -622,10 +651,15 @@ impl Hotline {
         let chat_id = self.convo.chat_id;
         self.convo.pinned_seq += 1;
         let seq = self.convo.pinned_seq;
-        let response = self.store.td.request(json!({
+        let mut request = json!({
             "@type": "searchChatMessages", "chat_id": chat_id, "query": "", "from_message_id": 0,
             "offset": 0, "limit": 50, "filter": {"@type": "searchMessagesFilterPinned"},
-        }));
+        });
+        // In a forum topic, only what is pinned in that topic.
+        if let Some(topic) = self.shown_topic() {
+            request["topic_id"] = logic::thread_topic(0, topic);
+        }
+        let response = self.store.td.request(request);
         cx.spawn(async move |this, cx| {
             let Ok(found) = response.await else { return };
             this.update(cx, |this, cx| {
@@ -650,12 +684,17 @@ impl Hotline {
         .detach();
     }
 
+    /// The chat and topic whose pins the bar shows.
+    fn pin_place(&self) -> logic::PinPlace {
+        (self.convo.chat_id, self.shown_topic().unwrap_or(0))
+    }
+
     /// The pin the bar shows right now, with its position ("2 of 3"), unless
     /// the bar is hidden or there is nothing pinned.
     pub(super) fn shown_pin(&self) -> Option<(&Pin, usize, usize)> {
         let convo = &self.convo;
         let newest = convo.pinned.first()?;
-        if !self.shows_whole_chat() || convo.pinned_hidden.get(&convo.chat_id) == Some(&newest.id) {
+        if !self.pins_here() || logic::pin_bar_hidden(&convo.pinned_hidden, self.pin_place(), newest.id) {
             return None;
         }
         let ix = convo.pinned_ix.min(convo.pinned.len() - 1);
@@ -673,7 +712,8 @@ impl Hotline {
     /// Hide the bar until something newer is pinned.
     pub(super) fn hide_pinned(&mut self, cx: &mut Context<Self>) {
         if let Some(newest) = self.convo.pinned.first() {
-            self.convo.pinned_hidden.insert(self.convo.chat_id, newest.id);
+            let place = self.pin_place();
+            self.convo.pinned_hidden.insert(place, newest.id);
         }
         cx.notify();
     }
@@ -693,7 +733,7 @@ impl Hotline {
             json!({"@type": "unpinChatMessage", "chat_id": chat_id, "message_id": message_id})
         } else {
             // A fresh pin should be seen even if the bar was hidden before.
-            self.convo.pinned_hidden.remove(&chat_id);
+            self.convo.pinned_hidden.retain(|(chat, _), _| *chat != chat_id);
             json!({
                 "@type": "pinChatMessage", "chat_id": chat_id, "message_id": message_id,
                 "disable_notification": true, "only_for_self": false,
@@ -708,6 +748,10 @@ impl Hotline {
     /// Show a message, wherever it is: switch chats if needed, scroll to it
     /// if it is loaded, otherwise load the history around it.
     pub(super) fn jump_to_message(&mut self, chat_id: i64, message_id: i64, cx: &mut Context<Self>) {
+        // A forum's messages are only ever shown inside their topic.
+        if self.topics_jump(chat_id, message_id, cx) {
+            return;
+        }
         let here = self.store.open.as_ref().is_some_and(|o| o.chat_id == chat_id && o.thread.is_none());
         if here {
             self.jump_in_open(message_id, cx);
@@ -733,10 +777,7 @@ impl Hotline {
         }
         let chat_id = open.chat_id;
         let request = match &open.thread {
-            Some(thread) => json!({
-                "@type": "getMessageThreadHistory", "chat_id": chat_id, "message_id": thread.thread_id,
-                "from_message_id": message_id, "offset": -25, "limit": 50,
-            }),
+            Some(thread) => logic::thread_history(chat_id, thread.thread_id, thread.topic, message_id, -25, 50),
             None => json!({
                 "@type": "getChatHistory", "chat_id": chat_id, "from_message_id": message_id,
                 "offset": -25, "limit": 50, "only_local": false,
@@ -844,10 +885,7 @@ impl Hotline {
         open.loading_newer = true;
         let (chat_id, epoch) = (open.chat_id, open.epoch);
         let request = match &open.thread {
-            Some(thread) => json!({
-                "@type": "getMessageThreadHistory", "chat_id": chat_id, "message_id": thread.thread_id,
-                "from_message_id": last, "offset": -49, "limit": 50,
-            }),
+            Some(thread) => logic::thread_history(chat_id, thread.thread_id, thread.topic, last, -49, 50),
             None => json!({
                 "@type": "getChatHistory", "chat_id": chat_id, "from_message_id": last,
                 "offset": -49, "limit": 50, "only_local": false,
@@ -1079,11 +1117,13 @@ impl Hotline {
         logic::merge_mentions(formatted, &self.convo.mention_text, &mentions)
     }
 
-    /// Route a message being sent into the comment thread on screen.
+    /// Route a message being sent into the comment thread or forum topic on
+    /// screen.
     pub(super) fn convo_decorate_send(&self, request: &mut Value) {
         let Some(thread) = self.store.open.as_ref().and_then(|o| o.thread.as_ref()) else { return };
-        request["topic_id"] = json!({"@type": "messageTopicThread", "message_thread_id": thread.thread_id});
-        if !request["reply_to"].is_object() {
+        request["topic_id"] = logic::thread_topic(thread.thread_id, thread.topic);
+        // A comment answers its post; a topic message stands on its own.
+        if thread.topic == 0 && !request["reply_to"].is_object() {
             request["reply_to"] = json!({"@type": "inputMessageReplyToMessage", "message_id": thread.thread_id});
         }
     }
@@ -1214,7 +1254,14 @@ impl Hotline {
                             return;
                         }
                         let message_id = Some(int(&info["message"]["id"])).filter(|id| *id != 0);
-                        this.open_chat_when_known(chat_id, message_id, cx);
+                        // A link to a forum topic rather than to a message in it.
+                        let topic = (info["topic_id"]["@type"] == "messageTopicForum").then(|| int(&info["topic_id"]["forum_topic_id"]) as i32);
+                        match (message_id, topic) {
+                            (None, Some(topic)) => {
+                                this.when_chat_known(chat_id, cx, move |this, window, cx| this.open_topic(chat_id, topic, window, cx))
+                            }
+                            _ => this.open_chat_when_known(chat_id, message_id, cx),
+                        }
                     })
                     .ok();
                 })
@@ -1358,10 +1405,11 @@ impl Hotline {
     /// What the context menu may offer for a message: Telegram's answer if
     /// it has arrived, a sensible guess until then.
     pub(super) fn message_props(&self, message: &Message) -> Props {
-        match self.convo.props {
+        let props = match self.convo.props {
             Some((id, props)) if id == message.id => props,
             _ => self.guess_props(message),
-        }
+        };
+        self.secret_props(message.chat_id, props)
     }
 
     /// Ask Telegram what the message under the context menu allows.
@@ -1378,7 +1426,7 @@ impl Hotline {
                 let flag = |name: &str| found[name].as_bool().unwrap_or(false);
                 let props = Props {
                     edit: flag("can_be_edited") && message.is_text(),
-                    pin: flag("can_be_pinned") && this.shows_whole_chat(),
+                    pin: flag("can_be_pinned") && this.pins_here(),
                     forward: flag("can_be_forwarded"),
                     copy: flag("can_be_copied"),
                     delete_self: flag("can_be_deleted_only_for_self"),
@@ -1484,6 +1532,8 @@ impl Hotline {
             seq: 0,
             sending: false,
             error: None,
+            forum: None,
+            topic_query: String::new(),
         });
         // Saved Messages heads the list; make sure Telegram has told us of it.
         if !self.store.chats.contains_key(&me) {
@@ -1508,6 +1558,12 @@ impl Hotline {
         forward.seq += 1;
         forward.selected = 0;
         forward.error = None;
+        // Choosing a topic: the search narrows the topics.
+        if forward.forum.is_some() {
+            forward.topic_query = query.to_lowercase();
+            cx.notify();
+            return;
+        }
         let seq = forward.seq;
         if query.is_empty() {
             forward.results = None;
@@ -1547,8 +1603,9 @@ impl Hotline {
     }
 
     pub(super) fn forward_move(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let topics = self.forward_topics().map(|t| t.len());
         let Some(forward) = self.convo.forward.as_mut() else { return };
-        let count = forward.shown().len() as isize;
+        let count = topics.unwrap_or(forward.shown().len()) as isize;
         if count > 0 {
             forward.selected = (forward.selected as isize + delta).clamp(0, count - 1) as usize;
             cx.notify();
@@ -1556,32 +1613,81 @@ impl Hotline {
     }
 
     fn forward_pick_selected(&mut self, cx: &mut Context<Self>) {
-        let target = self.convo.forward.as_ref().and_then(|f| f.shown().get(f.selected).copied());
-        if let Some(chat_id) = target {
+        let Some(forward) = self.convo.forward.as_ref() else { return };
+        let selected = forward.selected;
+        if let Some(forum) = forward.forum {
+            if let Some(topic) = self.forward_topics().and_then(|t| t.get(selected).copied()) {
+                self.forward_send(forum, Some(topic), cx);
+            }
+            return;
+        }
+        if let Some(chat_id) = forward.shown().get(selected).copied() {
             self.forward_to(chat_id, cx);
         }
     }
 
+    /// The topics offered while a forum is being sent to.
+    pub(super) fn forward_topics(&self) -> Option<Vec<i32>> {
+        let forward = self.convo.forward.as_ref()?;
+        Some(self.topics_pick_view(forward.forum?, &forward.topic_query))
+    }
+
+    /// A chat was picked; a forum asks for the topic next.
     pub(super) fn forward_to(&mut self, chat_id: i64, cx: &mut Context<Self>) {
+        if !self.is_forum(chat_id) {
+            self.forward_send(chat_id, None, cx);
+            return;
+        }
+        let Some(forward) = self.convo.forward.as_mut().filter(|f| !f.sending) else { return };
+        forward.forum = Some(chat_id);
+        forward.topic_query.clear();
+        forward.selected = 0;
+        forward.error = None;
+        self.convo.forward_search.update(cx, |input, cx| input.clear(cx));
+        self.topics_pick(chat_id, "", cx);
+        cx.notify();
+    }
+
+    /// From the topics back to the chats.
+    pub(super) fn forward_back(&mut self, cx: &mut Context<Self>) {
+        let Some(forward) = self.convo.forward.as_mut().filter(|f| !f.sending) else { return };
+        forward.forum = None;
+        forward.topic_query.clear();
+        forward.selected = 0;
+        forward.error = None;
+        self.convo.forward_search.update(cx, |input, cx| input.clear(cx));
+        cx.notify();
+    }
+
+    pub(super) fn forward_send(&mut self, chat_id: i64, topic: Option<i32>, cx: &mut Context<Self>) {
         let Some(forward) = self.convo.forward.as_mut().filter(|f| !f.sending) else { return };
         forward.sending = true;
         forward.error = None;
-        let response = self.store.td.request(json!({
+        let mut request = json!({
             "@type": "forwardMessages", "chat_id": chat_id, "from_chat_id": forward.from_chat,
             "message_ids": forward.ids, "send_copy": false, "remove_caption": false,
-        }));
+        });
+        if let Some(topic) = topic {
+            request["topic_id"] = logic::thread_topic(0, topic);
+        }
+        let response = self.store.td.request(request);
         cx.spawn(async move |this, cx| {
             let result = response.await;
             this.update(cx, |this, cx| {
                 match result {
                     Ok(_) => {
                         this.convo.forward = None;
-                        let here = this.store.open.as_ref().is_some_and(|o| o.chat_id == chat_id && o.thread.is_none());
-                        let name: SharedString = if chat_id == this.store.me {
+                        let here = this.store.open.as_ref().is_some_and(|o| {
+                            o.chat_id == chat_id && o.thread.as_ref().map(|t| t.topic) == topic
+                        });
+                        let mut name: SharedString = if chat_id == this.store.me {
                             "Saved Messages".into()
                         } else {
                             this.store.chats.get(&chat_id).map(|c| c.title.clone()).unwrap_or_default()
                         };
+                        if let Some(topic) = topic {
+                            name = format!("{} · {name}", this.topic_name(chat_id, topic)).into();
+                        }
                         if here {
                             this.jump_to_latest(cx);
                         } else {
@@ -1637,7 +1743,8 @@ impl Hotline {
                 let group_id = int(&info["chat_id"]);
                 let thread_id = int(&info["message_thread_id"]);
                 this.when_chat_known(group_id, cx, move |this, window, cx| {
-                    this.show_thread(group_id, Thread { thread_id, channel_id, post_id, oldest: 0, root: Vec::new() }, &info, window, cx);
+                    let thread = Thread { thread_id, channel_id, post_id, oldest: 0, root: Vec::new(), topic: 0, last_read: 0 };
+                    this.show_thread(group_id, thread, Some(&info), "".into(), window, cx);
                 });
             })
             .ok();
@@ -1645,18 +1752,31 @@ impl Hotline {
         .detach();
     }
 
-    fn show_thread(&mut self, group_id: i64, thread: Thread, info: &Value, window: &mut Window, cx: &mut Context<Self>) {
+    /// Show a comment thread (`info` describes its post) or a forum topic
+    /// (`draft` is what was left typed in it) in place of the chat.
+    pub(super) fn show_thread(
+        &mut self,
+        group_id: i64,
+        thread: Thread,
+        info: Option<&Value>,
+        draft: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.save_draft(cx);
         self.menu = None;
+        let placeholder = if thread.topic != 0 { "Message" } else { "Comment" };
         self.store.open_thread(group_id, thread);
         // The post itself heads the thread.
-        self.store.set_thread_root(group_id, info);
+        if let Some(info) = info {
+            self.store.set_thread_root(group_id, info);
+        }
         self.reply_to = None;
         self.editing = None;
         self.at_bottom = true;
         self.composer.update(cx, |input, cx| {
-            input.set_text("", cx);
-            input.set_placeholder("Comment", cx);
+            input.set_text(draft, cx);
+            input.set_placeholder(placeholder, cx);
         });
         if let Some(open) = &self.store.open {
             let this = cx.weak_entity();
@@ -1688,9 +1808,14 @@ impl Hotline {
         cx.notify();
     }
 
-    /// "Back to channel": return to the post the comments belong to.
+    /// "Back to channel": return to the post the comments belong to. From a
+    /// forum topic, back to the forum's list of topics.
     pub(super) fn close_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(thread) = self.store.open.as_ref().and_then(|o| o.thread.clone()) else { return };
+        let Some((chat_id, thread)) = self.store.open.as_ref().and_then(|o| Some((o.chat_id, o.thread.clone()?))) else { return };
+        if thread.topic != 0 {
+            self.close_topic(chat_id, window, cx);
+            return;
+        }
         // Leave nothing typed behind as the group's own draft.
         self.composer.update(cx, |input, cx| input.clear(cx));
         self.editing = None;
@@ -1703,6 +1828,11 @@ impl Hotline {
     /// History paging for a comment thread. Returns false for an ordinary
     /// chat, whose history the caller loads itself.
     pub(super) fn convo_load_history(&mut self, cx: &mut Context<Self>) -> bool {
+        // A forum shows its topics, not one history of everything.
+        if self.store.open.as_ref().is_some_and(|o| o.topic_list) {
+            self.topics_load(cx);
+            return true;
+        }
         let Some(open) = self.store.open.as_mut() else { return false };
         let Some(thread) = open.thread.as_ref() else { return false };
         if open.loading_older || open.reached_top {
@@ -1711,10 +1841,7 @@ impl Hotline {
         open.loading_older = true;
         let (chat_id, epoch) = (open.chat_id, open.epoch);
         let (thread_id, from) = (thread.thread_id, thread.oldest);
-        let response = self.store.td.request(json!({
-            "@type": "getMessageThreadHistory", "chat_id": chat_id, "message_id": thread_id,
-            "from_message_id": from, "offset": 0, "limit": 50,
-        }));
+        let response = self.store.td.request(logic::thread_history(chat_id, thread_id, thread.topic, from, 0, 50));
         cx.spawn(async move |this, cx| {
             let result = response.await;
             this.update(cx, |this, cx| {

@@ -891,6 +891,18 @@ impl Hotline {
                 ));
             }
         }
+        // Topics, which only the owner of a supergroup can switch.
+        if let Some((chat_id, on)) = self.manage.open.and_then(|id| self.topics_forum_switch(id)) {
+            rows.push(
+                row()
+                    .id("manage-topics")
+                    .child(explained("Topics", Some("Organise the group's messages into topics".into())))
+                    .child(switch(on, None))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.topics_ask_forum(chat_id, !on, cx)))
+                    .into_any_element(),
+            );
+        }
         section(Some("Messages"), rows, None)
     }
 

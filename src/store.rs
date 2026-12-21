@@ -173,6 +173,15 @@ impl Membership {
     }
 }
 
+/// Whether a member status allows starting and managing video chats.
+fn manages_video_chats(status: &Value) -> bool {
+    match st(&status["@type"]) {
+        "chatMemberStatusCreator" => true,
+        "chatMemberStatusAdministrator" => boolean(&status["rights"]["can_manage_video_chats"]),
+        _ => false,
+    }
+}
+
 /// What is known about a basic group, supergroup or channel beyond its chat.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Group {
@@ -186,11 +195,13 @@ pub struct Group {
     pub join_by_request: bool,
     /// Only members may write, even in a channel's discussion group.
     pub join_to_send: bool,
+    /// We may start and manage video chats (owner, or an admin with that right).
+    pub manage_video_chats: bool,
 }
 
 impl Default for Group {
     fn default() -> Self {
-        Group { status: Membership::Member, active: true, upgraded_to: 0, public: false, join_by_request: false, join_to_send: true }
+        Group { status: Membership::Member, active: true, upgraded_to: 0, public: false, join_by_request: false, join_to_send: true, manage_video_chats: false }
     }
 }
 
@@ -332,11 +343,13 @@ pub struct RichText {
     pub text: SharedString,
     /// UTF-8 byte ranges, sorted by start.
     pub entities: Vec<(Range<usize>, Entity)>,
+    /// Custom emoji drawn over their placeholder emoji: byte range and id.
+    pub custom_emoji: Vec<(Range<usize>, i64)>,
 }
 
 impl RichText {
     pub fn plain(text: impl Into<SharedString>) -> Self {
-        RichText { text: text.into(), entities: Vec::new() }
+        RichText { text: text.into(), entities: Vec::new(), custom_emoji: Vec::new() }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -405,6 +418,7 @@ impl RichText {
         let at = |utf16: usize| utf16_to_utf8[utf16.min(utf16_to_utf8.len() - 1)];
 
         let mut entities = Vec::with_capacity(raw.len());
+        let mut custom_emoji = Vec::new();
         for e in raw {
             let start = at(int(&e["offset"]).max(0) as usize);
             let end = at((int(&e["offset"]) + int(&e["length"])).max(0) as usize);
@@ -442,13 +456,27 @@ impl RichText {
                 "textEntityTypeHashtag"
                 | "textEntityTypeCashtag"
                 | "textEntityTypeBotCommand" => Entity::Accent,
+                "textEntityTypeCustomEmoji" => {
+                    custom_emoji.push((start..end, int(&e["type"]["custom_emoji_id"])));
+                    continue;
+                }
                 _ => continue,
             };
             entities.push((start..end, kind));
         }
         entities.sort_by_key(|(range, _)| range.start);
-        RichText { text: text.to_string().into(), entities }
+        custom_emoji.sort_by_key(|(range, _)| range.start);
+        RichText { text: text.to_string().into(), entities, custom_emoji }
     }
+}
+
+/// A file part-way downloaded.
+#[derive(Clone, Debug, Default)]
+pub struct Partial {
+    pub path: SharedString,
+    /// Full size in bytes (0 if unknown).
+    pub size: i64,
+    pub ranges: crate::media::playback::stream::Ranges,
 }
 
 #[derive(Clone, Debug)]
@@ -458,6 +486,25 @@ pub struct Picture {
     pub height: f32,
     /// Tiny inline JPEG shown while the real file downloads.
     pub mini: Option<Arc<gpui::Image>>,
+}
+
+/// A sticker that moves: TGS or WebM, or an MP4 played as one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Animated {
+    pub kind: crate::media::anim::Kind,
+    pub file: i32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// What a message effect looks like: a small icon by the time, and the
+/// animation played over the message.
+#[derive(Clone, Debug, Default)]
+pub struct Effect {
+    pub emoji: SharedString,
+    /// Still picture of the icon (a WebP sticker or a thumbnail), or 0.
+    pub icon: i32,
+    pub animation: Option<Animated>,
 }
 
 /// "https://www.example.com/a/b" → "example.com".
@@ -491,12 +538,23 @@ pub struct PollOption {
 pub enum Content {
     Text(RichText),
     Photo { picture: Option<Picture>, caption: RichText },
-    Video { thumb: Option<Picture>, file: i32, duration: i32, gif: bool, caption: RichText },
+    /// `streaming`: laid out so it can play while downloading. `size` in bytes.
+    Video { thumb: Option<Picture>, file: i32, duration: i32, gif: bool, caption: RichText, streaming: bool, size: i64 },
     /// Round video message. `viewed` is false until it has been played.
     VideoNote { thumb: Option<Picture>, file: i32, duration: i32, viewed: bool },
-    Sticker { picture: Option<Picture>, emoji: SharedString },
+    /// `animated`: the moving sticker, when it is one (`picture` is then its still thumbnail).
+    Sticker { picture: Option<Picture>, emoji: SharedString, animated: Option<Animated> },
     Document { name: SharedString, size: i64, file: i32, caption: RichText },
-    Audio { title: SharedString, performer: SharedString, duration: i32, file: i32, caption: RichText },
+    Audio {
+        title: SharedString,
+        performer: SharedString,
+        duration: i32,
+        file: i32,
+        caption: RichText,
+        /// Album cover, when the file has one.
+        cover: Option<Picture>,
+        size: i64,
+    },
     /// `waveform` is the loudness outline (values 0..=31); `listened` is
     /// false until the message has been played.
     Voice {
@@ -574,10 +632,16 @@ pub struct Message {
     pub replies: Option<i32>,
     /// Thread this message belongs to in a discussion group, or 0.
     pub thread_id: i64,
+    /// Forum topic this message belongs to, or 0 outside forums.
+    pub topic: i32,
     /// For "pinned a message" service lines: the message that was pinned.
     pub pin_target: i64,
     /// Saving and forwarding this message is allowed.
     pub can_be_saved: bool,
+    /// Message effect shown with it (`getMessageEffect`), or 0.
+    pub effect_id: i64,
+    /// A single emoji Telegram has an animation for: drawn big and moving.
+    pub big_emoji: Option<Animated>,
 }
 
 impl Message {
@@ -627,6 +691,28 @@ pub struct Thread {
     /// The post itself (several messages for an album). It heads the thread
     /// and is not part of the thread's history, so it is kept here.
     pub root: Vec<Message>,
+    /// Set (to the topic id) when this is a forum topic rather than a comment
+    /// thread; `thread_id` then holds the same id and the channel fields are 0.
+    pub topic: i32,
+    /// For a topic: the newest message of it already read.
+    pub last_read: i64,
+}
+
+impl Thread {
+    /// One topic of a forum, shown in place of the forum's topic list.
+    pub fn topic(topic: i32, last_read: i64) -> Thread {
+        Thread { thread_id: topic as i64, channel_id: 0, post_id: 0, oldest: 0, root: Vec::new(), topic, last_read }
+    }
+
+    /// Whether a message belongs in this thread. In a forum, a message
+    /// that names no topic is in General (topic 1).
+    pub fn holds(&self, message: &Message) -> bool {
+        match self.topic {
+            0 => message.thread_id == self.thread_id,
+            1 => message.topic <= 1,
+            topic => message.topic == topic,
+        }
+    }
 }
 
 /// The chat currently on screen.
@@ -643,6 +729,9 @@ pub struct OpenChat {
     pub loading_newer: bool,
     /// Set when this shows one comment thread rather than the whole chat.
     pub thread: Option<Thread>,
+    /// A forum whose list of topics is showing: its messages are never shown
+    /// (or read) all mixed together.
+    pub topic_list: bool,
     /// Identifies the loaded window: changes whenever the messages are
     /// replaced or reset, and differs for every chat or thread opened. A
     /// history request remembers it and its answer is dropped if it moved on.
@@ -661,6 +750,7 @@ impl OpenChat {
             at_tail: true,
             loading_newer: false,
             thread,
+            topic_list: false,
         }
     }
 
@@ -668,7 +758,8 @@ impl OpenChat {
     fn accepts(&self, message: &Message) -> bool {
         self.chat_id == message.chat_id
             && self.at_tail
-            && self.thread.as_ref().is_none_or(|t| t.thread_id == message.thread_id)
+            && !self.topic_list
+            && self.thread.as_ref().is_none_or(|t| t.holds(message))
     }
 
     pub fn index_of(&self, message_id: i64) -> Option<usize> {
@@ -687,6 +778,8 @@ pub struct GroupCall {
     pub can_enable_video: bool,
     /// A broadcast fed from streaming software rather than participants.
     pub rtmp: bool,
+    /// We may end the call and rename it.
+    pub can_be_managed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -702,6 +795,8 @@ pub struct Participant {
     pub id: Sender,
     pub audio_source: u32,
     pub video: Option<ParticipantVideo>,
+    /// The screen or window they are sharing.
+    pub screen: Option<ParticipantVideo>,
     pub is_me: bool,
     pub speaking: bool,
     pub muted: bool,
@@ -790,6 +885,12 @@ pub struct Store {
     pub verified_groups: HashSet<i64>,
     /// Custom emoji id -> image file, for Premium reactions.
     custom_emoji: HashMap<i64, i32>,
+    /// Custom emoji that move, by id.
+    custom_emoji_animated: HashMap<i64, Animated>,
+    /// Message effects by id, once fetched.
+    pub effects: HashMap<i64, Effect>,
+    wanted_effects: Vec<i64>,
+    requested_effects: HashSet<i64>,
     wanted_custom_emoji: Vec<i64>,
     requested_custom_emoji: HashSet<i64>,
     /// Supergroup/channel id -> whether we may post there (owner or admin).
@@ -798,6 +899,9 @@ pub struct Store {
     files: HashMap<i32, SharedString>,
     /// How far along each running download is, 0 to 1.
     download_progress: HashMap<i32, f32>,
+    /// Downloads in progress: the partial file and which bytes of it are
+    /// written, for playing videos as they arrive.
+    partial: HashMap<i32, Partial>,
     requested_files: RefCell<HashSet<i32>>,
     lists: HashMap<ListKey, Vec<i64>>,
     dirty_lists: HashSet<ListKey>,
@@ -834,11 +938,16 @@ impl Store {
             can_post: HashMap::new(),
             verified_groups: HashSet::new(),
             custom_emoji: HashMap::new(),
+            custom_emoji_animated: HashMap::new(),
+            effects: HashMap::new(),
+            wanted_effects: Vec::new(),
+            requested_effects: HashSet::new(),
             wanted_custom_emoji: Vec::new(),
             requested_custom_emoji: HashSet::new(),
             folders: Vec::new(),
             files: HashMap::new(),
             download_progress: HashMap::new(),
+            partial: HashMap::new(),
             requested_files: RefCell::new(HashSet::new()),
             lists: HashMap::new(),
             dirty_lists: HashSet::new(),
@@ -890,15 +999,107 @@ impl Store {
 
     fn want_custom_emoji(&mut self, reactions: &[Reaction]) {
         for reaction in reactions {
-            if reaction.custom != 0 && self.requested_custom_emoji.insert(reaction.custom) {
-                self.wanted_custom_emoji.push(reaction.custom);
-            }
+            self.want_emoji_id(reaction.custom);
         }
+    }
+
+    fn want_emoji_id(&mut self, id: i64) {
+        if id != 0 && self.requested_custom_emoji.insert(id) {
+            self.wanted_custom_emoji.push(id);
+        }
+    }
+
+    /// Custom emoji in a message's text or caption.
+    fn want_content_emoji(&mut self, content: &Content) {
+        let text = match content {
+            Content::Text(text) => text,
+            Content::Photo { caption, .. }
+            | Content::Video { caption, .. }
+            | Content::Document { caption, .. }
+            | Content::Audio { caption, .. }
+            | Content::Voice { caption, .. } => caption,
+            _ => return,
+        };
+        for (_, id) in &text.custom_emoji {
+            self.want_emoji_id(*id);
+        }
+    }
+
+    /// Message effects seen in messages whose look is not known yet.
+    pub fn take_wanted_effects(&mut self) -> Vec<i64> {
+        std::mem::take(&mut self.wanted_effects)
+    }
+
+    /// Record the result of `getMessageEffect`.
+    pub fn note_effect(&mut self, effect: &Value) {
+        let id = int(&effect["id"]);
+        if id == 0 {
+            return;
+        }
+        let icon_sticker = &effect["static_icon"];
+        let icon = if st(&icon_sticker["format"]["@type"]) == "stickerFormatWebp" {
+            self.file_id(&icon_sticker["sticker"])
+        } else if present(&icon_sticker["thumbnail"]) {
+            self.file_id(&icon_sticker["thumbnail"]["file"])
+        } else {
+            0
+        };
+        let kind = &effect["type"];
+        let animation = match st(&kind["@type"]) {
+            "messageEffectTypeEmojiReaction" => self.animated_sticker(&kind["effect_animation"]),
+            // The effect around a Premium sticker is its premium animation.
+            "messageEffectTypePremiumSticker" => {
+                let sticker = &kind["sticker"];
+                let file = self.file_id(&sticker["full_type"]["premium_animation"]);
+                (file != 0).then(|| Animated {
+                    kind: crate::media::anim::Kind::Lottie,
+                    file,
+                    width: int(&sticker["width"]).max(1) as f32,
+                    height: int(&sticker["height"]).max(1) as f32,
+                })
+            }
+            _ => None,
+        };
+        self.effects.insert(id, Effect { emoji: st(&effect["emoji"]).to_string().into(), icon, animation });
+    }
+
+    /// The moving form of a sticker object, if it is TGS or WebM.
+    pub fn animated_sticker(&mut self, sticker: &Value) -> Option<Animated> {
+        let kind = match st(&sticker["format"]["@type"]) {
+            "stickerFormatTgs" => crate::media::anim::Kind::Lottie,
+            "stickerFormatWebm" => crate::media::anim::Kind::Webm,
+            _ => return None,
+        };
+        let file = self.file_id(&sticker["sticker"]);
+        (file != 0).then(|| Animated {
+            kind,
+            file,
+            width: int(&sticker["width"]).max(1) as f32,
+            height: int(&sticker["height"]).max(1) as f32,
+        })
+    }
+
+    /// The moving form of a custom emoji, once its sticker is known.
+    pub fn custom_emoji_animated(&self, id: i64) -> Option<&Animated> {
+        self.custom_emoji_animated.get(&id)
+    }
+
+    /// Whether a custom emoji's look has arrived (its picture may still be downloading).
+    pub fn custom_emoji_known(&self, id: i64) -> bool {
+        self.custom_emoji.contains_key(&id)
     }
 
     /// Custom emoji ids whose artwork still needs fetching.
     pub fn take_wanted_custom_emoji(&mut self) -> Vec<i64> {
         std::mem::take(&mut self.wanted_custom_emoji)
+    }
+
+    /// A `getCustomEmojiStickers` for these ids failed: they may be asked
+    /// for again when next seen.
+    pub fn custom_emoji_failed(&mut self, ids: &[i64]) {
+        for id in ids {
+            self.requested_custom_emoji.remove(id);
+        }
     }
 
     /// Record the result of `getCustomEmojiStickers`.
@@ -913,6 +1114,9 @@ impl Store {
             };
             if id != 0 && file != 0 {
                 self.custom_emoji.insert(id, file);
+            }
+            if let Some(animated) = self.animated_sticker(sticker).filter(|_| id != 0) {
+                self.custom_emoji_animated.insert(id, animated);
             }
         }
     }
@@ -946,6 +1150,18 @@ impl Store {
                 "@type": "downloadFile", "file_id": file_id, "priority": priority,
                 "offset": 0, "limit": 0, "synchronous": false,
             }));
+        }
+    }
+
+    /// Stop a download nothing needs any more (what has arrived is kept, and
+    /// asking for the file again carries on from there).
+    pub fn cancel_download(&mut self, file_id: i32) {
+        if file_id == 0 || self.files.contains_key(&file_id) {
+            return;
+        }
+        if self.requested_files.get_mut().remove(&file_id) {
+            self.download_progress.remove(&file_id);
+            self.td.send(json!({"@type": "cancelDownloadFile", "file_id": file_id, "only_if_pending": false}));
         }
     }
 
@@ -1006,6 +1222,19 @@ impl Store {
         } else {
             format!("{} people are typing…", active.len()).into()
         })
+    }
+
+    /// Forget typing indicators that have run out. True if any did, so the
+    /// indicator on screen needs redrawing.
+    pub fn expire_typing(&mut self) -> bool {
+        let now = Instant::now();
+        let before: usize = self.typing.values().map(Vec::len).sum();
+        for entries in self.typing.values_mut() {
+            entries.retain(|(_, _, at)| now.duration_since(*at) < TYPING_TTL);
+        }
+        self.typing.retain(|_, entries| !entries.is_empty());
+        let after: usize = self.typing.values().map(Vec::len).sum();
+        after != before
     }
 
     pub fn has_typing(&self) -> bool {
@@ -1180,13 +1409,18 @@ impl Store {
 
     /// Mark everything currently loaded in the open chat as read.
     pub fn mark_open_chat_read(&self) {
-        let Some(open) = &self.open else { return };
+        let Some(open) = self.open.as_ref().filter(|o| !o.topic_list) else { return };
         let Some(chat) = self.chats.get(&open.chat_id) else { return };
+        // A topic keeps its own place, apart from the rest of the forum.
+        let read_upto = match &open.thread {
+            Some(thread) if thread.topic != 0 => thread.last_read,
+            _ => chat.last_read_inbox,
+        };
         let unread: Vec<i64> = open
             .messages
             .iter()
             .rev()
-            .take_while(|m| m.id > chat.last_read_inbox)
+            .take_while(|m| m.id > read_upto)
             .filter(|m| !m.outgoing && m.sending == Sending::Sent)
             .map(|m| m.id)
             .collect();
@@ -1280,6 +1514,7 @@ impl Store {
                         // Absent only in backends that never deactivate groups.
                         active: group["is_active"].as_bool().unwrap_or(true),
                         upgraded_to: int(&group["upgraded_to_supergroup_id"]),
+                        manage_video_chats: manages_video_chats(&group["status"]),
                         ..Group::default()
                     },
                 );
@@ -1304,6 +1539,7 @@ impl Store {
                         public: group["usernames"]["active_usernames"].as_array().is_some_and(|names| !names.is_empty()),
                         join_by_request: boolean(&group["join_by_request"]),
                         join_to_send: boolean(&group["join_to_send_messages"]),
+                        manage_video_chats: manages_video_chats(&group["status"]),
                     },
                 );
                 if boolean(&group["verification_status"]["is_verified"]) {
@@ -1562,6 +1798,7 @@ impl Store {
             participant_count: int(&v["participant_count"]) as i32,
             can_enable_video: boolean(&v["can_enable_video"]),
             rtmp: boolean(&v["is_rtmp_stream"]),
+            can_be_managed: boolean(&v["can_be_managed"]),
         };
         if !call.active {
             self.group_participants.remove(&id);
@@ -1579,24 +1816,28 @@ impl Store {
         if order.is_empty() {
             return;
         }
-        let info = &v["video_info"];
-        let video = present(info).then(|| ParticipantVideo {
-            endpoint: st(&info["endpoint_id"]).to_string(),
-            groups: info["source_groups"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|group| {
-                    let ids = group["source_ids"].as_array().into_iter().flatten().map(|id| int(id) as u32).collect();
-                    (st(&group["semantics"]).to_string(), ids)
-                })
-                .collect(),
-            paused: boolean(&info["is_paused"]),
-        });
+        let parse_video = |info: &Value| {
+            present(info).then(|| ParticipantVideo {
+                endpoint: st(&info["endpoint_id"]).to_string(),
+                groups: info["source_groups"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|group| {
+                        let ids = group["source_ids"].as_array().into_iter().flatten().map(|id| int(id) as u32).collect();
+                        (st(&group["semantics"]).to_string(), ids)
+                    })
+                    .collect(),
+                paused: boolean(&info["is_paused"]),
+            })
+        };
+        let video = parse_video(&v["video_info"]);
+        let screen = parse_video(&v["screen_sharing_video_info"]);
         let participant = Participant {
             id,
             audio_source: int(&v["audio_source_id"]) as u32,
             video: video.filter(|video| !video.endpoint.is_empty()),
+            screen: screen.filter(|screen| !screen.endpoint.is_empty()),
             is_me: boolean(&v["is_current_user"]),
             speaking: boolean(&v["is_speaking"]),
             muted: boolean(&v["is_muted_for_all_users"]) || boolean(&v["is_muted_for_current_user"]),
@@ -1716,10 +1957,7 @@ impl Store {
         if chat.id == self.me || (self.is_muted(chat) && !message.mention) {
             return;
         }
-        let mut body = preview_text(&message.content).to_string();
-        if chat.is_group() {
-            body = format!("{}: {body}", self.short_name(message.sender));
-        }
+        let body = notification_body(chat.kind, &self.short_name(message.sender), &preview_text(&message.content));
         changes.notify.push((chat.id, chat.title.clone(), body.into()));
     }
 
@@ -1847,6 +2085,7 @@ impl Store {
             return false;
         }
         let local = &file["local"];
+        self.note_partial(id, file);
         if boolean(&local["is_downloading_completed"]) {
             self.download_progress.remove(&id);
             let path = st(&local["path"]);
@@ -1864,6 +2103,43 @@ impl Store {
             return true;
         }
         false
+    }
+
+    fn note_partial(&mut self, id: i32, file: &Value) {
+        let local = &file["local"];
+        if boolean(&local["is_downloading_completed"]) {
+            self.partial.remove(&id);
+            return;
+        }
+        let (offset, prefix) = (int(&local["download_offset"]), int(&local["downloaded_prefix_size"]));
+        let path = st(&local["path"]);
+        // No local copy any more (deleted, cache cleared), or nothing of it
+        // left: what was noted about it is stale.
+        let gone = path.is_empty() && self.partial.get(&id).is_some_and(|p| !p.path.is_empty());
+        let reset = !boolean(&local["is_downloading_active"]) && prefix <= 0 && int(&local["downloaded_size"]) <= 0;
+        if gone || reset {
+            self.partial.remove(&id);
+            return;
+        }
+        if prefix <= 0 && path.is_empty() && !self.partial.contains_key(&id) {
+            return;
+        }
+        let entry = self.partial.entry(id).or_default();
+        if !path.is_empty() && entry.path != path {
+            // A different file: its bytes start from nothing.
+            if !entry.path.is_empty() {
+                entry.ranges = Default::default();
+            }
+            entry.path = path.to_string().into();
+        }
+        entry.size = int(&file["size"]).max(int(&file["expected_size"]));
+        entry.ranges.insert(offset, offset + prefix);
+    }
+
+    /// A download in progress: where its partial file is and which bytes
+    /// are written.
+    pub fn partial(&self, file_id: i32) -> Option<&Partial> {
+        self.partial.get(&file_id)
     }
 
     fn file_id(&mut self, file: &Value) -> i32 {
@@ -1916,7 +2192,16 @@ impl Store {
             _ => Origin::Unknown,
         };
         let content = &v["content"];
-        Message {
+        let effect_id = int(&v["effect_id"]);
+        if effect_id != 0 && self.requested_effects.insert(effect_id) {
+            self.wanted_effects.push(effect_id);
+        }
+        let big_emoji = if st(&content["@type"]) == "messageAnimatedEmoji" {
+            self.animated_sticker(&content["animated_emoji"]["sticker"])
+        } else {
+            None
+        };
+        let mut message = Message {
             id: int(&v["id"]),
             chat_id: int(&v["chat_id"]),
             sender: Sender::parse(&v["sender_id"]),
@@ -1947,10 +2232,22 @@ impl Store {
             } else {
                 0
             },
+            topic: if st(&v["topic_id"]["@type"]) == "messageTopicForum" { int(&v["topic_id"]["forum_topic_id"]) as i32 } else { 0 },
             pin_target: if st(&content["@type"]) == "messagePinMessage" { int(&content["message_id"]) } else { 0 },
             // Absent only in backends that never protect content.
             can_be_saved: v["can_be_saved"].as_bool().unwrap_or(true),
+            effect_id,
+            big_emoji,
+        };
+        let secret = self.chats.get(&message.chat_id).is_some_and(|c| matches!(c.kind, ChatKind::Secret { .. }));
+        let actor = match int(&content["from_user_id"]) {
+            0 => message.sender,
+            id => Sender::User(id),
+        };
+        if let Some(line) = actor_service_line(content, &self.short_name(actor), secret) {
+            message.content = Content::Service(line.into());
         }
+        message
     }
 
     fn origin_name(&self, origin: &Value) -> SharedString {
@@ -2051,7 +2348,7 @@ impl Store {
             let id = int(id);
             if id == store.me { "You".into() } else { store.sender_name(Sender::User(id)) }
         };
-        match kind {
+        let content = match kind {
             "messageText" => Content::Text(RichText::parse(&c["text"])),
             "messageAnimatedEmoji" => Content::Text(RichText::plain(st(&c["emoji"]).to_string())),
             "messagePhoto" => Content::Photo { picture: self.photo(&c["photo"]), caption },
@@ -2063,6 +2360,8 @@ impl Store {
                     duration: int(&video["duration"]) as i32,
                     gif: false,
                     caption,
+                    streaming: boolean(&video["supports_streaming"]),
+                    size: int(&video["video"]["size"]).max(int(&video["video"]["expected_size"])),
                 }
             }
             "messageAnimation" => {
@@ -2073,6 +2372,8 @@ impl Store {
                     duration: int(&animation["duration"]) as i32,
                     gif: true,
                     caption,
+                    streaming: false,
+                    size: int(&animation["animation"]["size"]),
                 }
             }
             "messageVideoNote" => {
@@ -2094,10 +2395,11 @@ impl Store {
                 let picture = if st(&sticker["format"]["@type"]) == "stickerFormatWebp" {
                     self.picture(&sticker["sticker"], w, h, &Value::Null)
                 } else {
-                    // Animated (TGS/WebM): fall back to the static thumbnail.
+                    // Animated (TGS/WebM): the still thumbnail shows until it moves.
                     self.thumbnail(sticker)
                 };
-                Content::Sticker { picture, emoji: st(&sticker["emoji"]).to_string().into() }
+                let animated = self.animated_sticker(sticker);
+                Content::Sticker { picture, emoji: st(&sticker["emoji"]).to_string().into(), animated }
             }
             "messageDocument" => {
                 let document = &c["document"];
@@ -2118,6 +2420,14 @@ impl Store {
                     duration: int(&audio["duration"]) as i32,
                     file: self.file_id(&audio["audio"]),
                     caption,
+                    cover: present(&audio["album_cover_thumbnail"])
+                        .then(|| {
+                            let cover = &audio["album_cover_thumbnail"];
+                            let (w, h) = (int(&cover["width"]), int(&cover["height"]));
+                            self.picture(&cover["file"], w, h, &audio["album_cover_minithumbnail"])
+                        })
+                        .flatten(),
+                    size: int(&audio["audio"]["size"]).max(int(&audio["audio"]["expected_size"])),
                 }
             }
             "messageVoiceNote" => {
@@ -2210,6 +2520,16 @@ impl Store {
             "messageForumTopicCreated" => {
                 Content::Service(format!("Topic “{}” created", st(&c["name"])).into())
             }
+            "messageForumTopicEdited" => Content::Service(match st(&c["name"]) {
+                "" => "Topic icon changed".into(),
+                name => format!("Topic renamed to “{name}”").into(),
+            }),
+            "messageForumTopicIsClosedToggled" => {
+                Content::Service(if boolean(&c["is_closed"]) { "Topic closed" } else { "Topic reopened" }.into())
+            }
+            "messageForumTopicIsHiddenToggled" => {
+                Content::Service(if boolean(&c["is_hidden"]) { "General topic hidden" } else { "General topic shown" }.into())
+            }
             "messageExpiredPhoto" => Content::Service("Photo expired".into()),
             "messageExpiredVideo" => Content::Service("Video expired".into()),
             "messageChatSetTheme" => Content::Service("Chat theme changed".into()),
@@ -2220,7 +2540,46 @@ impl Store {
                 let label = humanize_type(other.trim_start_matches("message"));
                 Content::Unsupported(label.into())
             }
+        };
+        self.want_content_emoji(&content);
+        content
+    }
+}
+
+/// The text of a message notification. Secret chats never put what was said
+/// on screen outside the app; groups say who wrote.
+pub fn notification_body(kind: ChatKind, sender: &str, preview: &str) -> String {
+    match kind {
+        ChatKind::Secret { .. } => "New message".to_string(),
+        ChatKind::BasicGroup { .. } | ChatKind::Supergroup { .. } => format!("{sender}: {preview}"),
+        _ => preview.to_string(),
+    }
+}
+
+/// "1 second", "5 minutes", "1 week": a self-destruct or auto-delete time.
+pub fn self_destruct_label(seconds: i32) -> String {
+    let (count, unit) = match seconds {
+        s if s < 60 => (s, "second"),
+        s if s < 3600 => (s / 60, "minute"),
+        s if s < 86_400 => (s / 3600, "hour"),
+        s if s < 7 * 86_400 => (s / 86_400, "day"),
+        s => (s / (7 * 86_400), "week"),
+    };
+    if count == 1 { format!("1 {unit}") } else { format!("{count} {unit}s") }
+}
+
+/// Service lines that name who did something: a screenshot, or (in a secret
+/// chat) the self-destruct timer being set.
+fn actor_service_line(content: &Value, actor: &str, secret: bool) -> Option<String> {
+    match st(&content["@type"]) {
+        "messageScreenshotTaken" => Some(format!("{actor} took a screenshot")),
+        "messageChatSetMessageAutoDeleteTime" if secret => {
+            Some(match int(&content["message_auto_delete_time"]) as i32 {
+                0 => format!("{actor} turned off the self-destruct timer"),
+                time => format!("{actor} set the self-destruct timer to {}", self_destruct_label(time)),
+            })
         }
+        _ => None,
     }
 }
 
@@ -2270,8 +2629,10 @@ fn view_request(chat_id: i64, thread: Option<&Thread>, message_ids: Vec<i64>) ->
         "@type": "viewMessages", "chat_id": chat_id,
         "message_ids": message_ids, "force_read": true,
     });
-    if thread.is_some() {
-        request["source"] = json!({"@type": "messageSourceMessageThreadHistory"});
+    match thread {
+        Some(thread) if thread.topic != 0 => request["source"] = json!({"@type": "messageSourceForumTopicHistory"}),
+        Some(_) => request["source"] = json!({"@type": "messageSourceMessageThreadHistory"}),
+        None => {}
     }
     Some(request)
 }
@@ -2403,6 +2764,67 @@ mod tests {
     }
 
     #[test]
+    fn custom_emoji_are_kept_apart_from_styling() {
+        // "😀" is two UTF-16 units; the custom emoji "✨" sits at unit 6.
+        let text = RichText::parse(&json!({"text": "😀 bo ✨ x", "entities": [
+            entity(3, 2, "textEntityTypeBold"),
+            {"offset": 6, "length": 1, "type": {"@type": "textEntityTypeCustomEmoji", "custom_emoji_id": "5368324170671202286"}},
+        ]}));
+        assert_eq!(text.entities.len(), 1);
+        assert_eq!(text.custom_emoji.len(), 1);
+        let (range, id) = &text.custom_emoji[0];
+        assert_eq!((&text.text[range.clone()], *id), ("✨", 5368324170671202286));
+        // Editing keeps the placeholder emoji as plain text.
+        assert_eq!(text.to_markdown(), "😀 **bo** ✨ x");
+    }
+
+    #[test]
+    fn stickers_effects_and_custom_emoji_know_how_they_move() {
+        let mut store = Store::new(crate::td::Td::start_demo().0);
+        let file = |id: i32| json!({"id": id, "local": {"is_downloading_completed": false, "path": ""}});
+        let sticker = |id: i32, format: &str| json!({"width": 512, "height": 384, "emoji": "🐱", "format": {"@type": format},
+            "sticker": file(id), "thumbnail": {"format": {"@type": "thumbnailFormatWebp"}, "file": file(id + 1)},
+            "full_type": {"@type": "stickerFullTypeCustomEmoji", "custom_emoji_id": id.to_string()}});
+        match store.parse_content(&json!({"@type": "messageSticker", "sticker": sticker(10, "stickerFormatWebm")})) {
+            Content::Sticker { animated: Some(a), picture: Some(p), .. } => {
+                assert_eq!((a.kind, a.file, a.width, a.height), (crate::media::anim::Kind::Webm, 10, 512., 384.));
+                assert_eq!(p.file, 11);
+            }
+            other => panic!("{other:?}"),
+        }
+        match store.parse_content(&json!({"@type": "messageSticker", "sticker": sticker(20, "stickerFormatWebp")})) {
+            Content::Sticker { animated: None, picture: Some(p), .. } => assert_eq!(p.file, 20),
+            other => panic!("{other:?}"),
+        }
+
+        // Custom emoji: a moving one remembers its animation, a still one only its picture.
+        store.note_custom_emoji(&json!({"stickers": [sticker(30, "stickerFormatTgs"), sticker(40, "stickerFormatWebp")]}));
+        assert_eq!(store.custom_emoji_animated(30).map(|a| a.file), Some(30));
+        assert!(store.custom_emoji_animated(40).is_none() && store.custom_emoji_known(40));
+
+        // Effects: an emoji reaction's effect animation, or a Premium sticker's.
+        store.note_effect(&json!({"@type": "messageEffect", "id": "77", "emoji": "🔥", "is_premium": false,
+            "static_icon": sticker(50, "stickerFormatWebp"),
+            "type": {"@type": "messageEffectTypeEmojiReaction", "select_animation": sticker(60, "stickerFormatTgs"),
+                "effect_animation": sticker(70, "stickerFormatTgs")}}));
+        let fire = &store.effects[&77];
+        assert_eq!((fire.icon, fire.animation.as_ref().map(|a| a.file)), (50, Some(70)));
+        let mut premium = sticker(80, "stickerFormatTgs");
+        premium["full_type"] = json!({"@type": "stickerFullTypeRegular", "premium_animation": file(81)});
+        store.note_effect(&json!({"@type": "messageEffect", "id": 78, "emoji": "❤️",
+            "static_icon": sticker(90, "stickerFormatTgs"), "type": {"@type": "messageEffectTypePremiumSticker", "sticker": premium}}));
+        let heart = &store.effects[&78];
+        // An animated icon has its still thumbnail drawn.
+        assert_eq!((heart.icon, heart.animation.as_ref().map(|a| (a.kind, a.file))), (91, Some((crate::media::anim::Kind::Lottie, 81))));
+
+        // A message names its effect once; it is fetched once.
+        let message = json!({"@type": "message", "id": 1, "chat_id": 2, "effect_id": "77", "content": {"@type": "messageText", "text": {"text": "hi", "entities": []}}});
+        assert_eq!(store.parse_message(&message).effect_id, 77);
+        store.parse_message(&message);
+        assert_eq!(store.take_wanted_effects(), vec![77]);
+    }
+
+    #[test]
     fn utf16_offsets_become_utf8_ranges() {
         // "😀" is 2 UTF-16 units and 4 UTF-8 bytes.
         let text = rich("😀 bold", json!([entity(3, 4, "textEntityTypeBold")]));
@@ -2432,6 +2854,25 @@ mod tests {
 
         let nested = rich("bi", json!([entity(0, 2, "textEntityTypeBold"), entity(0, 2, "textEntityTypeItalic")]));
         assert_eq!(nested.to_markdown(), "**__bi__**");
+    }
+
+    #[test]
+    fn typing_expires_only_once_it_runs_out() {
+        let mut store = store();
+        let now = Instant::now();
+        store.typing.insert(1, vec![(Sender::User(7), "typing", now)]);
+        store.typing.insert(2, vec![(Sender::User(8), "typing", now - TYPING_TTL - Duration::from_millis(1))]);
+        // Chat 2's indicator has run out: it goes, chat 1's stays.
+        assert!(store.expire_typing());
+        assert!(store.typing.contains_key(&1));
+        assert!(!store.typing.contains_key(&2));
+        assert!(store.has_typing());
+        // Nothing else to expire: no redraw needed.
+        assert!(!store.expire_typing());
+        store.typing.get_mut(&1).unwrap()[0].2 = now - TYPING_TTL;
+        assert!(store.expire_typing());
+        assert!(!store.has_typing());
+        assert!(store.typing.is_empty());
     }
 
     fn store() -> Store {
@@ -2548,7 +2989,7 @@ mod tests {
     #[test]
     fn a_thread_only_takes_its_own_messages() {
         let mut store = store();
-        store.open_thread(-100, Thread { thread_id: 40, channel_id: -200, post_id: 7, oldest: 0, root: Vec::new() });
+        store.open_thread(-100, Thread { thread_id: 40, channel_id: -200, post_id: 7, oldest: 0, root: Vec::new(), topic: 0, last_read: 0 });
         store.set_thread_root(-100, &json!({"messages": [incoming(40, -100, 40)["message"]]}));
         apply(&mut store, incoming(41, -100, 40));
         apply(&mut store, incoming(42, -100, 0));
@@ -2632,7 +3073,7 @@ mod tests {
         assert!(third != second && store.merge_history(5, second, &old).is_none());
         store.open_chat(5);
         assert!(!store.window_is(5, third));
-        store.open_thread(5, Thread { thread_id: 40, channel_id: -200, post_id: 7, oldest: 0, root: Vec::new() });
+        store.open_thread(5, Thread { thread_id: 40, channel_id: -200, post_id: 7, oldest: 0, root: Vec::new(), topic: 0, last_read: 0 });
         let thread = store.open.as_ref().unwrap().epoch;
         store.open_chat(5);
         assert!(store.merge_history(5, thread, &old).is_none() && open_ids(&store).is_empty());
@@ -2644,10 +3085,83 @@ mod tests {
         let chat = view_request(-100, None, vec![3, 2]).unwrap();
         assert_eq!(chat["message_ids"], json!([3, 2]));
         assert!(chat.get("source").is_none());
-        let thread = Thread { thread_id: 40, channel_id: -200, post_id: 7, oldest: 0, root: Vec::new() };
+        let thread = Thread { thread_id: 40, channel_id: -200, post_id: 7, oldest: 0, root: Vec::new(), topic: 0, last_read: 0 };
         let read = view_request(-100, Some(&thread), vec![41]).unwrap();
         assert_eq!(read["source"]["@type"], "messageSourceMessageThreadHistory");
         assert_eq!((read["chat_id"].as_i64(), &read["message_ids"]), (Some(-100), &json!([41])));
+    }
+
+    fn in_topic(id: i64, chat: i64, topic: i64) -> Value {
+        let mut update = incoming(id, chat, 0);
+        if topic != 0 {
+            update["message"]["topic_id"] = json!({"@type": "messageTopicForum", "forum_topic_id": topic});
+        }
+        update
+    }
+
+    #[test]
+    fn a_forum_topic_only_takes_its_own_messages() {
+        let mut store = store();
+        let message = store.parse_message(&in_topic(41, -100, 7)["message"]);
+        assert_eq!((message.topic, message.thread_id), (7, 0));
+        store.open_thread(-100, Thread::topic(7, 0));
+        apply(&mut store, in_topic(41, -100, 7));
+        apply(&mut store, in_topic(42, -100, 8));
+        apply(&mut store, in_topic(43, -100, 0));
+        apply(&mut store, incoming(44, -100, 7));
+        apply(&mut store, in_topic(45, -300, 7));
+        assert_eq!(open_ids(&store), vec![41]);
+        // General also takes forum messages that name no topic.
+        store.open_thread(-100, Thread::topic(1, 0));
+        apply(&mut store, in_topic(46, -100, 1));
+        apply(&mut store, in_topic(47, -100, 0));
+        apply(&mut store, in_topic(48, -100, 7));
+        assert_eq!(open_ids(&store), vec![46, 47]);
+        // A comment thread with the same number is still a comment thread.
+        store.open_thread(-100, Thread { thread_id: 7, channel_id: -200, post_id: 3, oldest: 0, root: Vec::new(), topic: 0, last_read: 0 });
+        apply(&mut store, in_topic(49, -100, 7));
+        apply(&mut store, incoming(50, -100, 7));
+        assert_eq!(open_ids(&store), vec![50]);
+    }
+
+    #[test]
+    fn a_forum_list_shows_no_messages() {
+        let mut store = store();
+        store.open_chat(-100);
+        store.open.as_mut().unwrap().topic_list = true;
+        apply(&mut store, in_topic(41, -100, 7));
+        apply(&mut store, incoming(42, -100, 0));
+        assert!(open_ids(&store).is_empty());
+        // An ordinary chat is unchanged.
+        store.open_chat(5);
+        apply(&mut store, incoming(43, 5, 0));
+        assert_eq!(open_ids(&store), vec![43]);
+    }
+
+    #[test]
+    fn reading_a_topic_reads_only_that_topic() {
+        let topic = Thread::topic(7, 40);
+        let read = view_request(-100, Some(&topic), vec![41]).unwrap();
+        assert_eq!(read["source"]["@type"], "messageSourceForumTopicHistory");
+        assert_eq!(read["message_ids"], json!([41]));
+    }
+
+    #[test]
+    fn topic_service_messages_read_as_lines() {
+        let mut store = store();
+        let line = |store: &mut Store, content: Value| match store.parse_content(&content) {
+            Content::Service(text) => text.to_string(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(line(&mut store, json!({"@type": "messageForumTopicCreated", "name": "Plans"})), "Topic “Plans” created");
+        assert_eq!(line(&mut store, json!({"@type": "messageForumTopicEdited", "name": "Roadmap"})), "Topic renamed to “Roadmap”");
+        assert_eq!(
+            line(&mut store, json!({"@type": "messageForumTopicEdited", "name": "", "edit_icon_custom_emoji_id": true})),
+            "Topic icon changed"
+        );
+        assert_eq!(line(&mut store, json!({"@type": "messageForumTopicIsClosedToggled", "is_closed": true})), "Topic closed");
+        assert_eq!(line(&mut store, json!({"@type": "messageForumTopicIsClosedToggled", "is_closed": false})), "Topic reopened");
+        assert_eq!(line(&mut store, json!({"@type": "messageForumTopicIsHiddenToggled", "is_hidden": true})), "General topic hidden");
     }
 
     #[test]
@@ -2683,6 +3197,33 @@ mod tests {
         // An empty order removes the participant.
         store.apply_participant(7, &participant(4, "", false));
         assert_eq!(ids(&store), [Sender::User(3), Sender::User(2)]);
+    }
+
+    #[test]
+    fn screen_shares_and_video_chat_rights_are_read() {
+        let mut store = store();
+        store.apply_participant(7, &json!({
+            "participant_id": {"@type": "messageSenderUser", "user_id": 5}, "audio_source_id": 50, "order": "10",
+            "screen_sharing_video_info": {"endpoint_id": "screen5", "is_paused": true,
+                                          "source_groups": [{"semantics": "SIM", "source_ids": [7]}]}}));
+        let sharer = &store.group_participants[&7][0];
+        assert!(sharer.video.is_none());
+        let screen = sharer.screen.as_ref().unwrap();
+        assert!(screen.endpoint == "screen5" && screen.paused);
+
+        let call = store.apply_group_call(&json!({"id": 7, "is_active": true, "can_be_managed": true}));
+        assert!(store.group_calls[&call].can_be_managed);
+
+        apply(&mut store, json!({"@type": "updateSupergroup", "supergroup": {"id": 8, "status":
+            {"@type": "chatMemberStatusAdministrator", "rights": {"can_manage_video_chats": true}}}}));
+        apply(&mut store, json!({"@type": "updateSupergroup", "supergroup": {"id": 9, "status":
+            {"@type": "chatMemberStatusAdministrator", "rights": {"can_pin_messages": true}}}}));
+        apply(&mut store, json!({"@type": "updateBasicGroup", "basic_group": {"id": 10, "status":
+            {"@type": "chatMemberStatusCreator", "is_member": true}}}));
+        apply(&mut store, json!({"@type": "updateBasicGroup", "basic_group": {"id": 11, "status":
+            {"@type": "chatMemberStatusMember"}}}));
+        let manages = |key: i64| store.groups[&key].manage_video_chats;
+        assert!(manages(-8) && !manages(-9) && manages(10) && !manages(11));
     }
 
     #[test]

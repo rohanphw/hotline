@@ -208,16 +208,7 @@ impl Hotline {
         };
 
         // The logo stays put; everything under it belongs to the current step.
-        let logo = div()
-            .size(px(76.))
-            .mb(px(20.))
-            .rounded(px(24.))
-            .bg(theme::accent_gradient())
-            .shadow_lg()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(icon(ic::BOLT, 40., gpui::white()));
+        let logo = div().mb(px(20.)).child(super::widgets::logo(96.));
         let mut card = div().w_full().flex().flex_col().items_center().gap(px(12.));
 
         card = if show_phone {

@@ -16,10 +16,10 @@ use gpui::{
 };
 use serde_json::{Value, json};
 
-use super::{Hotline, motion, widgets::*};
+use super::{Hotline, motion, stickers, widgets::*};
 use crate::{
     input::{InputEvent, TextInput},
-    store::Store,
+    store::{Animated, Store},
     theme,
 };
 
@@ -57,6 +57,8 @@ pub struct Sticker {
     pub emoji: SharedString,
     pub width: i32,
     pub height: i32,
+    /// The moving form, for TGS and WebM stickers.
+    pub animated: Option<Animated>,
 }
 
 pub fn parse_sticker(store: &mut Store, v: &Value) -> Sticker {
@@ -68,6 +70,7 @@ pub fn parse_sticker(store: &mut Store, v: &Value) -> Sticker {
         emoji: st(&v["emoji"]).to_string().into(),
         width: int(&v["width"]) as i32,
         height: int(&v["height"]) as i32,
+        animated: store.animated_sticker(v),
     }
 }
 
@@ -107,6 +110,8 @@ pub struct Gif {
     pub width: i32,
     pub height: i32,
     pub duration: i32,
+    /// Size of the file in bytes (0 if unknown).
+    pub size: i64,
     /// For a search result: the query and result ids it is sent by.
     pub result: Option<(String, String)>,
 }
@@ -118,6 +123,7 @@ pub fn parse_gif(store: &mut Store, v: &Value) -> Gif {
         width: int(&v["width"]) as i32,
         height: int(&v["height"]) as i32,
         duration: int(&v["duration"]) as i32,
+        size: int(&v["animation"]["size"]).max(int(&v["animation"]["expected_size"])),
         result: None,
     }
 }
@@ -594,6 +600,11 @@ impl Hotline {
                 } else {
                     body.child(div().flex().flex_wrap().children(stickers.into_iter().enumerate().map(|(ix, sticker)| {
                         let picture = self.picture(sticker.image, CELL - 12., sticker.emoji.clone());
+                        // Animated ones move while pointed at.
+                        let picture = match &sticker.animated {
+                            Some(animated) => stickers::picker_sticker(&self.store, animated, picture, CELL - 12.),
+                            None => picture,
+                        };
                         div()
                             .id(("sticker", ix))
                             .size(px(CELL))
@@ -668,12 +679,12 @@ impl Hotline {
                             .cursor_pointer()
                             .hover(|s| s.opacity(0.88))
                             .active(|s| s.opacity(0.7));
-                        let tile = match self.store.file_path(gif.thumb) {
-                            Some(path) => tile.child(
-                                img(PathBuf::from(path.as_ref())).size_full().rounded(px(theme::RADIUS_INSET)).object_fit(ObjectFit::Cover),
-                            ),
-                            None => tile,
-                        };
+                        // Nothing is fetched for tiles scrolled out of sight.
+                        let thumb = self.store.file_path_if_ready(gif.thumb).map(|path| {
+                            img(PathBuf::from(path.as_ref())).size_full().rounded(px(theme::RADIUS_INSET)).object_fit(ObjectFit::Cover).into_any_element()
+                        });
+                        // Plays while the picker shows it.
+                        let tile = tile.children(stickers::picker_gif(&self.store, &gif, thumb, width, 104., cx.weak_entity()));
                         tile.child(
                             div()
                                 .absolute()
@@ -754,6 +765,10 @@ mod tests {
         // Animated formats can't be drawn directly: use the thumbnail.
         let animated = parse_sticker(&mut store, &sticker(8, "stickerFormatTgs", "thumbnailFormatWebp"));
         assert_eq!((animated.file, animated.image), (8, 1008));
+        // ...and moves on its own when it can.
+        let moving = animated.animated.as_ref().unwrap();
+        assert_eq!((moving.kind, moving.file, moving.width, moving.height), (crate::media::anim::Kind::Lottie, 8, 512., 480.));
+        assert!(still.animated.is_none());
         // ...and if even that is animated, fall back to the emoji.
         let video = parse_sticker(&mut store, &sticker(9, "stickerFormatWebm", "thumbnailFormatWebm"));
         assert_eq!((video.file, video.image), (9, 0));
@@ -781,7 +796,7 @@ mod tests {
         let animation = json!({"duration": 3, "width": 320, "height": 180, "animation": file(21),
             "thumbnail": {"format": {"@type": "thumbnailFormatJpeg"}, "file": file(22)}});
         let saved = parse_saved_gifs(&mut store, &json!({"animations": [animation.clone()]}));
-        assert_eq!(saved, [Gif { file: 21, thumb: 22, width: 320, height: 180, duration: 3, result: None }]);
+        assert_eq!(saved, [Gif { file: 21, thumb: 22, width: 320, height: 180, duration: 3, size: 0, result: None }]);
 
         let found = parse_gif_results(&mut store, &json!({"inline_query_id": "771", "results": [
             {"@type": "inlineQueryResultAnimation", "id": "a1", "animation": animation},
@@ -793,14 +808,14 @@ mod tests {
 
     #[test]
     fn content_uses_the_wrapped_input_types() {
-        let sticker = Sticker { file: 7, image: 7, emoji: "😀".into(), width: 512, height: 480 };
+        let sticker = Sticker { file: 7, image: 7, emoji: "😀".into(), width: 512, height: 480, animated: None };
         let content = sticker_content(&sticker);
         assert_eq!(content["@type"], "inputMessageSticker");
         assert_eq!(content["sticker"]["@type"], "inputSticker");
         assert_eq!(content["sticker"]["sticker"], json!({"@type": "inputFileId", "id": 7}));
         assert_eq!(content["emoji"], "😀");
 
-        let gif = Gif { file: 21, thumb: 22, width: 320, height: 180, duration: 3, result: None };
+        let gif = Gif { file: 21, thumb: 22, width: 320, height: 180, duration: 3, size: 0, result: None };
         let content = gif_content(&gif);
         assert_eq!(content["animation"]["@type"], "inputAnimation");
         assert_eq!(content["animation"]["animation"]["id"], 21);
@@ -832,7 +847,7 @@ mod tests {
         let recent = parse_stickers(&mut store, &ask(json!({"@type": "getRecentStickers", "is_attached": false})).0);
         assert_eq!(recent[0].file, set[0].file);
 
-        let gif = Gif { file: 901, thumb: 0, width: 320, height: 180, duration: 2, result: None };
+        let gif = Gif { file: 901, thumb: 0, width: 320, height: 180, duration: 2, size: 0, result: None };
         let (sent, _) = ask(json!({"@type": "sendMessage", "chat_id": 10, "input_message_content": gif_content(&gif)}));
         assert_eq!(sent["content"]["@type"], "messageAnimation");
     }

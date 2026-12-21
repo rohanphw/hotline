@@ -752,6 +752,11 @@ impl Hotline {
         if busy || !self.info_confirmed(Confirm::DeleteChat, cx) {
             return;
         }
+        // A secret chat is ended first; that area does both steps.
+        if self.store.chats.get(&chat_id).is_some_and(|c| matches!(c.kind, ChatKind::Secret { .. })) {
+            self.delete_secret_chat(chat_id, cx);
+            return;
+        }
         if let Some(profile) = self.info.profile.as_mut() {
             profile.busy = true;
         }

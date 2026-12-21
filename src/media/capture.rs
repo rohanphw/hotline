@@ -119,7 +119,7 @@ impl Video {
 /// Give up on a recording. Stopping the hardware blocks for a moment, so it
 /// happens on another thread; the unfinished file is deleted there.
 pub fn discard<T: Send + 'static>(recording: T) {
-    std::thread::spawn(move || drop(recording));
+    std::thread::spawn(move || objc2::rc::autoreleasepool(|_| drop(recording)));
 }
 
 /// A fresh file name for a recording in `directory` (which is created).

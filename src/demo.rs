@@ -159,6 +159,13 @@ const VOICE_1: Media = Media { id: 9001, name: "voice-1.oga", bytes: include_byt
 const VOICE_2: Media = Media { id: 9002, name: "voice-2.oga", bytes: include_bytes!("../assets/demo/voice2.oga") };
 const VIDEO_NOTE: Media = Media { id: 9003, name: "video-note.mp4", bytes: include_bytes!("../assets/demo/note.mp4") };
 const VIDEO_NOTE_THUMB: Media = Media { id: 9004, name: "video-note.jpg", bytes: include_bytes!("../assets/demo/note.jpg") };
+// A video and two pieces of music: synthesized gradients and tones.
+const CLIP: Media = Media { id: 9005, name: "clip.mp4", bytes: include_bytes!("../assets/demo/clip.mp4") };
+const CLIP_THUMB: Media = Media { id: 9006, name: "clip.jpg", bytes: include_bytes!("../assets/demo/clip.jpg") };
+const TRACK_1: Media = Media { id: 9007, name: "morning-tone.m4a", bytes: include_bytes!("../assets/demo/track1.m4a") };
+const TRACK_2: Media = Media { id: 9008, name: "evening-chord.m4a", bytes: include_bytes!("../assets/demo/track2.m4a") };
+const COVER: Media = Media { id: 9009, name: "cover.jpg", bytes: include_bytes!("../assets/demo/cover.jpg") };
+const CLIP_MINI: &str = "/9j/4AAQSkZJRgABAgAALgAtAAD//gAQTGF2YzYyLjI4LjEwMAD/2wBDAAgeHiMeIykpKSkpKTAtMDIyMjAwMDAyMjI2NjY/Pz82NjYyMjY2PDw/P0VHRUFBP0FHR0tLS1paVlZpaWyBgZv/xABbAAEAAwEBAQAAAAAAAAAAAAAAAQQCAwcFAQEBAQEAAAAAAAAAAAAAAAAFBgIEEAEBAAAAAAAAAAAAAAAAAAAAAREAAgMBAQEAAAAAAAAAAAAAAAECEQMhQTH/wAARCAAXACgDASIAAhEAAxEA/9oADAMBAAIRAxEAPwDzcGjwYakXozHVluhXmcb9CQGWSzk27PlLkiovwsUua6dEoSOl9B9W3IAOcMP/2Q==";
 const VIDEO_NOTE_MINI: &str = "/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYyLjI4LjEwMAD/2wBDAAgYGBwYHCEhISEhISckJygoKCcnJycoKCgrKyszMzMrKysoKCsrMDAzMzc5NzQ0MzQ5OTw8PEhIRUVUVFdnZ3z/xABpAAADAQEAAAAAAAAAAAAAAAAABAMFAgEBAQEBAAAAAAAAAAAAAAAABgMFBBABAQEAAgMBAAAAAAAAAAAAAAECA0ERURMSEQEAAQIFBAMBAAAAAAAAAAABAgADkTESIXHBYQQRIkFSQv/AABEIABgAGAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AMoN+zGukLwzqlh5cMpkrb3OtH2z+ZRez8XCVY4OXi1Evxr01C7bdyccSudtXD+ZYU468uQsg5g80yQcz3TE3VPoTDLfFsu+gqOg+vZwp1r/2Q==";
 
 /// Where the demo's media is unpacked so it can be played like a download.
@@ -394,16 +401,42 @@ impl Demo {
             )), 9_310, 2, "Kenji Watanabe"),
         ];
 
-        let leo = vec![
+        let mut leo = vec![
             message(1, 40, 7, t - 2 * d, text("Flight lands at 18:40, I'll take the train in.")),
             message(2, 40, ME, t - 2 * d + 5 * m, text("Great, text me when you're through customs.")),
             message(3, 40, 7, t - d - 2 * h, json!({"@type": "messageCall", "is_video": false, "duration": 312,
                 "discard_reason": {"@type": "callDiscardReasonHungUp"}})),
             message(4, 40, 7, t - d - h, text("Thanks for the call, that cleared things up.")),
         ];
+        // An animated sticker, a custom emoji, a message effect and a big emoji.
+        leo.extend(crate::demo_ext::stickers::messages(t));
 
+        // A track of the demo music, by its file.
+        let track = |id: i64, date: i64, media: &Media, title: &str, seconds: i64, downloaded: bool| {
+            let mut v = message(1, ME, ME, date, json!({"@type": "messageAudio", "caption": {"text": "", "entities": []},
+                "audio": {"duration": seconds, "title": title, "performer": "Sine Ensemble", "file_name": media.name,
+                    "mime_type": "audio/mp4", "audio": media_file(media, downloaded),
+                    "album_cover_thumbnail": {"format": {"@type": "thumbnailFormatJpeg"}, "width": 90, "height": 90,
+                        "file": media_file(&COVER, true)}}}));
+            v["id"] = json!(STEP + id);
+            v
+        };
         let saved = vec![
             message(1, ME, ME, t - 5 * d, text("Wi-Fi at the studio: ask Priya, it changes monthly")),
+            {
+                // Not downloaded yet: it streams as it arrives.
+                let mut v = message(1, ME, ME, t - 4 * d, json!({"@type": "messageVideo",
+                    "caption": {"text": "Colour test for the new display", "entities": []},
+                    "video": {"duration": 6, "width": 320, "height": 180, "file_name": CLIP.name, "mime_type": "video/mp4",
+                        "supports_streaming": true, "video": media_file(&CLIP, false),
+                        "minithumbnail": {"width": 40, "height": 23, "data": CLIP_MINI},
+                        "thumbnail": {"format": {"@type": "thumbnailFormatJpeg"}, "width": 320, "height": 180,
+                            "file": media_file(&CLIP_THUMB, true)}}}));
+                v["id"] = json!(STEP + 1);
+                v
+            },
+            track(2, t - 4 * d + 60, &TRACK_1, "Morning Tone", 12, true),
+            track(3, t - 4 * d + 120, &TRACK_2, "Evening Chord", 10, false),
             message(2, ME, ME, t - 3 * d, styled("Read later: example.com/gpui-internals", &[("example.com/gpui-internals", "textEntityTypeUrl")])),
         ];
 
@@ -417,7 +450,13 @@ impl Demo {
         Demo {
             state: Mutex::new(State {
                 next_id: 1000,
-                history: vec![(10, maya), (20, group), (30, channel), (40, leo), (ME, saved), (50, family)],
+                history: vec![
+                    (10, maya), (20, group), (30, channel), (40, leo), (ME, saved), (50, family),
+                    (crate::demo_ext::SECRET_CHAT, crate::demo_ext::secret_history()),
+                ]
+                .into_iter()
+                .chain(crate::demo_ext::topics_seed())
+                .collect(),
                 account: account(),
                 call: None,
                 video_chat: None,
@@ -500,7 +539,9 @@ impl Demo {
             out.push(json!({"@type": "updateUnreadChatCount", "chat_list": list, "total_count": 6, "unread_count": unread, "unread_unmuted_count": 2}));
         }
         out.push(json!({"@type": "updateUnreadMessageCount", "chat_list": {"@type": "chatListMain"}, "unread_count": 16, "unread_unmuted_count": 4}));
+        out.extend(crate::demo_ext::secret_initial_updates(last(crate::demo_ext::SECRET_CHAT)));
         out.extend(extra::initial_updates());
+        out.extend(crate::demo_ext::topics_initial_updates());
         out.push(json!({"@type": "updateChatUnreadMentionCount", "chat_id": 20, "unread_mention_count": 1}));
         out.push(json!({"@type": "updateConnectionState", "state": {"@type": "connectionStateReady"}}));
         out.push(json!({"@type": "updateAuthorizationState", "authorization_state": {"@type": "authorizationStateReady"}}));
@@ -596,6 +637,10 @@ impl Demo {
 
     /// Answer a request: (response, follow-up updates).
     pub fn handle(&self, request: &Value) -> (Value, Vec<Value>) {
+        // Video chats started in the demo, and screen sharing, are answered there.
+        if let Some(answer) = crate::demo_ext::handle_calls(request) {
+            return answer;
+        }
         let ok = json!({"@type": "ok"});
         let chat_id = request["chat_id"].as_i64().unwrap_or(0);
         let mut state = self.state.lock().unwrap();
@@ -670,7 +715,8 @@ impl Demo {
                 }
                 (ok, vec![json!({"@type": "updateDeleteMessages", "chat_id": chat_id, "message_ids": ids, "is_permanent": true, "from_cache": false})])
             }
-            "viewMessages" => {
+            // Reading inside a forum topic is the topics' own business.
+            "viewMessages" if request["source"]["@type"] != "messageSourceForumTopicHistory" => {
                 let last = request["message_ids"].as_array().and_then(|ids| ids.iter().filter_map(Value::as_i64).max()).unwrap_or(0);
                 let mut updates = vec![json!({"@type": "updateChatReadInbox", "chat_id": chat_id, "last_read_inbox_message_id": last, "unread_count": 0})];
                 // Seeing a message that mentions us marks the mention read.
@@ -845,13 +891,22 @@ impl Demo {
             }
             "downloadFile" => {
                 // Demo media arrives at once, by way of one progress report.
-                let Some(media) = [VOICE_1, VOICE_2, VIDEO_NOTE, VIDEO_NOTE_THUMB].into_iter().find(|m| Some(m.id as i64) == request["file_id"].as_i64()) else {
+                let all = [VOICE_1, VOICE_2, VIDEO_NOTE, VIDEO_NOTE_THUMB, CLIP, CLIP_THUMB, TRACK_1, TRACK_2, COVER];
+                let Some(media) = all.into_iter().find(|m| Some(m.id as i64) == request["file_id"].as_i64()) else {
                     return (ok, vec![]);
                 };
                 let done = media_file(&media, true);
                 let mut halfway = media_file(&media, false);
                 halfway["local"]["is_downloading_active"] = json!(true);
                 halfway["local"]["downloaded_size"] = json!(media.bytes.len() / 2);
+                // Half of what follows the requested offset, on disk already,
+                // so a video can start playing before the rest arrives.
+                let offset = request["offset"].as_i64().unwrap_or(0).clamp(0, media.bytes.len() as i64);
+                halfway["local"]["download_offset"] = json!(offset);
+                halfway["local"]["downloaded_prefix_size"] = json!((media.bytes.len() as i64 - offset) / 2);
+                if let Some(path) = media_path(&media) {
+                    halfway["local"]["path"] = json!(path);
+                }
                 (done.clone(), vec![json!({"@type": "updateFile", "file": halfway}), json!({"@type": "updateFile", "file": done})])
             }
             "openMessageContent" => {

@@ -307,6 +307,7 @@ impl Hotline {
             .pb(px(6.))
             .child(header)
             .child(search)
+            .children(self.render_story_strip(cx))
             .child(list)
             .into_any_element()
     }
@@ -354,7 +355,6 @@ impl Hotline {
         let kind_icon = match chat.kind {
             ChatKind::Channel { .. } => Some(ic::MEGAPHONE),
             ChatKind::Supergroup { .. } | ChatKind::BasicGroup { .. } => Some(ic::GROUP),
-            ChatKind::Secret { .. } => Some(ic::LOCK),
             ChatKind::Private { user_id } if store.users.get(&user_id).is_some_and(|u| u.is_bot) => Some(ic::BOT),
             _ => None,
         };
@@ -368,16 +368,20 @@ impl Hotline {
         });
         let time = chat.last.as_ref().map(|m| util::list_time(m.date)).unwrap_or_default();
 
+        // Secret chats: a green lock and title, as in the official apps.
+        let secret = matches!(chat.kind, ChatKind::Secret { .. });
         let top = div()
             .flex()
             .items_center()
             .gap(px(5.))
+            .when(secret, |line| line.child(icon(ic::LOCK, 13., super::secret::GREEN)))
             .child(
                 div()
                     .min_w_0()
                     .truncate()
                     .text_size(px(15.))
                     .font_weight(FontWeight::SEMIBOLD)
+                    .when(secret, |title| title.text_color(super::secret::GREEN))
                     .child(title),
             )
             .children(name_badges(premium, verified, 14.))
@@ -395,6 +399,14 @@ impl Hotline {
             div()
                 .child(line().text_color(theme::DANGER).child("Draft"))
                 .child(line().text_color(dim).child(chat.draft.clone()))
+        } else if let Some(topic) = self.topic_of_last_message(chat) {
+            // In a forum: the topic, then who wrote what in it.
+            let text: SharedString = if chat.preview_sender.is_empty() {
+                chat.preview.clone()
+            } else {
+                format!("{}: {}", chat.preview_sender, chat.preview).into()
+            };
+            div().child(line().child(topic)).child(line().text_color(dim).child(text))
         } else if chat.preview_sender.is_empty() {
             div().child(div().max_h(px(36.)).overflow_hidden().line_clamp(2).text_ellipsis().text_color(dim).child(chat.preview.clone()))
         } else {

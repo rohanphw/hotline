@@ -16,11 +16,15 @@ pub struct Prefs {
     pub dock_bounce: bool,
     /// Turn off interface animations.
     pub reduce_motion: bool,
+    /// Animated stickers loop a few times (off: they play once).
+    pub loop_stickers: bool,
+    /// Play the ringtone and other call sounds.
+    pub call_sounds: bool,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { auto_update: true, banners: true, dock_badge: true, dock_bounce: true, reduce_motion: false }
+        Prefs { auto_update: true, banners: true, dock_badge: true, dock_bounce: true, reduce_motion: false, call_sounds: true, loop_stickers: true }
     }
 }
 
@@ -41,6 +45,8 @@ impl Prefs {
             dock_badge: flag("dock_badge", defaults.dock_badge),
             dock_bounce: flag("dock_bounce", defaults.dock_bounce),
             reduce_motion: flag("reduce_motion", defaults.reduce_motion),
+            loop_stickers: flag("loop_stickers", defaults.loop_stickers),
+            call_sounds: flag("call_sounds", defaults.call_sounds),
         }
     }
 
@@ -51,6 +57,8 @@ impl Prefs {
             "dock_badge": self.dock_badge,
             "dock_bounce": self.dock_bounce,
             "reduce_motion": self.reduce_motion,
+            "loop_stickers": self.loop_stickers,
+            "call_sounds": self.call_sounds,
         });
         let path = path();
         if let Some(dir) = path.parent() {

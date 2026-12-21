@@ -33,6 +33,10 @@ pub enum BottomBar {
     Gone(Gone),
     /// A basic group that became the given supergroup (0 if unknown).
     Upgraded { supergroup: i64 },
+    /// A forum topic that was closed; only its creator and admins may write.
+    TopicClosed,
+    /// A secret chat that isn't ready yet or has ended; drawn by `secret`.
+    Secret,
 }
 
 pub fn bottom_bar(kind: ChatKind, group: Option<&Group>, permissions: Permissions) -> BottomBar {
@@ -101,6 +105,53 @@ pub fn can_pin(kind: ChatKind, group: Option<&Group>, permissions: Permissions) 
                 _ => false,
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Threads: comment threads and forum topics
+// ---------------------------------------------------------------------------
+
+/// Which part of a chat a message is sent to: a forum topic (`topic` is its
+/// id) or the comment thread rooted at `thread_id`.
+pub fn thread_topic(thread_id: i64, topic: i32) -> Value {
+    if topic != 0 {
+        json!({"@type": "messageTopicForum", "forum_topic_id": topic})
+    } else {
+        json!({"@type": "messageTopicThread", "message_thread_id": thread_id})
+    }
+}
+
+/// A page of a thread's history, from `from` (0: the newest) with the usual
+/// `offset` and `limit` of the history requests.
+pub fn thread_history(chat_id: i64, thread_id: i64, topic: i32, from: i64, offset: i32, limit: i32) -> Value {
+    if topic != 0 {
+        json!({
+            "@type": "getForumTopicHistory", "chat_id": chat_id, "forum_topic_id": topic,
+            "from_message_id": from, "offset": offset, "limit": limit,
+        })
+    } else {
+        json!({
+            "@type": "getMessageThreadHistory", "chat_id": chat_id, "message_id": thread_id,
+            "from_message_id": from, "offset": offset, "limit": limit,
+        })
+    }
+}
+
+/// Whether a message as TDLib describes it belongs to a thread.
+pub fn in_thread(message: &Value, thread_id: i64, topic: i32) -> bool {
+    let id = |v: &Value| match v {
+        Value::Number(n) => n.as_i64().unwrap_or(0),
+        Value::String(s) => s.parse().unwrap_or(0),
+        _ => 0,
+    };
+    let topic_id = &message["topic_id"];
+    if topic != 0 {
+        let forum = topic_id["@type"] == "messageTopicForum";
+        // A forum message that names no topic is in General (topic 1).
+        (forum && id(&topic_id["forum_topic_id"]) == topic as i64) || (topic == 1 && !forum)
+    } else {
+        topic_id["@type"] == "messageTopicThread" && id(&topic_id["message_thread_id"]) == thread_id
     }
 }
 
@@ -203,7 +254,10 @@ pub fn parse_link(url: &str) -> Option<TgLink> {
             "privatepost" => {
                 let channel = get("channel")?.parse::<i64>().ok().filter(|n| *n > 0)?;
                 let post = get("post")?.parse::<i64>().ok().filter(|n| *n > 0)?;
-                Some(TgLink::PrivatePost(format!("https://t.me/c/{channel}/{post}")))
+                match get("topic").and_then(|topic| topic.parse::<i64>().ok()).filter(|n| *n > 0) {
+                    Some(topic) => Some(TgLink::PrivatePost(format!("https://t.me/c/{channel}/{topic}/{post}"))),
+                    None => Some(TgLink::PrivatePost(format!("https://t.me/c/{channel}/{post}"))),
+                }
             }
             "user" => Some(TgLink::User(get("id")?.parse::<i64>().ok().filter(|n| *n > 0)?)),
             "openmessage" => Some(TgLink::User(get("user_id")?.parse::<i64>().ok().filter(|n| *n > 0)?)),
@@ -246,6 +300,11 @@ pub fn parse_link(url: &str) -> Option<TgLink> {
         }
         [first, hash] if first.eq_ignore_ascii_case("joinchat") => {
             is_invite_hash(hash).then(|| TgLink::Invite(format!("https://t.me/+{hash}")))
+        }
+        // "c/channel/topic/post" keeps the topic, which TDLib reads too.
+        [first, channel, topic, post] if *first == "c" => {
+            let (channel, topic, post) = (number(channel)?, number(topic)?, number(post)?);
+            Some(TgLink::PrivatePost(format!("https://t.me/c/{channel}/{topic}/{post}")))
         }
         [first, channel, .., post] if *first == "c" => {
             let (channel, post) = (number(channel)?, number(post)?);
@@ -455,9 +514,35 @@ pub fn merge_mentions(mut formatted: Value, raw: &str, mentions: &[PendingMentio
     formatted
 }
 
+// ---------------------------------------------------------------------------
+// Pinned bar
+// ---------------------------------------------------------------------------
+
+/// Where the pinned bar was hidden: a chat, and the forum topic in it (0
+/// outside topics). Each topic has its own pins, so its own bar.
+pub type PinPlace = (i64, i32);
+
+/// Whether the bar stays hidden: it was hidden here while `newest` was the
+/// newest pin, and nothing newer has been pinned since.
+pub fn pin_bar_hidden(hidden: &std::collections::HashMap<PinPlace, i64>, place: PinPlace, newest: i64) -> bool {
+    hidden.get(&place) == Some(&newest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_bar_is_hidden_per_topic() {
+        let mut hidden = std::collections::HashMap::new();
+        hidden.insert((-100, 7), 50);
+        assert!(pin_bar_hidden(&hidden, (-100, 7), 50));
+        // Another topic of the same forum, or the chat itself, still shows its bar.
+        assert!(!pin_bar_hidden(&hidden, (-100, 9), 50));
+        assert!(!pin_bar_hidden(&hidden, (-100, 0), 50));
+        // Something newer pinned in that topic shows again.
+        assert!(!pin_bar_hidden(&hidden, (-100, 7), 60));
+    }
 
     const GROUP: ChatKind = ChatKind::Supergroup { id: 1 };
     const CHANNEL: ChatKind = ChatKind::Channel { id: 1 };
@@ -557,6 +642,39 @@ mod tests {
     }
 
     #[test]
+    fn threads_and_topics_are_addressed_apart() {
+        // Comment threads are as they always were.
+        assert_eq!(thread_topic(40, 0), json!({"@type": "messageTopicThread", "message_thread_id": 40}));
+        let comments = thread_history(-100, 40, 0, 0, 0, 50);
+        assert_eq!(comments["@type"], "getMessageThreadHistory");
+        assert_eq!((comments["message_id"].as_i64(), comments["limit"].as_i64()), (Some(40), Some(50)));
+        // A topic is named by its own id.
+        assert_eq!(thread_topic(7, 7), json!({"@type": "messageTopicForum", "forum_topic_id": 7}));
+        let topic = thread_history(-100, 7, 7, 99, -25, 50);
+        assert_eq!(topic["@type"], "getForumTopicHistory");
+        assert_eq!((topic["forum_topic_id"].as_i64(), topic["from_message_id"].as_i64(), topic["offset"].as_i64()), (Some(7), Some(99), Some(-25)));
+        assert!(topic.get("message_id").is_none());
+
+        let comment = json!({"topic_id": {"@type": "messageTopicThread", "message_thread_id": 40}});
+        let in_topic = json!({"topic_id": {"@type": "messageTopicForum", "forum_topic_id": 7}});
+        let loose = json!({"id": 1});
+        assert!(in_thread(&comment, 40, 0) && !in_thread(&comment, 41, 0) && !in_thread(&in_topic, 7, 0));
+        assert!(in_thread(&in_topic, 7, 7) && !in_thread(&in_topic, 8, 8) && !in_thread(&comment, 40, 40));
+        // Forum messages that name no topic are in General.
+        assert!(in_thread(&loose, 0, 1) && !in_thread(&loose, 0, 7));
+    }
+
+    #[test]
+    fn topic_links_keep_their_topic() {
+        assert_eq!(parse_link("https://t.me/c/1234567/3/89"), Some(TgLink::PrivatePost("https://t.me/c/1234567/3/89".into())));
+        assert_eq!(parse_link("tg://privatepost?channel=123&post=4&topic=3"), Some(TgLink::PrivatePost("https://t.me/c/123/3/4".into())));
+        assert_eq!(parse_link("https://t.me/hotlinebeta/5/19"), chat("hotlinebeta", Some(19)));
+        // A link to a topic itself names its first message.
+        assert_eq!(parse_link("https://t.me/hotlinebeta/5"), chat("hotlinebeta", Some(5)));
+        assert_eq!(parse_link("https://t.me/c/1234567/0/89"), None);
+    }
+
+    #[test]
     fn pinned_bar_cycles_to_older_and_wraps() {
         assert_eq!(next_pinned(0, 3), 1);
         assert_eq!(next_pinned(1, 3), 2);
@@ -594,7 +712,7 @@ mod tests {
         assert_eq!(parse_link("https://t.me/durov/123?comment=5"), chat("durov", Some(123)));
         assert_eq!(parse_link("https://t.me/somegroup/4/123"), chat("somegroup", Some(123)));
         assert_eq!(parse_link("https://t.me/c/1234567/89"), Some(TgLink::PrivatePost("https://t.me/c/1234567/89".into())));
-        assert_eq!(parse_link("https://t.me/c/1234567/3/89"), Some(TgLink::PrivatePost("https://t.me/c/1234567/89".into())));
+        assert_eq!(parse_link("https://t.me/c/1234567/3/89"), Some(TgLink::PrivatePost("https://t.me/c/1234567/3/89".into())));
         assert_eq!(parse_link("https://t.me/durov/0"), None);
         assert_eq!(parse_link("https://t.me/durov/abc"), None);
         assert_eq!(parse_link("https://t.me/c/abc/1"), None);

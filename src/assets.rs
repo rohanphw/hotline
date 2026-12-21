@@ -106,6 +106,9 @@ fn icon(name: &str) -> Option<&'static str> {
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        if path == "images/logo.png" {
+            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/logo.png"))));
+        }
         let name = path.strip_prefix("icons/").and_then(|p| p.strip_suffix(".svg"));
         Ok(name.and_then(icon).map(|svg| Cow::Borrowed(svg.as_bytes())))
     }

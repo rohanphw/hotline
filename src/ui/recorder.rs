@@ -243,6 +243,11 @@ impl Hotline {
         .detach();
     }
 
+    /// A voice or video message is being recorded.
+    pub(super) fn recorder_busy(&self) -> bool {
+        self.recorder.active.is_some()
+    }
+
     /// Escape: true if there was a recording to cancel.
     pub(super) fn recorder_dismiss(&mut self, cx: &mut Context<Self>) -> bool {
         let recording = self.recorder.active.is_some();
@@ -595,7 +600,7 @@ impl Hotline {
     fn recorder_chat_action(&self, chat_id: i64, thread: Option<i64>, action: Value) {
         let mut request = json!({"@type": "sendChatAction", "chat_id": chat_id, "action": action});
         if let Some(thread) = thread {
-            request["topic_id"] = json!({"@type": "messageTopicThread", "message_thread_id": thread});
+            request["topic_id"] = self.topics_action_topic(thread);
         }
         self.store.td.send(request);
     }

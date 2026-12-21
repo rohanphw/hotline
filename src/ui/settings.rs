@@ -113,6 +113,8 @@ enum Toggle {
     Banners,
     DockBadge,
     DockBounce,
+    LoopStickers,
+    CallSounds,
     ScopeEnabled(usize),
     ScopePreview(usize),
 }
@@ -527,6 +529,8 @@ impl Hotline {
             Toggle::Banners => self.prefs.banners,
             Toggle::DockBadge => self.prefs.dock_badge,
             Toggle::DockBounce => self.prefs.dock_bounce,
+            Toggle::LoopStickers => self.prefs.loop_stickers,
+            Toggle::CallSounds => self.prefs.call_sounds,
             Toggle::ScopeEnabled(ix) => model::scope_enabled(scope(ix)?),
             Toggle::ScopePreview(ix) => model::scope_preview(scope(ix)?),
         })
@@ -549,6 +553,16 @@ impl Hotline {
                 self.refresh_dock_badge();
             }
             Toggle::DockBounce => self.prefs.dock_bounce = value,
+            Toggle::LoopStickers => {
+                self.prefs.loop_stickers = value;
+                super::stickers::set_loop(value);
+            }
+            Toggle::CallSounds => {
+                self.prefs.call_sounds = value;
+                if !value {
+                    crate::media::tones::stop();
+                }
+            }
             Toggle::ScopeEnabled(ix) | Toggle::ScopePreview(ix) => {
                 self.change_scope(ix, toggle, value, cx);
                 cx.notify();

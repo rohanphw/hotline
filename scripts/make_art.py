@@ -4,7 +4,8 @@
     python3 -m venv .venv && .venv/bin/pip install pillow
     .venv/bin/python scripts/make_art.py
 
-Writes assets/Hotline.icns, assets/icon.png and assets/dmg-background{,@2x}.png.
+Reads assets/logo-source.png (the logo artwork).
+Writes assets/Hotline.icns, assets/icon.png, assets/logo.png and assets/dmg-background{,@2x}.png.
 """
 import math
 import os
@@ -15,7 +16,8 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS = os.path.join(ROOT, "assets")
-BLUE_TOP, BLUE_BOTTOM = (96, 168, 255), (30, 104, 236)
+# Accents taken from the logo: white line work and its one red dot.
+INK, RED = (245, 245, 247), (214, 40, 40)
 
 
 def superellipse_mask(size, inset, n=5.0):
@@ -44,47 +46,34 @@ def vertical_gradient(size, top, bottom):
     return image
 
 
-def bolt_points(cx, cy, h):
-    """A lightning bolt centred on (cx, cy) with height h."""
-    shape = [(0.16, -0.50), (-0.30, 0.07), (-0.02, 0.07), (-0.14, 0.50), (0.32, -0.10), (0.04, -0.10)]
-    return [(cx + x * h, cy + y * h) for x, y in shape]
-
-
 def make_icon(size=1024):
+    """The logo artwork (assets/logo-source.png, white on black) on a black tile."""
     scale = 2
     big = size * scale
+    inset = 100 * scale // 2
     canvas = Image.new("RGBA", (big, big), (0, 0, 0, 0))
 
-    # Body: near-black tile with a faint top-to-bottom lift.
-    body = vertical_gradient(big, (30, 30, 34), (4, 4, 6)).convert("RGBA")
-    mask = superellipse_mask(big, inset=100 * scale // 2)
-    canvas.paste(body, (0, 0), mask)
+    # Body: a true black tile; the artwork brings its own black ground.
+    mask = superellipse_mask(big, inset=inset)
+    tile = Image.new("RGBA", (big, big), (0, 0, 0, 255))
+    art = Image.open(os.path.join(ASSETS, "logo-source.png")).convert("RGB")
+    # A little air around the artwork so nothing touches the tile's edge.
+    side = round((big - 2 * inset) * 0.92)
+    art = art.resize((side, side), Image.LANCZOS)
+    tile.paste(art, ((big - side) // 2, (big - side) // 2))
+    canvas.paste(tile, (0, 0), mask)
 
     # Hairline rim so the tile reads on dark wallpapers.
-    rim = ImageChops.subtract(mask, superellipse_mask(big, inset=100 * scale // 2 + 5 * scale))
-    canvas.paste(Image.new("RGBA", (big, big), (255, 255, 255, 18)), (0, 0), rim)
-
-    # Soft blue glow behind the bolt.
-    glow = Image.new("RGBA", (big, big), (0, 0, 0, 0))
-    ImageDraw.Draw(glow).polygon(bolt_points(big / 2, big / 2, big * 0.52), fill=(46, 124, 255, 150))
-    glow = glow.filter(ImageFilter.GaussianBlur(big * 0.06))
-    glow.putalpha(ImageChops.multiply(glow.getchannel("A"), mask))
-    canvas = Image.alpha_composite(canvas, glow)
-
-    # The bolt, with rounded joins, filled with the brand gradient.
-    bolt_mask = Image.new("L", (big, big), 0)
-    draw = ImageDraw.Draw(bolt_mask)
-    points = bolt_points(big / 2, big / 2, big * 0.50)
-    draw.polygon(points, fill=255)
-    # Round every corner: thicken each edge and cap the vertices with discs.
-    radius = big * 0.011
-    for a, b in zip(points, points[1:] + points[:1]):
-        draw.line([a, b], fill=255, width=int(radius * 2))
-    for x, y in points:
-        draw.ellipse([x - radius, y - radius, x + radius, y + radius], fill=255)
-    canvas.paste(vertical_gradient(big, BLUE_TOP, BLUE_BOTTOM).convert("RGBA"), (0, 0), bolt_mask)
+    rim = ImageChops.subtract(mask, superellipse_mask(big, inset=inset + 5 * scale))
+    canvas.paste(Image.new("RGBA", (big, big), (255, 255, 255, 34)), (0, 0), rim)
 
     return canvas.resize((size, size), Image.LANCZOS)
+
+
+def make_app_logo(size=256):
+    """The square logo shown inside the app (sign-in and empty states)."""
+    art = Image.open(os.path.join(ASSETS, "logo-source.png")).convert("RGB")
+    art.resize((size, size), Image.LANCZOS).save(os.path.join(ASSETS, "logo.png"), optimize=True)
 
 
 def make_icns(icon):
@@ -121,7 +110,7 @@ def make_dmg_background(width=660, height=420, scale=1):
     # Two soft pools of light where the icons sit.
     light = Image.new("RGB", (w, h), (0, 0, 0))
     draw = ImageDraw.Draw(light)
-    for cx, color in ((170, (22, 60, 130)), (490, (38, 38, 44))):
+    for cx, color in ((170, (44, 44, 50)), (490, (38, 38, 44))):
         r = 150 * scale
         draw.ellipse([cx * scale - r, 205 * scale - r, cx * scale + r, 205 * scale + r], fill=color)
     image = ImageChops.add(image, light.filter(ImageFilter.GaussianBlur(70 * scale)))
@@ -138,10 +127,10 @@ def make_dmg_background(width=660, height=420, scale=1):
     y, x0, x1 = 205 * scale, 270 * scale, 390 * scale
     for i in range(x0, x1 - 22 * scale, 14 * scale):
         k = (i - x0) / (x1 - x0)
-        shade = tuple(round(70 + (BLUE_TOP[c] - 70) * k) for c in range(3))
+        shade = tuple(round(70 + (INK[c] - 70) * k) for c in range(3))
         draw.rounded_rectangle([i, y - 2 * scale, i + 8 * scale, y + 2 * scale], radius=2 * scale, fill=shade)
     head = 13 * scale
-    draw.line([(x1 - head, y - head), (x1 + 2 * scale, y), (x1 - head, y + head)], fill=BLUE_TOP, width=4 * scale, joint="curve")
+    draw.line([(x1 - head, y - head), (x1 + 2 * scale, y), (x1 - head, y + head)], fill=RED, width=4 * scale, joint="curve")
 
     # Mid-grey chips under the Finder labels, so the file names stay readable
     # whether Finder draws them in black (light mode) or white (dark mode).
@@ -159,6 +148,7 @@ def make_dmg_background(width=660, height=420, scale=1):
 if __name__ == "__main__":
     os.makedirs(ASSETS, exist_ok=True)
     make_icns(make_icon())
+    make_app_logo()
     make_dmg_background(scale=1)
     make_dmg_background(scale=2)
     print("Wrote icon and DMG artwork to", ASSETS)

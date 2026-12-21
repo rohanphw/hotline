@@ -1,7 +1,10 @@
 //! One-to-one calls: the incoming-call prompt, the in-call screen and the
 //! compact bar shown while a call is minimized.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
 
 use gpui::{
     AnyElement, Context, Div, FontWeight, ObjectFit, Rgba, SharedString, Stateful, SystemNotification,
@@ -11,7 +14,8 @@ use serde_json::json;
 
 use super::{Hotline, auth::drag_strip, motion, widgets::*};
 use crate::{
-    calls::{self, Link},
+    calls::{self, CaptureSource, Link},
+    media::tones::{self, Tone as Sound},
     store::{Call, CallEnd, CallState},
     theme, util,
 };
@@ -23,6 +27,26 @@ const ANSWER: Rgba = theme::hex(0x30d158);
 
 /// Longest side of the picture-in-picture view of our own camera.
 const PREVIEW_MAX: f32 = 220.;
+
+/// The icon for screen sharing.
+pub(super) const SCREEN_ICON: &str = "icons/screen-share.svg";
+
+/// Where macOS keeps the Screen Recording permission.
+const SCREEN_SETTINGS: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+
+/// macOS asked about screen recording once this session; later attempts go
+/// straight to System Settings.
+static SCREEN_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// The ring that fits a call's state, if any: the ringtone while an incoming
+/// call waits for us, the ringback while the other side's device rings.
+pub(super) fn ringing_tone(state: &CallState, outgoing: bool) -> Option<Sound> {
+    match state {
+        CallState::Pending { .. } if !outgoing => Some(Sound::Ringtone),
+        CallState::Pending { received: true } => Some(Sound::Ringback),
+        _ => None,
+    }
+}
 
 fn frame_size(frame: &calls::Frame) -> (f32, f32) {
     use objc2_core_video::{CVPixelBufferGetHeight, CVPixelBufferGetWidth};
@@ -55,6 +79,12 @@ pub struct State {
     remote_muted: bool,
     remote_frame: Option<calls::Frame>,
     local_frame: Option<calls::Frame>,
+    /// We are sending a screen or window instead of the camera.
+    pub sharing: bool,
+    /// Screens and windows offered for sharing, while the picker is open.
+    picker: Option<Vec<CaptureSource>>,
+    /// The hang-up chime has played for this call.
+    end_sound: bool,
 }
 
 fn call_tag(call_id: i32) -> String {
@@ -114,7 +144,7 @@ impl Hotline {
         self.request_logged(
             json!({
                 "@type": "discardCall", "call_id": call_id, "is_disconnected": disconnected,
-                "invite_link": "", "duration": duration, "is_video": video || self.call.camera,
+                "invite_link": "", "duration": duration, "is_video": video || self.call.camera || self.call.sharing,
                 "connection_id": relay.to_string(),
             }),
             cx,
@@ -130,14 +160,120 @@ impl Hotline {
     }
 
     fn toggle_call_camera(&mut self, cx: &mut Context<Self>) {
-        self.call.camera = !self.call.camera;
-        if let Some(session) = &self.call.session {
+        let was_sharing = self.call.sharing;
+        (self.call.camera, self.call.sharing) = camera_pressed(self.call.camera, self.call.sharing);
+        if was_sharing {
+            // The camera takes the place of the shared screen.
+            if let Some(session) = &self.call.session {
+                session.set_screen(None, self.call.camera);
+            }
+        } else if let Some(session) = &self.call.session {
             session.set_video(self.call.camera);
         }
         if !self.call.camera {
             self.call.local_frame = None;
         }
         cx.notify();
+    }
+
+    // -- screen sharing ------------------------------------------------------
+
+    /// What can be shared, once macOS allows screen recording. Without that
+    /// permission this explains where to give it and returns `None`.
+    pub(super) fn screen_sources(&mut self, cx: &mut Context<Self>) -> Option<Vec<CaptureSource>> {
+        if self.demo {
+            // Nothing is captured in demo mode; sharing is only shown.
+            return Some(vec![CaptureSource { key: "demo".into(), title: String::new(), window: false }]);
+        }
+        if !calls::screen_access(false) {
+            if SCREEN_ASKED.swap(true, Ordering::Relaxed) {
+                cx.open_url(SCREEN_SETTINGS);
+            } else {
+                // Shows macOS's own prompt the first time.
+                calls::screen_access(true);
+            }
+            self.show_notice(
+                "To share your screen, allow Hotline under System Settings › Privacy & Security › Screen & System Audio Recording, then reopen Hotline.",
+                cx,
+            );
+            return None;
+        }
+        let sources = calls::capture_sources();
+        if sources.is_empty() {
+            self.show_notice("There's no screen to share.", cx);
+            return None;
+        }
+        Some(sources)
+    }
+
+    fn toggle_call_screen(&mut self, cx: &mut Context<Self>) {
+        if self.call.sharing {
+            self.stop_call_screen(cx);
+            return;
+        }
+        if self.call.picker.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let Some(sources) = self.screen_sources(cx) else { return };
+        match sources.as_slice() {
+            [only] => self.share_call_screen(only.key.clone(), cx),
+            _ => {
+                self.call.picker = Some(sources);
+                cx.notify();
+            }
+        }
+    }
+
+    fn share_call_screen(&mut self, key: String, cx: &mut Context<Self>) {
+        self.call.picker = None;
+        if self.store.call.as_ref().is_none_or(|call| call.is_over()) {
+            return;
+        }
+        if let Some(session) = &self.call.session {
+            session.set_screen(Some(&key), self.call.camera);
+        }
+        self.call.sharing = true;
+        cx.notify();
+    }
+
+    fn stop_call_screen(&mut self, cx: &mut Context<Self>) {
+        if !self.call.sharing {
+            return;
+        }
+        self.call.sharing = false;
+        if let Some(session) = &self.call.session {
+            session.set_screen(None, self.call.camera);
+        }
+        if !self.call.camera {
+            self.call.local_frame = None;
+        }
+        cx.notify();
+    }
+
+    /// A source was picked in the screen picker of either kind of call.
+    fn pick_screen(&mut self, group: bool, key: String, cx: &mut Context<Self>) {
+        if group {
+            self.share_group_screen(key, cx);
+        } else {
+            self.share_call_screen(key, cx);
+        }
+    }
+
+    // -- sounds ----------------------------------------------------------------
+
+    /// Ring, or stop ringing, as the call's state asks.
+    fn sync_call_tone(&mut self, call: &Call) {
+        match ringing_tone(&call.state, call.outgoing).filter(|_| self.prefs.call_sounds) {
+            Some(tone) => tones::play(tone),
+            None => tones::stop_ringing(),
+        }
+    }
+
+    pub(super) fn call_sound(&self, tone: Sound) {
+        if self.prefs.call_sounds {
+            tones::play(tone);
+        }
     }
 
     // -- media engine --------------------------------------------------------
@@ -201,7 +337,14 @@ impl Hotline {
             calls::Event::Frame => {
                 if let Some(session) = &self.call.session {
                     self.call.remote_frame = session.remote_frame();
-                    self.call.local_frame = if self.call.camera { session.local_frame() } else { None };
+                    let local = self.call.camera || self.call.sharing;
+                    self.call.local_frame = if local { session.local_frame() } else { None };
+                }
+            }
+            calls::Event::ScreenEnded => {
+                if self.call.sharing {
+                    self.stop_call_screen(cx);
+                    self.show_notice("Screen sharing stopped.", cx);
                 }
             }
         }
@@ -220,6 +363,7 @@ impl Hotline {
     }
 
     fn clear_call(&mut self, cx: &mut Context<Self>) {
+        tones::stop_ringing();
         self.store.call = None;
         self.call = State::default();
         cx.notify();
@@ -252,6 +396,7 @@ impl Hotline {
             cx.dismiss_system_notification(&call_tag(id)).detach();
         }
 
+        self.sync_call_tone(&call);
         match call.state {
             CallState::Ready if self.call.session.is_none() && self.call.connected_at.is_none() => {
                 if calls::available() && !self.demo {
@@ -268,6 +413,13 @@ impl Hotline {
                 self.call.session = None;
                 self.call.remote_frame = None;
                 self.call.local_frame = None;
+                self.call.sharing = false;
+                self.call.picker = None;
+                // A missed or declined incoming call just stops ringing.
+                if !self.call.end_sound && (self.call.connected_at.is_some() || call.outgoing) {
+                    self.call.end_sound = true;
+                    self.call_sound(Sound::Ended);
+                }
                 let id = call.id;
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(LINGER).await;
@@ -291,6 +443,7 @@ impl Hotline {
             return;
         }
         self.call.connected_at = Some(Instant::now());
+        self.call_sound(Sound::Connected);
         if !self.call.ticking {
             self.call.ticking = true;
             cx.spawn(async move |this, cx| {
@@ -440,7 +593,11 @@ impl Hotline {
                         .on_click(cx.listener(|this, _, _, cx| this.accept_call(true, cx))),
                 )
             } else {
-                let (muted, camera) = (self.call.muted, self.call.camera);
+                let (muted, sharing) = (self.call.muted, self.call.sharing);
+                // While a screen is shared the camera is not sent: the
+                // button offers to switch to it.
+                let camera = self.call.camera && !sharing;
+                let can_share = live && (calls::available() || self.demo);
                 row.child(
                     call_button(
                         "call-mute",
@@ -459,6 +616,17 @@ impl Hotline {
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_call_camera(cx))),
                 )
+                .when(can_share, |row| {
+                    row.child(
+                        call_button(
+                            "call-screen",
+                            SCREEN_ICON,
+                            if sharing { "Stop sharing" } else { "Share screen" },
+                            if sharing { Tone::On } else { Tone::Neutral },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_call_screen(cx))),
+                    )
+                })
                 .child(
                     call_button("call-end", ic::HANGUP, if call.state == CallState::Ready { "End" } else { "Cancel" }, Tone::Danger)
                         .on_click(cx.listener(|this, _, _, cx| this.end_call(cx))),
@@ -467,7 +635,12 @@ impl Hotline {
         });
 
         let top = drag_strip().h(px(52.)).px(px(14.)).flex().items_center().justify_end().when(!ringing && !over, |bar| {
-            bar.child(
+            bar.when(self.call.sharing, |bar| {
+                bar.child(div().flex_1().flex().justify_center().pl(px(46.)).child(sharing_pill("call-sharing-stop", cx.listener(
+                    |this, _, _, cx| this.stop_call_screen(cx),
+                ))))
+            })
+            .child(
                 icon_button("call-minimize", ic::CHEVRON_DOWN, 32.)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.minimize_call(cx);
@@ -478,7 +651,7 @@ impl Hotline {
         // With video from the other side, the picture fills the window and
         // the name moves to a caption above the controls.
         let remote = self.call.remote_frame.clone().filter(|_| live && self.call.remote_video);
-        let preview = self.call.local_frame.clone().filter(|_| !over && self.call.camera).map(|frame| {
+        let preview = self.call.local_frame.clone().filter(|_| !over && (self.call.camera || self.call.sharing)).map(|frame| {
             let (width, height) = frame_size(&frame);
             let scale = (PREVIEW_MAX / width.max(height)).min(1.);
             div()
@@ -538,7 +711,8 @@ impl Hotline {
                     .children(picture_layer)
                     .child(top)
                     .child(motion::appear(body.size_full(), ("call-body", call.id as u64), motion::MEDIUM, 10.))
-                    .children(preview),
+                    .children(preview)
+                    .children(self.call.picker.as_deref().filter(|_| live).map(|sources| screen_picker(sources, false, cx))),
             )
             .with_priority(3)
             .into_any_element(),
@@ -572,6 +746,16 @@ impl Hotline {
                 this.call.minimized = false;
                 cx.notify();
             }))
+            .when(self.call.sharing, |bar| {
+                bar.child(
+                    icon_button("call-bar-screen", SCREEN_ICON, 30.)
+                        .bg(theme::hexa(0x30d158, 0.2))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.stop_call_screen(cx);
+                        })),
+                )
+            })
             .child(
                 icon_button("call-bar-mute", if muted { ic::MIC_OFF } else { ic::MIC }, 30.)
                     .when(muted, |b| b.bg(theme::hexa(0xffffff, 0.14)))
@@ -608,6 +792,120 @@ impl Hotline {
         )
         .with_priority(3)
         .into_any_element()
+    }
+}
+
+/// "You're sharing your screen", with a button to stop.
+pub(super) fn sharing_pill(
+    id: &'static str,
+    stop: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        // Keep clicks from starting a window drag.
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .h(px(32.))
+        .pl(px(12.))
+        .pr(px(4.))
+        .rounded_full()
+        .bg(theme::hexa(0x30d158, 0.16))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .text_size(px(13.))
+        .child(div().size(px(8.)).rounded_full().bg(ANSWER))
+        .child(div().text_color(ANSWER).font_weight(FontWeight::MEDIUM).child("You're sharing your screen"))
+        .child(
+            div()
+                .id(id)
+                .h(px(24.))
+                .px(px(10.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .bg(theme::hexa(0xffffff, 0.12))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::hexa(0xffffff, 0.2)))
+                .active(|s| s.opacity(0.75))
+                .child("Stop")
+                .on_click(stop),
+        )
+        .into_any_element()
+}
+
+/// The list of screens and windows to share, floating above the controls.
+pub(super) fn screen_picker(sources: &[CaptureSource], group: bool, cx: &mut Context<Hotline>) -> AnyElement {
+    let screens = sources.iter().filter(|source| !source.window).count();
+    let mut screen_index = 0;
+    let rows = sources.iter().enumerate().map(|(ix, source)| {
+        let label = source.label(screen_index, screens);
+        if !source.window {
+            screen_index += 1;
+        }
+        let key = source.key.clone();
+        div()
+            .id(("screen-source", ix))
+            .h(px(38.))
+            .px(px(12.))
+            .rounded(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .cursor_pointer()
+            .hover(|s| s.bg(theme::hexa(0xffffff, 0.08)))
+            .active(|s| s.bg(theme::hexa(0xffffff, 0.12)))
+            .child(icon(if source.window { ic::FILE } else { SCREEN_ICON }, 16., theme::TEXT_DIM))
+            .child(div().min_w_0().truncate().text_size(px(13.5)).child(label))
+            .on_click(cx.listener(move |this, _, _, cx| this.pick_screen(group, key.clone(), cx)))
+    });
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom(px(150.))
+        .flex()
+        .justify_center()
+        .child(motion::appear(
+            div()
+                .id("screen-picker")
+                .occlude()
+                .w(px(320.))
+                .p(px(8.))
+                .rounded(px(16.))
+                .bg(theme::RAISED)
+                .border_1()
+                .border_color(theme::hexa(0xffffff, 0.08))
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .px(px(12.))
+                        .pt(px(6.))
+                        .pb(px(8.))
+                        .flex()
+                        .items_center()
+                        .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).child("Share your screen"))
+                        .child(icon_button("screen-picker-close", ic::CLOSE, 26.).on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_screen_picker(group, cx);
+                        }))),
+                )
+                .child(div().id("screen-sources").max_h(px(300.)).overflow_y_scroll().flex().flex_col().gap(px(2.)).children(rows)),
+            "screen-picker-in",
+            motion::FAST,
+            6.,
+        ))
+        .into_any_element()
+}
+
+impl Hotline {
+    fn close_screen_picker(&mut self, group: bool, cx: &mut Context<Self>) {
+        if group {
+            self.close_group_screen_picker(cx);
+        } else {
+            self.call.picker = None;
+            cx.notify();
+        }
     }
 }
 
@@ -649,4 +947,39 @@ pub(super) fn call_button(id: &'static str, glyph: &'static str, label: &'static
         )
         .hover(|s| s.opacity(0.88))
         .child(div().text_size(px(12.)).line_height(px(16.)).text_color(theme::TEXT_DIM).child(label))
+}
+
+/// The camera button, from (camera, sharing) to (camera, sharing). A call
+/// sends one picture: while a screen is shared the button switches to the
+/// camera, rather than turning off both.
+fn camera_pressed(camera: bool, sharing: bool) -> (bool, bool) {
+    if sharing { (true, false) } else { (!camera, false) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_camera_button_switches_from_a_shared_screen_to_the_camera() {
+        assert_eq!(camera_pressed(false, false), (true, false));
+        assert_eq!(camera_pressed(true, false), (false, false));
+        // Sharing, with or without the camera on before: the camera comes on.
+        assert_eq!(camera_pressed(true, true), (true, false));
+        assert_eq!(camera_pressed(false, true), (true, false));
+    }
+
+    #[test]
+    fn calls_ring_only_while_waiting_for_an_answer() {
+        let pending = |received| CallState::Pending { received };
+        assert_eq!(ringing_tone(&pending(true), false), Some(Sound::Ringtone));
+        assert_eq!(ringing_tone(&pending(false), false), Some(Sound::Ringtone));
+        // Our own call rings back only once the other device is ringing.
+        assert_eq!(ringing_tone(&pending(false), true), None);
+        assert_eq!(ringing_tone(&pending(true), true), Some(Sound::Ringback));
+        for state in [CallState::ExchangingKeys, CallState::Ready, CallState::HangingUp, CallState::Ended(CallEnd::Missed)] {
+            assert_eq!(ringing_tone(&state, false), None);
+            assert_eq!(ringing_tone(&state, true), None);
+        }
+    }
 }

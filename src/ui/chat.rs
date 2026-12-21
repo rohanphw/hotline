@@ -9,7 +9,7 @@ use gpui::{
     Stateful, StrikethroughStyle, StyledText, UnderlineStyle, Window, anchored, deferred, div, img, list, prelude::*, px,
 };
 
-use super::{Hotline, Menu, MenuTarget, auth::drag_strip, convo, motion, widgets::*};
+use super::{Hotline, Menu, MenuTarget, auth::drag_strip, convo, motion, stickers, widgets::*};
 use crate::{
     store::{Chat, ChatKind, Content, Entity, LinkPreview, Message, Origin, Picture, RichText, Sender, Sending, Store, preview_text},
     theme, util,
@@ -73,7 +73,8 @@ impl Hotline {
         }
         // Files can only be dropped where there is a composer to take them.
         let accepts_files = self.store.open.as_ref().is_some_and(|open| {
-            open.thread.is_none()
+            open.thread.as_ref().is_none_or(|t| t.topic != 0)
+                && !open.topic_list
                 && self.store.chats.get(&open.chat_id).is_some_and(|chat| self.bottom_bar(chat) == convo::BottomBar::Composer)
         });
         if !accepts_files {
@@ -105,14 +106,7 @@ impl Hotline {
                     .justify_center()
                     .pb(px(48.))
                     .child(
-                        div()
-                            .size(px(72.))
-                            .rounded(px(24.))
-                            .bg(theme::ACCENT_SOFT)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(ic::BOLT, 32., theme::ACCENT)),
+                        super::widgets::logo(88.),
                     )
                     .child(
                         div()
@@ -283,6 +277,16 @@ impl Hotline {
             )
         });
 
+        // A forum shows its topics in place of the messages.
+        if open.topic_list {
+            let pane = pane
+                .child(self.render_header(chat, cx))
+                .children(self.render_now_playing(cx))
+                .children(notice)
+                .child(self.render_topic_list(chat, window, cx));
+            return motion::appear(pane, ElementId::NamedInteger("conversation".into(), chat_id as u64), motion::MEDIUM, 8.);
+        }
+
         let pane = pane
             .child(self.render_header(chat, cx))
             .children(self.render_now_playing(cx))
@@ -318,7 +322,11 @@ impl Hotline {
         // A comment thread is headed by the channel it belongs to.
         let thread = store.open.as_ref().and_then(|o| o.thread.as_ref());
         let channel = thread.and_then(|t| store.chats.get(&t.channel_id));
-        let title: SharedString = if thread.is_some() {
+        // A forum topic is headed by the topic, under its forum's name.
+        let topic = thread.map(|t| t.topic).filter(|topic| *topic != 0);
+        let title: SharedString = if let Some(topic) = topic {
+            self.topic_name(chat_id, topic)
+        } else if thread.is_some() {
             "Comments".into()
         } else if saved {
             "Saved Messages".into()
@@ -326,10 +334,15 @@ impl Hotline {
             chat.title.clone()
         };
 
-        let typing = store.typing_text(chat.id).filter(|_| thread.is_none());
+        let typing = match topic {
+            Some(topic) => self.topic_typing_text(chat_id, topic),
+            None => store.typing_text(chat.id).filter(|_| thread.is_none()),
+        };
         let is_typing = typing.is_some();
         let (subtitle, highlight): (SharedString, bool) = if let Some(typing) = typing {
             (typing, true)
+        } else if let Some(topic) = topic {
+            (self.topic_subtitle(chat, topic), false)
         } else if let Some(thread) = thread {
             let count = store.find_message(thread.thread_id).and_then(|m| m.replies).unwrap_or(0);
             let name = channel.map(|c| c.title.clone()).unwrap_or_default();
@@ -358,8 +371,15 @@ impl Hotline {
 
         let shown = channel.unwrap_or(chat);
         let info_chat = shown.id;
-        let picture = if saved { saved_avatar(38.) } else { avatar(store, shown.photo, shown.accent, &shown.title, 38.) };
+        // A topic shows its own icon; a story ring belongs to the chat's picture.
+        let picture = if let Some(topic) = topic {
+            self.topic_icon(chat_id, topic, 38.)
+        } else {
+            let picture = if saved { saved_avatar(38.) } else { avatar(store, shown.photo, shown.accent, &shown.title, 38.) };
+            self.story_ring(info_chat, picture, 38., cx)
+        };
         let (premium, verified) = if thread.is_some() { (false, false) } else { store.chat_badges(chat) };
+        let secret = matches!(chat.kind, ChatKind::Secret { .. });
         // Clicking the picture or name opens the chat's info; the rest of
         // the header still moves the window.
         let identity = div()
@@ -391,7 +411,8 @@ impl Hotline {
                             .flex()
                             .items_center()
                             .gap(px(5.))
-                            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(title))
+                            .when(secret, |line| line.child(icon(ic::LOCK, 14., super::secret::GREEN)))
+                            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).when(secret, |t| t.text_color(super::secret::GREEN)).child(title))
                             .children(name_badges(premium, verified, 15.)),
                     )
                     .when(!subtitle.is_empty(), |col| {
@@ -430,7 +451,7 @@ impl Hotline {
                 .active(|s| s.opacity(0.75))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(icon(ic::CHEVRON_LEFT, 16., theme::ACCENT))
-                .child("Back to channel")
+                .child(if topic.is_some() { "Topics" } else { "Back to channel" })
                 .on_click(cx.listener(|this, _, window, cx| this.close_thread(window, cx)))
         });
         drag_strip()
@@ -444,7 +465,9 @@ impl Hotline {
             .children(back)
             .child(identity)
             .child(div().flex_1())
+            .children(topic.map(|topic| self.topic_header_button(chat_id, topic, cx)))
             .when(store.is_muted(chat) && thread.is_none(), |bar| bar.child(icon(ic::MUTE, 16., theme::TEXT_FAINT)))
+            .children(self.secret_header_timer(chat, cx))
             .when_some(self.joinable_video_chat(chat).filter(|_| thread.is_none()), |bar, call_id| {
                 let chat_id = chat.id;
                 let here = self.in_group_call(call_id);
@@ -471,7 +494,7 @@ impl Hotline {
                         })
                         .hover(|s| s.opacity(0.85))
                         .child(icon(ic::VIDEO, 15., if live { theme::hex(0x30d158) } else { theme::TEXT_DIM }))
-                        .child(if here { "In call" } else if live { "Join" } else { "Video chat" })
+                        .child(if here { "In call" } else if live { "Join" } else if call_id == 0 { "Start video chat" } else { "Video chat" })
                         .on_click(cx.listener(move |this, _, _, cx| this.join_group_call(chat_id, cx))),
                 ))
             })
@@ -517,7 +540,7 @@ impl Hotline {
             return recording;
         }
         // Comments take text only; files would land in the group itself.
-        let in_thread = store.open.as_ref().is_some_and(|o| o.chat_id == chat_id && o.thread.is_some());
+        let in_thread = store.open.as_ref().is_some_and(|o| o.chat_id == chat_id && o.thread.as_ref().is_some_and(|t| t.topic == 0));
 
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
         let empty = self.composer.read(cx).is_empty();
@@ -795,19 +818,21 @@ impl Hotline {
                     f.child(div().max_w(px(140.)).truncate().child(message.signature.clone())).child(div().w(px(3.)))
                 })
                 .when(message.edited, |f| f.child("edited"))
+                .children(stickers::effect_badge(store, message, color))
                 .child(SharedString::from(util::clock(message.date)))
                 .when_some(state, |f, (path, color)| f.child(icon(path, 14., color)))
         };
 
         // Text block: body and timestamp share a line when they fit.
         let text_block = |text: &crate::store::RichText, tag: &'static str| {
+            let emoji = stickers::inline_emoji(store, text, (id, tag));
             div()
                 .flex()
                 .flex_wrap()
                 .items_end()
                 .justify_end()
                 .gap_x(px(10.))
-                .child(div().flex_1().min_w_0().child(linked_text(element_id(tag), text, outgoing, opener.clone())))
+                .child(div().flex_1().min_w_0().child(linked_text(element_id(tag), text, outgoing, opener.clone(), emoji)))
                 .child(footer(false))
         };
 
@@ -919,11 +944,18 @@ impl Hotline {
 
         let mut bare = false;
         let body: Div = match &message.content {
+            Content::Text(text) if header.is_empty() && stickers::big_emoji(store, message, text).is_some() => {
+                // A lone animated emoji: drawn big, like a sticker.
+                bare = true;
+                let emoji = stickers::big_emoji(store, message, text).unwrap_or_else(|| div().into_any_element());
+                div().flex().flex_col().items_end().gap(px(4.)).child(emoji).child(footer(true))
+            }
             Content::Text(text) => {
                 match &message.preview {
                     // With a link preview the card sits between the text and the time.
                     Some(preview) => {
-                        header.push(linked_text(element_id("text"), text, outgoing, opener.clone()));
+                        let emoji = stickers::inline_emoji(store, text, (id, "text"));
+                        header.push(linked_text(element_id("text"), text, outgoing, opener.clone(), emoji));
                         header.push(self.link_preview(preview, outgoing, element_id("preview"), opener.clone()));
                         header.push(div().flex().justify_end().child(footer(false)).into_any_element());
                     }
@@ -935,9 +967,18 @@ impl Hotline {
                 let media = self.media(picture.as_ref(), None, None, element_id("photo"), cx);
                 media_bubble(header, media, caption.is_empty().then(|| footer(true)), (!caption.is_empty()).then(|| text_block(caption, "caption")))
             }
-            Content::Video { thumb, file, duration, gif, caption } => {
+            Content::Video { thumb, file, gif: true, caption, .. } => {
+                // GIFs play by themselves, silently and on repeat.
+                let media = self.gif_media(thumb.as_ref(), *file, element_id("video"), id, cx);
+                media_bubble(header, media, caption.is_empty().then(|| footer(true)), (!caption.is_empty()).then(|| text_block(caption, "caption")))
+            }
+            Content::Video { thumb, file, duration, gif, caption, .. } => {
                 let label: SharedString = if *gif { "GIF".into() } else { util::duration(*duration).into() };
-                let media = self.media(thumb.as_ref(), Some(*file), Some(label), element_id("video"), cx);
+                let media = if *gif {
+                    self.media(thumb.as_ref(), Some(*file), Some(label), element_id("video"), cx)
+                } else {
+                    self.video_tile(message, element_id("video"), cx)
+                };
                 media_bubble(header, media, caption.is_empty().then(|| footer(true)), (!caption.is_empty()).then(|| text_block(caption, "caption")))
             }
             Content::VideoNote { thumb, file, duration, viewed } => {
@@ -946,18 +987,9 @@ impl Hotline {
                 let note = self.video_note(message, thumb.as_ref(), *file, *duration, *viewed, cx);
                 div().flex().flex_col().child(note.child(div().absolute().right(px(2.)).bottom(px(2.)).child(footer(true))))
             }
-            Content::Sticker { picture, emoji } => {
+            Content::Sticker { picture, emoji, animated } => {
                 bare = true;
-                let sticker: AnyElement = match picture {
-                    Some(picture) => {
-                        let (w, h) = fit(picture.width, picture.height, 168., 168.);
-                        match store.file_path(picture.file) {
-                            Some(path) => img(PathBuf::from(path.as_ref())).w(px(w)).h(px(h)).object_fit(ObjectFit::Contain).into_any_element(),
-                            None => div().w(px(w)).h(px(h)).into_any_element(),
-                        }
-                    }
-                    None => div().text_size(px(72.)).line_height(px(88.)).child(emoji.clone()).into_any_element(),
-                };
+                let sticker = stickers::sticker(store, picture.as_ref(), emoji, animated.as_ref(), id, 168.);
                 div().flex().flex_col().items_end().gap(px(4.)).child(sticker).child(footer(true))
             }
             Content::Document { name, size, file, caption } => {
@@ -967,13 +999,8 @@ impl Hotline {
                 header.push(if caption.is_empty() { div().flex().justify_end().child(footer(false)).into_any_element() } else { text_block(caption, "caption").into_any_element() });
                 padded(header)
             }
-            Content::Audio { title, performer, duration, file, caption } => {
-                let detail: SharedString = if performer.is_empty() {
-                    util::duration(*duration).into()
-                } else {
-                    format!("{performer} · {}", util::duration(*duration)).into()
-                };
-                header.push(self.attachment(ic::MUSIC, title.clone(), detail, *file, outgoing, element_id("audio"), cx));
+            Content::Audio { caption, .. } => {
+                header.push(self.music_row(message, outgoing, cx));
                 header.push(if caption.is_empty() { div().flex().justify_end().child(footer(false)).into_any_element() } else { text_block(caption, "caption").into_any_element() });
                 padded(header)
             }
@@ -1183,7 +1210,7 @@ impl Hotline {
         });
 
         let (big, small) = (px(theme::RADIUS_BUBBLE), px(theme::RADIUS_BUBBLE_TAIL));
-        div()
+        let bubble = div()
             .id(element_id("bubble"))
             .max_w(px(BUBBLE_MAX))
             .min_w_0()
@@ -1213,7 +1240,8 @@ impl Hotline {
                     this.start_reply(id, window, cx);
                 }
             }))
-            .into_any_element()
+            .into_any_element();
+        stickers::with_effect(store, message, bubble)
     }
 
     /// Photo or video thumbnail. With `file`, clicking downloads and opens it
@@ -1377,12 +1405,11 @@ impl Hotline {
                         .child(label),
                 )
             })
-            .on_click(cx.listener(move |this, _, _, cx| match file {
+            .on_click(cx.listener(move |this, _, window, cx| match file {
                 Some(file) => this.open_file(file, cx),
                 None => {
                     if let Some(path) = path.clone() {
-                        this.viewer = Some(path);
-                        cx.notify();
+                        this.open_viewer_photo(path, window, cx);
                     }
                 }
             }))
@@ -1456,9 +1483,10 @@ impl Hotline {
                 let can_delete = props.delete_all || props.delete_self;
                 let can_reply = self.bottom_bar(chat) == convo::BottomBar::Composer;
                 let pinned = message.pinned;
+                let can_react = self.secret_allows(chat.kind, super::secret::Feature::React);
 
                 panel = panel
-                    .child(div().flex().justify_between().px(px(2.)).pb(px(4.)).children(QUICK_REACTIONS.iter().enumerate().map(|(ix, emoji)| {
+                    .when(can_react, |p| p.child(div().flex().justify_between().px(px(2.)).pb(px(4.)).children(QUICK_REACTIONS.iter().enumerate().map(|(ix, emoji)| {
                         let emoji: SharedString = (*emoji).into();
                         div()
                             .id(("quick-reaction", ix))
@@ -1473,8 +1501,8 @@ impl Hotline {
                             .active(|s| s.bg(theme::hexa(0xffffff, 0.16)).opacity(0.8))
                             .child(emoji.clone())
                             .on_click(cx.listener(move |this, _, _, cx| this.react(id, emoji.clone(), cx)))
-                    })))
-                    .child(div().h(px(1.)).mx(px(4.)).my(px(4.)).bg(theme::hexa(0xffffff, 0.07)))
+                    }))))
+                    .when(can_react, |p| p.child(div().h(px(1.)).mx(px(4.)).my(px(4.)).bg(theme::hexa(0xffffff, 0.07))))
                     .when(can_reply, |p| p.child(menu_item("reply", ic::REPLY, "Reply", false).on_click(cx.listener(move |this, _, window, cx| this.start_reply(id, window, cx)))))
                     .when(can_copy, |p| p.child(menu_item("copy", ic::COPY, "Copy Text", false).on_click(cx.listener(move |this, _, _, cx| this.copy_message(id, cx)))))
                     .when(can_edit, |p| p.child(menu_item("edit", ic::EDIT, "Edit", false).on_click(cx.listener(move |this, _, window, cx| this.start_edit(id, window, cx)))))
@@ -1512,6 +1540,14 @@ impl Hotline {
     }
 
     pub(super) fn render_viewer(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.viewer.is_none() {
+            // Closed (Escape, a swipe, a notification): its player goes.
+            self.release_media_viewer();
+            return None;
+        }
+        if let Some(viewer) = self.render_media_viewer(cx) {
+            return Some(deferred(viewer).with_priority(2).into_any_element());
+        }
         let path = self.viewer.clone()?;
         let viewer = div()
             .id("viewer")
@@ -1560,14 +1596,19 @@ fn linked_text(
     text: &RichText,
     outgoing: bool,
     open: impl Fn(&SharedString, bool, &mut Window, &mut App) + 'static,
+    emoji: Vec<stickers::InlineEmoji>,
 ) -> AnyElement {
     // Without links there is nothing to route: the shared renderer does it.
-    if !text.entities.iter().any(|(_, entity)| matches!(entity, Entity::Link(_))) {
+    if !text.entities.iter().any(|(_, entity)| matches!(entity, Entity::Link(_))) && emoji.is_empty() {
         return rich_text(id, text, outgoing);
     }
+    // Custom emoji are drawn over their placeholder, which turns invisible
+    // once the picture is ready.
+    let hidden = stickers::hidden_ranges(&emoji);
 
     // Entities may nest or overlap; flatten into disjoint styled segments.
     let mut cuts: Vec<usize> = text.entities.iter().flat_map(|(r, _)| [r.start, r.end]).collect();
+    cuts.extend(hidden.iter().flat_map(|r| [r.start, r.end]));
     cuts.sort_unstable();
     cuts.dedup();
 
@@ -1620,6 +1661,10 @@ fn linked_text(
                 }
             }
         }
+        if hidden.iter().any(|r| r.start <= segment.start && segment.end <= r.end) {
+            styled = true;
+            style.color = Some(stickers::transparent());
+        }
         if styled {
             if is_code {
                 code_ranges.push(segment.clone());
@@ -1638,13 +1683,16 @@ fn linked_text(
     let targets: Vec<(SharedString, bool)> =
         links.iter().map(|(range, url)| (url.clone(), text.text[range.clone()].starts_with('@'))).collect();
     let ranges: Vec<_> = links.into_iter().map(|(range, _)| range).collect();
-    InteractiveText::new(id, styled)
-        .on_click(ranges, move |ix, window, cx: &mut App| {
-            if let Some((url, mention)) = targets.get(ix) {
-                open(url, *mention, window, cx);
-            }
-        })
-        .into_any_element()
+    let layout = styled.layout().clone();
+    let text = InteractiveText::new(id, styled).on_click(ranges, move |ix, window, cx: &mut App| {
+        if let Some((url, mention)) = targets.get(ix) {
+            open(url, *mention, window, cx);
+        }
+    });
+    if emoji.is_empty() {
+        return text.into_any_element();
+    }
+    div().relative().child(text).child(stickers::emoji_overlay(layout, emoji)).into_any_element()
 }
 
 /// Name to show for a message's author ("You" for our own).

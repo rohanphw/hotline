@@ -48,26 +48,35 @@ Requires macOS 12 or later on Apple silicon.
   the composer
 - **Link previews** with site, title, description and image
 - **Calls**: one-to-one voice and video calls, and group video chats with a
-  participant grid, speaking indicators and video tiles
+  participant grid, speaking indicators and video tiles; start or end a video
+  chat, share your screen or a window, and ringtones and call sounds
 - **Stickers and GIFs**: a picker in the message field with recent stickers,
-  your sets, search, saved GIFs and GIF search
+  your sets, search, saved GIFs and GIF search; animated stickers, custom
+  emoji, GIFs that play in place, and message effects
+- **Video and music**: videos play in an in-app viewer and start before the
+  download finishes; music plays in a bar above the chat with a playlist,
+  seeking, speed and the Mac's media keys
+- **Secret chats**: end-to-end encrypted chats with a key picture to compare,
+  self-destruct timers, and no forwarding
+- **Stories**: watch, react, reply and share; post your own photo or video
+  stories and see who viewed them
+- **Forum topics**: groups with topics open as a topic list, each with its own
+  history, drafts and unread count; create and manage topics
 - **Settings** (⌘,): edit your name, bio, username and photo; notification
   preferences; privacy rules; blocked users; two-step verification; chat
   folders; active devices; storage and cache
 - **Updates itself**: new releases are downloaded with progress, verified,
   installed and relaunched automatically
 - **Mac-native**: notifications with a Dock badge, keyboard navigation (⌘K
-  search, ⌥↑ / ⌥↓ to switch chats, Esc to step back, two-finger swipes to go
+  search, ⌥↑ / ⌥↓ to switch chats, Esc to step back, ⌘W to close the window while Hotline keeps running, two-finger swipes to go
   back and to step through folders), a true-black theme with
   quick, subtle animations (and a Reduce Motion switch)
 
 ### Not there yet
 
-Starting a new video chat, screen sharing and live streams in calls, secret
-chats, stories, animated stickers and custom emoji (shown as still images),
-message effects, in-app playback of videos and music (they open in your
-default player), forum topics, and the language setting. Use the official app
-for those.
+Watching live streams, shuffle for music, sending custom emoji and message
+effects, emoji statuses, editing a posted story, self-destructing photos in
+secret chats, and the language setting. Use the official app for those.
 
 ## Build from source
 

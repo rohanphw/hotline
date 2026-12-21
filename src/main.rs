@@ -48,7 +48,10 @@ fn main() {
         log::set_max_level(log::LevelFilter::Info);
     }
 
-    application().with_assets(assets::Assets).run(move |cx: &mut App| {
+    let app = application().with_assets(assets::Assets);
+    // Clicking the Dock icon while the window is closed brings it back.
+    app.on_reopen(ui::lifecycle::reopen);
+    app.run(move |cx: &mut App| {
         input::bind_keys(cx);
         ui::bind_keys(cx);
         // Every way of quitting (menu, Dock, logout, update) ends here.
@@ -77,7 +80,12 @@ fn main() {
                 MenuItem::action("Next Chat", ui::NextChat),
                 MenuItem::action("Previous Chat", ui::PreviousChat),
             ]),
-            Menu::new("Window").items([MenuItem::action("Minimize", ui::Minimize)]),
+            Menu::new("Window").items([
+                MenuItem::action("Minimize", ui::Minimize),
+                MenuItem::action("Close Window", ui::lifecycle::CloseWindow),
+                MenuItem::separator(),
+                MenuItem::action(theme::APP_NAME, ui::lifecycle::ShowWindow),
+            ]),
         ]);
 
         let bounds = Bounds::centered(None, size(px(1120.), px(760.)), cx);
@@ -90,6 +98,15 @@ fn main() {
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(13.), px(16.))),
                 }),
+                // The window is moved by its own drag strips. Owning the
+                // titlebar stops AppKit from holding back every click near the
+                // top edge while it waits to see if it becomes a double-click.
+                app_owns_titlebar_drag: true,
+                // Hovering the window while another app is in front still
+                // redraws at the display's rate rather than 30 frames a second.
+                // Frames are only drawn when something changes, and animations
+                // are already off in the background (see `motion`).
+                inactive_frame_interval: None,
                 ..Default::default()
             },
             move |window, cx| cx.new(|cx| ui::Hotline::new(demo, window, cx)),
@@ -97,9 +114,11 @@ fn main() {
         cx.spawn(async move |cx| {
             let window = window.await?;
             cx.update(|cx| {
+                // Closing the window only hides it; the Dock icon brings it back.
+                ui::lifecycle::install(window, cx);
                 // Clicking a notification opens that chat.
                 cx.on_system_notification_response(move |response, cx| {
-                    cx.activate(true);
+                    ui::lifecycle::show(window, cx);
                     window
                         .update(cx, |view, window, cx| view.open_from_notification(&response.tag, window, cx))
                         .ok();
