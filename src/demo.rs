@@ -785,6 +785,34 @@ impl Demo {
                 info["reactions"] = json!({"can_get_added_reactions": chat_id == 20, "reactions": reactions});
                 (ok, vec![json!({"@type": "updateMessageInteractionInfo", "chat_id": chat_id, "message_id": message_id, "interaction_info": info})])
             }
+            "setPollAnswer" => {
+                let message_id = request["message_id"].as_i64().unwrap_or(0);
+                let Some(message) = state.history.iter_mut().find(|(id, _)| *id == chat_id)
+                    .and_then(|(_, messages)| messages.iter_mut().find(|m| m["id"] == message_id))
+                else { return (failure("Message not found"), vec![]) };
+                let poll = &mut message["content"]["poll"];
+                let picked: Vec<usize> = request["option_ids"].as_array().into_iter().flatten()
+                    .filter_map(|v| v.as_u64()).map(|v| v as usize).collect();
+                let mut options = poll["options"].as_array().cloned().unwrap_or_default();
+                if poll["is_closed"] == true || options.is_empty() || picked.iter().any(|ix| *ix >= options.len()) {
+                    return (failure("POLL_ANSWER_INVALID"), vec![]);
+                }
+                // Everyone else's votes, worked back from the percentages.
+                let before = poll["total_voter_count"].as_i64().unwrap_or(0);
+                let voted = options.iter().any(|o| o["is_chosen"] == true);
+                let total = before - voted as i64 + !picked.is_empty() as i64;
+                for (ix, option) in options.iter_mut().enumerate() {
+                    let others = (option["vote_percentage"].as_i64().unwrap_or(0) * before + 50) / 100
+                        - (option["is_chosen"] == true) as i64;
+                    let count = others.max(0) + picked.contains(&ix) as i64;
+                    option["is_chosen"] = json!(picked.contains(&ix));
+                    option["vote_percentage"] = json!(if total > 0 { (count * 100 + total / 2) / total } else { 0 });
+                }
+                poll["options"] = json!(options);
+                poll["total_voter_count"] = json!(total);
+                let content = message["content"].clone();
+                (ok, vec![json!({"@type": "updateMessageContent", "chat_id": chat_id, "message_id": message_id, "new_content": content})])
+            }
             // -- settings ---------------------------------------------------
             // Other people's profiles are described by the info panel's demo data.
             "getUserFullInfo" if request["user_id"].as_i64() != Some(ME) => {

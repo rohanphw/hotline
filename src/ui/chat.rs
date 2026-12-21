@@ -817,6 +817,44 @@ impl Hotline {
         message.id <= chat.last_read_outbox
     }
 
+    /// A poll option was tapped: votes at once, or ticks it for "Vote".
+    fn poll_tap(&mut self, chat_id: i64, message_id: i64, option: i32, cx: &mut Context<Self>) {
+        let request = self.store.poll_tap(chat_id, message_id, option);
+        self.poll_send(chat_id, message_id, request, cx);
+    }
+
+    /// "Vote" under a multiple-choice poll, or "Retract vote".
+    fn poll_action(&mut self, chat_id: i64, message_id: i64, retract: bool, cx: &mut Context<Self>) {
+        let request = if retract {
+            self.store.poll_retract(chat_id, message_id)
+        } else {
+            self.store.poll_submit(chat_id, message_id)
+        };
+        self.poll_send(chat_id, message_id, request, cx);
+    }
+
+    /// The new results arrive on their own, as an edit of the message.
+    fn poll_send(&mut self, chat_id: i64, message_id: i64, request: Option<serde_json::Value>, cx: &mut Context<Self>) {
+        cx.notify();
+        let Some(request) = request else { return };
+        let td = self.store.td.clone();
+        let response = td.request(request);
+        cx.spawn(async move |this, cx| {
+            let result = response.await;
+            this.update(cx, |this, cx| {
+                this.store.poll_finished(chat_id, message_id, result.is_ok());
+                if let Err(error) = result
+                    && std::sync::Arc::ptr_eq(&td, &this.store.td)
+                {
+                    this.show_notice(error.to_string(), cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn render_bubble(
         &self,
         chat: &Chat,
@@ -1122,44 +1160,79 @@ impl Hotline {
                 header.push(div().flex().justify_end().child(footer(false)).into_any_element());
                 padded(header)
             }
-            Content::Poll { question, options, voters, closed } => {
+            Content::Poll { question, options, voters, closed, multiple, results, members_only, .. } => {
+                let chat_id = message.chat_id;
+                // One vote at a time: nothing can be tapped while one is on its way.
+                let busy = store.poll_busy(chat_id, id) || options.iter().any(|o| o.choosing);
+                let votable = message.poll_votable();
+                let draft = store.poll_draft(chat_id, id);
                 header.push(div().font_weight(FontWeight::SEMIBOLD).child(question.clone()).into_any_element());
                 header.push(
                     div()
                         .text_size(px(12.))
                         .text_color(dim)
-                        .child(if *closed { "Final results" } else { "Poll" })
+                        .child(SharedString::from(poll_caption(*closed, *multiple, *members_only)))
                         .into_any_element(),
                 );
-                for option in options {
+                for (ix, option) in options.iter().enumerate() {
+                    let picked = option.chosen || option.choosing || (votable.is_some() && draft.contains(&(ix as i32)));
+                    // Percentages once Telegram shares them; until then a
+                    // radio button or checkbox to vote with.
+                    let lead = if *results {
+                        div().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).child(SharedString::from(format!("{}%", option.percent)))
+                    } else {
+                        div()
+                            .mt(px(2.))
+                            .size(px(16.))
+                            .border_2()
+                            .border_color(if picked { accent } else { dim })
+                            .map(|mark| if *multiple { mark.rounded(px(4.)) } else { mark.rounded_full() })
+                            .when(picked, |mark| mark.bg(accent))
+                    };
                     header.push(
                         div()
+                            .id(ElementId::NamedInteger(format!("poll-option-{ix}").into(), id as u64))
                             .mt(px(6.))
                             .w(px(280.))
                             .max_w_full()
                             .flex()
                             .flex_col()
                             .gap(px(4.))
+                            .when(busy, |row| row.opacity(0.6))
+                            .when(votable.is_some() && !busy, |row| {
+                                row.cursor_pointer()
+                                    .hover(|s| s.opacity(0.85))
+                                    .active(|s| s.opacity(0.65))
+                                    .on_click(cx.listener(move |this, _, _, cx| this.poll_tap(chat_id, id, ix as i32, cx)))
+                            })
                             .child(
                                 div()
                                     .flex()
                                     .gap(px(8.))
-                                    .child(div().w(px(36.)).flex_none().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).child(SharedString::from(format!("{}%", option.percent))))
+                                    .child(div().w(px(36.)).flex_none().child(lead))
                                     .child(div().flex_1().min_w_0().child(option.text.clone()))
-                                    .when(option.chosen, |row| row.child(icon(ic::CHECK, 14., accent))),
+                                    .when(*results && picked, |row| row.child(icon(ic::CHECK, 14., accent))),
                             )
-                            .child(
-                                div().ml(px(44.)).h(px(6.)).rounded_full().bg(tint).child(
-                                    div()
-                                        .h_full()
-                                        .rounded_full()
-                                        .bg(accent)
-                                        .w(gpui::relative((option.percent as f32 / 100.).clamp(0.02, 1.))),
-                                ),
-                            )
+                            .when(*results, |row| {
+                                row.child(
+                                    div().ml(px(44.)).h(px(6.)).rounded_full().bg(tint).child(
+                                        div()
+                                            .h_full()
+                                            .rounded_full()
+                                            .bg(accent)
+                                            .w(gpui::relative((option.percent as f32 / 100.).clamp(0.02, 1.))),
+                                    ),
+                                )
+                            })
                             .into_any_element(),
                     );
                 }
+                // Submit the ticked options, or take a vote back.
+                let action = match votable {
+                    Some(true) => Some(("Vote", false, !draft.is_empty() && !busy)),
+                    _ if message.poll_retractable() => Some(("Retract vote", true, !busy)),
+                    _ => None,
+                };
                 header.push(
                     div()
                         .mt(px(6.))
@@ -1168,6 +1241,23 @@ impl Hotline {
                         .justify_between()
                         .gap(px(12.))
                         .child(div().text_size(px(12.)).text_color(dim).child(SharedString::from(format!("{voters} vote{}", if *voters == 1 { "" } else { "s" }))))
+                        .when_some(action, |row, (label, retract, enabled)| {
+                            row.child(
+                                div()
+                                    .id(element_id("poll-action"))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(accent)
+                                    .child(label)
+                                    .when(!enabled, |b| b.opacity(0.45))
+                                    .when(enabled, |b| {
+                                        b.cursor_pointer()
+                                            .hover(|s| s.opacity(0.8))
+                                            .active(|s| s.opacity(0.6))
+                                            .on_click(cx.listener(move |this, _, _, cx| this.poll_action(chat_id, id, retract, cx)))
+                                    }),
+                            )
+                        })
                         .child(footer(false))
                         .into_any_element(),
                 );
@@ -1955,6 +2045,16 @@ impl Render for Timestamp {
             .text_color(theme::TEXT)
             .child(util::full_timestamp(self.0))
     }
+}
+
+/// The line under a poll's question: what kind of poll it is.
+fn poll_caption(closed: bool, multiple: bool, members_only: bool) -> String {
+    let kind = match (closed, multiple) {
+        (true, _) => "Final results",
+        (false, true) => "Poll · choose one or more",
+        (false, false) => "Poll",
+    };
+    if members_only && !closed { format!("{kind} · members only") } else { kind.to_owned() }
 }
 
 /// Centered rounded label used for dates and service messages.
