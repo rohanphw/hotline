@@ -3,7 +3,18 @@
 use super::*;
 use crate::store::{ReactionKind as Kind, Sending};
 use gpui::{AnyElement, Div, ObjectFit, img, px};
+use std::sync::{Arc, LazyLock};
 use widgets::{ic, icon_button, tab_button};
+
+// Render the full-color image once. A text glyph or SVG mask can inherit the chip's count color.
+fn reaction_image(text: &str) -> Option<Arc<gpui::RenderImage>> {
+    static HEART: LazyLock<Arc<gpui::RenderImage>> = LazyLock::new(|| {
+        gpui::SvgRenderer::new(Arc::new(()))
+            .render_single_frame(include_bytes!("reaction-heart.svg"), 1.)
+            .expect("valid embedded heart")
+    });
+    matches!(text, "❤" | "❤️").then(|| HEART.clone())
+}
 
 #[derive(Default)]
 pub(super) struct Choices {
@@ -149,8 +160,10 @@ impl Hotline {
 
     pub(super) fn reaction_art(&self, kind: &Kind, size: f32, hover: bool) -> AnyElement {
         match kind {
-            // Telegram sends bare symbols like U+2764. Keep the wire value and draw the color glyph.
-            Kind::Emoji(text) => div().font_family("Apple Color Emoji").child(text.clone()).into_any_element(),
+            Kind::Emoji(text) => match reaction_image(text) {
+                Some(image) => img(image).size(px(size)).flex_none().into_any_element(),
+                None => div().font_family("Apple Color Emoji").child(text.clone()).into_any_element(),
+            },
             Kind::Paid => div().child("⭐").into_any_element(),
             Kind::Custom(id) => {
                 let still = match self.store.custom_emoji_path(*id) {
@@ -225,6 +238,24 @@ mod tests {
 
     fn emoji(s: &'static str) -> Value {
         json!({"type":{"@type":"reactionTypeEmoji","emoji":s}})
+    }
+
+    #[test]
+    fn heart_presentation_keeps_telegram_identity() {
+        for wire in ["❤", "❤️"] {
+            let text = SharedString::from(wire);
+            let image = reaction_image(&text).unwrap();
+            // GPUI stores straight-alpha BGRA pixels.
+            let bytes = image.as_bytes(0).unwrap();
+            assert_eq!(bytes[3], 0);
+            let red = bytes.chunks_exact(4).filter(|p| p[3] == 255 && p[2] > 190 && p[1] < 110 && p[0] < 110);
+            assert!(red.count() > bytes.len() / 10);
+            let kind = Kind::Emoji(text);
+            assert_eq!(request(3, 17, &kind, false).unwrap()["reaction_type"]["emoji"], wire);
+        }
+        for other in ["🤍", "❤️‍🔥", "🔥"] {
+            assert!(reaction_image(other).is_none());
+        }
     }
 
     #[test]
