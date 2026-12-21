@@ -1043,3 +1043,24 @@ mod tests {
         assert_eq!(tracked(&two, "Sam Sam ", "Sam "), vec![(1, 0)]);
     }
 }
+
+pub fn history_search(chat: i64, topic: Option<i32>, query: &str, from: i64) -> Value {
+    let mut request = json!({
+        "@type": "searchChatMessages", "chat_id": chat, "query": query,
+        "from_message_id": from, "offset": 0, "limit": 50,
+    });
+    if let Some(topic) = topic {
+        request["topic_id"] = thread_topic(0, topic);
+    }
+    request
+}
+
+#[test]
+fn history_search_scopes_pages_without_a_pinned_filter() {
+    let request = history_search(-7, Some(42), "hello", 99);
+    assert_eq!(request["topic_id"], thread_topic(0, 42));
+    assert_eq!(request["from_message_id"], 99);
+    assert_eq!(request["query"], "hello");
+    assert!(request["filter"].is_null());
+    assert!(history_search(7, None, "hello", 0)["topic_id"].is_null());
+}

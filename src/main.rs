@@ -90,6 +90,7 @@ fn main() {
                 MenuItem::action("Chat Info", ui::ChatInfo),
                 MenuItem::separator(),
                 MenuItem::action("Search", ui::FocusSearch),
+                MenuItem::action("Find Messages", ui::FindMessages),
                 MenuItem::action("Focus Chat List", ui::FocusChats),
                 MenuItem::action("Focus Composer", ui::FocusComposer),
                 MenuItem::action("Chat Menu", ui::ChatMenu),

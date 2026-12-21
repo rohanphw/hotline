@@ -566,6 +566,10 @@ impl Hotline {
                     )
                 },
             )
+            .when(self.pins_here(), |bar| bar.child(
+                icon_button("header-search", ic::SEARCH, 34.)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
+            ))
             .child(more);
         drag_strip()
             .h(px(60.))

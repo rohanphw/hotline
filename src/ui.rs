@@ -64,7 +64,7 @@ use crate::{
 
 actions!(
     hotline,
-    [ZoomIn, ZoomOut, ResetZoom, Quit, LockApp, FocusSearch, NextChat, PreviousChat, Dismiss, HideApp, Minimize, LogOut, OpenSettings, CheckForUpdates, NewChat, ChatInfo, FocusChats, FocusComposer, NextFolder, PreviousFolder, ChatMenu]
+    [FindMessages, ZoomIn, ZoomOut, ResetZoom, Quit, LockApp, FocusSearch, NextChat, PreviousChat, Dismiss, HideApp, Minimize, LogOut, OpenSettings, CheckForUpdates, NewChat, ChatInfo, FocusChats, FocusComposer, NextFolder, PreviousFolder, ChatMenu]
 );
 
 pub fn bind_keys(cx: &mut App) {
@@ -80,6 +80,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-}", NextFolder, None),
         KeyBinding::new("cmd-{", PreviousFolder, None),
         KeyBinding::new("shift-f10", ChatMenu, None),
+        KeyBinding::new("cmd-f", FindMessages, None),
         KeyBinding::new("cmd-k", FocusSearch, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-n", NewChat, None),
@@ -256,6 +257,15 @@ impl EditState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zoom_shortcuts_parse_as_command_keys() {
+        for (binding, key) in [("cmd-+", "+"), ("cmd-=", "="), ("cmd--", "-"), ("cmd-0", "0")] {
+            let stroke = gpui::Keystroke::parse(binding).unwrap();
+            assert!(stroke.modifiers.platform);
+            assert_eq!(stroke.key, key);
+        }
+    }
+
     #[test]
     fn mute_only_changes_the_mute_override() {
         let mut expected = json!({
@@ -2319,6 +2329,7 @@ impl Render for Hotline {
             .on_action(cx.listener(|this, _: &NextFolder, window, cx| this.step_folder(false, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousFolder, window, cx| this.step_folder(true, window, cx)))
             .on_action(cx.listener(|this, _: &ChatMenu, window, cx| this.chat_menu(window, cx)))
+            .on_action(cx.listener(|this, _: &FindMessages, w, cx| this.open_find(w, cx)))
             .on_action(cx.listener(|this, _: &ZoomIn, w, cx| this.change_zoom(10, w, cx)))
             .on_action(cx.listener(|this, _: &ZoomOut, w, cx| this.change_zoom(-10, w, cx)))
             .on_action(cx.listener(|this, _: &ResetZoom, w, cx| this.change_zoom(0, w, cx)))

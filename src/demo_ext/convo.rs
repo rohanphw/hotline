@@ -47,6 +47,12 @@ fn failure(message: &str) -> Value {
     json!({"@type": "error", "code": 400, "message": message})
 }
 
+pub(super) fn matches_query(message: &Value, query: &str) -> bool {
+    query.is_empty() || ["text", "caption"].iter().any(|field| {
+        message["content"][*field]["text"].as_str().is_some_and(|s| s.to_lowercase().contains(query))
+    })
+}
+
 fn text(body: &str) -> Value {
     json!({"@type": "messageText", "text": {"@type": "formattedText", "text": body, "entities": []}})
 }
@@ -366,14 +372,16 @@ pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
 
         // -- pinned messages and mentions ---------------------------------
         "searchChatMessages" => {
+            let query = request["query"].as_str().unwrap_or_default().to_lowercase();
             let flag = match request["filter"]["@type"].as_str().unwrap_or("") {
                 "searchMessagesFilterPinned" => "is_pinned",
                 "searchMessagesFilterUnreadMention" => "contains_unread_mention",
+                "" if !query.is_empty() => "",
                 _ => return None,
             };
             let found: Vec<Value> = with_history(|history| {
                 messages_of(history, chat_id)
-                    .map(|messages| messages.iter().rev().filter(|m| m[flag] == true).cloned().collect())
+                    .map(|messages| messages.iter().rev().filter(|m| (flag.is_empty() || m[flag] == true) && matches_query(m, &query)).cloned().collect())
                     .unwrap_or_default()
             });
             (json!({"@type": "foundChatMessages", "total_count": found.len(), "messages": found, "next_from_message_id": 0}), vec![])
@@ -831,4 +839,13 @@ mod tests {
         assert_eq!(read["message_id"], 10 * STEP);
         assert_eq!(read["unread_mention_count"], 0);
     }
+}
+
+#[test]
+fn search_matches_message_text_and_media_captions() {
+    let message = json!({"content":text("Hello there")});
+    let photo = json!({"content":{"caption":{"text":"Hello again"}}});
+    assert!(matches_query(&message, "hello"));
+    assert!(matches_query(&photo, "hello"));
+    assert!(!matches_query(&photo, "there"));
 }
