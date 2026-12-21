@@ -84,7 +84,8 @@ impl Hotline {
     }
 
     pub(super) fn navigation_blocked(&self) -> bool {
-        self.store.auth != Auth::Ready
+        self.app_lock.locked
+            || self.store.auth != Auth::Ready
             || self.call_in_front()
             || self.stories.viewer.is_some()
             || self.stories.composer.is_some()

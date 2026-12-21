@@ -2,6 +2,12 @@
 
 ## New
 
+- **App lock.** Enable Touch ID in Settings → Privacy and Security.
+  Lock Hotline from the chat header or press ⇧⌘L. Auto-Lock defaults to
+  one minute of inactivity. Choose 5 minutes, 15 minutes, 1 hour or Never.
+  Never keeps launch and manual locking. Notification previews stay hidden
+  while app lock is enabled. Calls continue while locked.
+
 - **Winking ghost logo** in the app, the Dock and the installer.
 - **Bot chats.** Use Start in an empty bot chat, open Menu or type `/` to
   find commands. Press Tab to complete a command or click it to send.

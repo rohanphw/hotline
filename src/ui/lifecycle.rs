@@ -66,7 +66,9 @@ pub fn install(window: WindowHandle<Hotline>, cx: &mut App) {
         cx.on_action(move |action: &A, cx| {
             if cx.active_window().is_none() {
                 show(window, cx);
-                window.update(cx, |_, window, cx| window.dispatch_action(action.boxed_clone(), cx)).ok();
+                window.update(cx, |view, window, cx| {
+                    if !view.app_lock.locked { window.dispatch_action(action.boxed_clone(), cx); }
+                }).ok();
             }
         });
     }
@@ -83,7 +85,12 @@ pub fn install(window: WindowHandle<Hotline>, cx: &mut App) {
     route::<super::PreviousChat>(window, cx);
     route::<super::NextFolder>(window, cx);
     route::<super::PreviousFolder>(window, cx);
-    cx.on_action(|_: &super::HideApp, cx| cx.hide());
+    cx.on_action(move |_: &super::HideApp, cx| {
+        cx.defer(move |cx| {
+            window.update(cx, |view, _, cx| view.lock_on_hide(cx)).ok();
+            cx.hide();
+        });
+    });
     // Quit must keep working while the window is hidden, when no window is
     // there to receive the menu command. With the window in front, the root
     // view handles it first.
@@ -106,6 +113,9 @@ pub(super) fn incoming_call(cx: &mut App) {
 }
 
 fn hide(window: &mut Window, cx: &mut App) {
+    if let Some(Some(view)) = window.root::<Hotline>() {
+        view.update(cx, |view, cx| view.lock_on_hide(cx));
+    }
     CLOSED.set(true);
     // A full-screen window owns its own Space; ordering it out would leave
     // that Space empty, so hide the app instead (the Dock icon brings it back).

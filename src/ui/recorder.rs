@@ -575,6 +575,10 @@ impl Hotline {
             self.recorder_cancel(cx);
             return false;
         }
+        if self.app_lock.locked && active.phase == Phase::Recording && !active.paused {
+            self.recorder_toggle_pause(cx);
+            return true;
+        }
         if active.phase != Phase::Recording {
             return true;
         }
@@ -643,6 +647,12 @@ impl Hotline {
             request["topic_id"] = super::convo::logic::thread_topic(thread, topic);
         }
         self.store.td.send(request);
+    }
+
+    pub(super) fn pause_for_lock(&mut self, cx: &mut Context<Self>) {
+        if self.recorder.active.as_ref().is_some_and(|active| !active.paused) {
+            self.recorder_toggle_pause(cx);
+        }
     }
 
     fn recorder_toggle_pause(&mut self, cx: &mut Context<Self>) {

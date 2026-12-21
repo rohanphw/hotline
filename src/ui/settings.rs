@@ -272,6 +272,11 @@ impl Hotline {
 
     /// Escape inside Settings: leave an open form, then a sub-page, then Settings.
     pub(super) fn settings_escape(&mut self, cx: &mut Context<Self>) {
+        if self.app_lock.choosing {
+            self.app_lock.choosing = false;
+            cx.notify();
+            return;
+        }
         if self.close_password_form(cx) || self.close_folder_picker(cx) {
             return;
         }
@@ -283,6 +288,7 @@ impl Hotline {
 
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.close_password_form(cx);
+        self.app_lock.choosing = false;
         self.settings.open = false;
         self.settings.confirm = None;
         cx.notify();
@@ -291,6 +297,7 @@ impl Hotline {
     fn select_settings_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.settings.confirm = None;
         self.settings.toggled = None;
+        self.app_lock.choosing = false;
         if self.settings.page == page {
             // Already here: refresh what is shown, but keep unsaved profile edits.
             if page != Page::Profile {
@@ -311,6 +318,8 @@ impl Hotline {
             Page::Profile => self.load_profile(cx),
             Page::Notifications => (0..model::SCOPES.len()).for_each(|ix| self.load_scope(ix, cx)),
             Page::Privacy => {
+                self.app_lock.available = !self.demo && crate::local_auth::touch_id_available();
+                self.app_lock.error = None;
                 (0..model::PRIVACY.len()).for_each(|ix| self.load_privacy(ix, cx));
                 self.load_blocked(cx);
                 self.load_password_state(cx);

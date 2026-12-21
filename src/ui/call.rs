@@ -371,6 +371,12 @@ impl Hotline {
         cx.notify();
     }
 
+    pub(super) fn clear_call_notification(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.call.notified.take() {
+            cx.dismiss_system_notification(&call_tag(id)).detach();
+        }
+    }
+
     // -- reacting to TDLib ---------------------------------------------------
 
     /// The store's call changed: keep timers, notifications and the engine in step.
@@ -392,7 +398,7 @@ impl Hotline {
                 let name = self.store.users.get(&call.user_id).map(|u| u.name.clone()).unwrap_or_default();
                 cx.show_system_notification(SystemNotification {
                     tag: call_tag(call.id).into(),
-                    title: name,
+                    title: if self.app_lock.enabled { "Hotline".into() } else { name },
                     body: if call.video { "Incoming video call".into() } else { "Incoming call".into() },
                     actions: Vec::new(),
                 });

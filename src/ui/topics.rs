@@ -236,6 +236,7 @@ impl Hotline {
     /// Whether a topic is on screen with its newest messages in view.
     fn watching_topic(&self, chat_id: i64, topic: i32) -> bool {
         self.window_active
+            && !self.app_lock.locked
             && self.at_bottom
             && !self.settings.open
             && self.store.open.as_ref().is_some_and(|o| o.watching(chat_id, topic))

@@ -8,6 +8,7 @@ mod calls;
 mod demo;
 mod demo_ext;
 mod input;
+mod local_auth;
 mod media;
 mod prefs;
 mod store;
@@ -64,6 +65,7 @@ fn main() {
                 MenuItem::action("Settings…", ui::OpenSettings),
                 MenuItem::action("Check for Updates…", ui::CheckForUpdates),
                 MenuItem::separator(),
+                MenuItem::action("Lock Hotline", ui::LockApp),
                 MenuItem::action("Log Out", ui::LogOut),
                 MenuItem::separator(),
                 MenuItem::action(format!("Hide {}", theme::APP_NAME), ui::HideApp),

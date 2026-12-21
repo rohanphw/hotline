@@ -1,5 +1,6 @@
 //! Root view: owns all state, pumps TDLib updates, and routes user intent.
 
+mod app_lock;
 mod attachments;
 mod auth;
 mod bots;
@@ -58,7 +59,7 @@ use crate::{
 
 actions!(
     hotline,
-    [Quit, FocusSearch, NextChat, PreviousChat, Dismiss, HideApp, Minimize, LogOut, OpenSettings, CheckForUpdates, NewChat, ChatInfo, FocusChats, FocusComposer, NextFolder, PreviousFolder, ChatMenu]
+    [Quit, LockApp, FocusSearch, NextChat, PreviousChat, Dismiss, HideApp, Minimize, LogOut, OpenSettings, CheckForUpdates, NewChat, ChatInfo, FocusChats, FocusComposer, NextFolder, PreviousFolder, ChatMenu]
 );
 
 pub fn bind_keys(cx: &mut App) {
@@ -66,6 +67,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-h", HideApp, None),
         KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("cmd-shift-l", LockApp, None),
         KeyBinding::new("cmd-l", FocusChats, None),
         KeyBinding::new("cmd-j", FocusComposer, None),
         // macOS delivers shifted punctuation as the resulting character.
@@ -275,6 +277,7 @@ pub struct Menu {
 
 pub struct Hotline {
     store: Store,
+    app_lock: app_lock::State,
     config: Option<Config>,
     demo: bool,
     focus: FocusHandle,
@@ -441,7 +444,8 @@ impl Hotline {
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             this.window_active = window.is_window_active();
             motion::set_window_active(this.window_active);
-            if this.window_active {
+            if this.window_active { this.lock_activity(cx); }
+            if this.window_active && !this.app_lock.locked {
                 this.store.mark_open_chat_read();
                 if let Some(chat_id) = this.store.open.as_ref().map(|o| o.chat_id) {
                     this.retract_notification(chat_id, this.shown_topic().unwrap_or(0), cx);
@@ -492,6 +496,7 @@ impl Hotline {
 
         Hotline {
             store: Store::new(td),
+            app_lock: app_lock::State::new(demo),
             config: Config::load(),
             demo,
             focus: cx.focus_handle(),
@@ -623,7 +628,7 @@ impl Hotline {
         for (chat_id, topic, message_id, mention, body) in changes.notify.drain(..) {
             let Some(chat) = self.store.chats.get(&chat_id) else { continue };
             let topic = if topic == 0 && self.is_forum(chat_id) { topics::logic::GENERAL } else { topic };
-            let watching = self.window_active
+            let watching = self.window_active && !self.app_lock.locked
                 && self.at_bottom
                 && !self.settings.open
                 && self.store.open.as_ref().is_some_and(|o| o.watching(chat_id, topic));
@@ -643,8 +648,8 @@ impl Hotline {
             self.notified.insert((chat_id, topic), message_id);
             cx.show_system_notification(SystemNotification {
                 tag: notification_tag(chat_id, topic).into(),
-                title,
-                body,
+                title: if self.app_lock.enabled { "Hotline".into() } else { title },
+                body: if self.app_lock.enabled { "New message".into() } else { body },
                 actions: Vec::new(),
             });
         }
@@ -989,6 +994,10 @@ impl Hotline {
 
     /// The user clicked a notification: bring the window up on that chat.
     pub fn open_from_notification(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.app_lock.locked {
+            self.app_lock.notification = Some(tag.to_owned());
+            return;
+        }
         if tag.starts_with("call-") {
             self.open_call_from_notification(window, cx);
             return;
@@ -1188,7 +1197,7 @@ impl Hotline {
                     }
                     if this.at_bottom != at_bottom {
                         this.at_bottom = at_bottom;
-                        if at_bottom {
+                        if at_bottom && !this.app_lock.locked {
                             this.store.mark_open_chat_read();
                         }
                         cx.notify();
@@ -1315,7 +1324,7 @@ impl Hotline {
                 if needs_more {
                     this.load_history(cx);
                 }
-                if this.at_bottom && window_is_active(cx) {
+                if !this.app_lock.locked && this.at_bottom && window_is_active(cx) {
                     this.store.mark_open_chat_read();
                 }
                 cx.notify();
@@ -1330,7 +1339,7 @@ impl Hotline {
             open.list.scroll_to_end();
         }
         self.at_bottom = true;
-        self.store.mark_open_chat_read();
+        if !self.app_lock.locked { self.store.mark_open_chat_read(); }
         cx.notify();
     }
 
@@ -1797,6 +1806,7 @@ fn format_with_emoji(raw: &str, emoji: &[(std::ops::Range<usize>, i64)]) -> Valu
 
 impl Render for Hotline {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.app_lock.locked { return self.lock_screen(window, cx); }
         let frame = frame_log::begin();
         let ready = self.store.auth == Auth::Ready;
         self.track_motion();
@@ -1814,6 +1824,15 @@ impl Render for Hotline {
             .line_height(gpui::px(20.))
             .font_family(".SystemUIFont")
             .track_focus(&self.focus)
+            .when(self.app_lock.enabled, |root| root
+                .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                    this.lock_activity(cx);
+                    if this.app_lock.locked { cx.stop_propagation(); }
+                }))
+                .capture_key_down(cx.listener(|this, _, _, cx| {
+                    this.lock_activity(cx);
+                    if this.app_lock.locked { cx.stop_propagation(); }
+                })))
             .on_key_down(cx.listener(Self::navigate))
             .on_action(cx.listener(|this, _: &FocusChats, window, cx| this.focus_chats(window, cx)))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| this.focus_composer(window, cx)))
@@ -1823,8 +1842,12 @@ impl Render for Hotline {
             .on_action(cx.listener(|_, _: &Quit, _, cx| {
                 cx.quit();
             }))
-            .on_action(cx.listener(|_, _: &HideApp, _, cx| cx.hide()))
-            .on_action(cx.listener(|_, _: &Minimize, window, _| window.minimize_window()))
+            .on_action(cx.listener(|this, _: &LockApp, _, cx| {
+                if this.app_lock.enabled { this.lock_now(cx); }
+                else { this.show_notice("Enable Touch ID in Settings → Privacy and Security first.", cx); }
+            }))
+            .on_action(cx.listener(|this, _: &HideApp, _, cx| { this.lock_on_hide(cx); cx.hide(); }))
+            .on_action(cx.listener(|this, _: &Minimize, window, cx| { this.lock_on_hide(cx); window.minimize_window(); }))
             .on_action(cx.listener(|this, _: &LogOut, _, cx| this.log_out(cx)))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 if !this.navigation_blocked() {
@@ -1889,7 +1912,10 @@ impl Render for Hotline {
                         let this = this.clone();
                         window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
                             if phase == gpui::DispatchPhase::Capture {
-                                this.update(cx, |this, cx| this.track_swipe(event, window, cx));
+                                this.update(cx, |this, cx| {
+                                    this.lock_activity(cx);
+                                    if !this.app_lock.locked { this.track_swipe(event, window, cx); }
+                                });
                             }
                         });
                     },

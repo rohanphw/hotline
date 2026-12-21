@@ -960,7 +960,7 @@ impl Hotline {
             let result = response.await;
             this.update(cx, |this, cx| {
                 this.convo.mention_jump_busy = false;
-                if this.convo.chat_id != chat_id {
+                if this.app_lock.locked || this.convo.chat_id != chat_id {
                     return;
                 }
                 let oldest = result
@@ -1819,7 +1819,7 @@ impl Hotline {
                     }
                     if this.at_bottom != at_bottom {
                         this.at_bottom = at_bottom;
-                        if at_bottom {
+                        if at_bottom && !this.app_lock.locked {
                             this.store.mark_open_chat_read();
                         }
                         cx.notify();
@@ -1893,7 +1893,7 @@ impl Hotline {
                 if !open.reached_top && open.messages.len() < 40 {
                     this.convo_load_history(cx);
                 }
-                if this.at_bottom && super::window_is_active(cx) {
+                if !this.app_lock.locked && this.at_bottom && super::window_is_active(cx) {
                     this.store.mark_open_chat_read();
                 }
                 cx.notify();

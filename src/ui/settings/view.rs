@@ -677,6 +677,53 @@ impl Hotline {
 
     // -- privacy ----------------------------------------------------------------
 
+    fn app_lock_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let lock = &self.app_lock;
+        let toggle = row()
+            .id("touch-id")
+            .child(titled("Unlock with Touch ID", lock.busy.then(|| "Authenticating…".into())))
+            .child(switch(lock.enabled, None))
+            .map(|row| if !lock.busy && (lock.enabled || lock.available) {
+                tab_button(row).cursor_pointer().on_click(cx.listener(|this, _, window, cx| this.authenticate_lock(window, cx)))
+            } else { row.opacity(0.55) });
+        let mut rows = vec![toggle.into_any_element()];
+        if lock.enabled {
+            let delays = crate::ui::app_lock::DELAYS;
+            let label = delays.iter().find(|(m, _)| *m == lock.minutes).unwrap().1;
+            rows.push(row().id("auto-lock").map(tab_button).cursor_pointer()
+                .child(titled("Auto-Lock", None))
+                .child(value_text(label))
+                .child(icon(if lock.choosing { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }, 15., theme::TEXT_DIM))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.app_lock.choosing = !this.app_lock.choosing;
+                    cx.notify();
+                })).into_any_element());
+            if lock.choosing {
+                for (ix, &(minutes, title)) in delays.iter().enumerate() {
+                    rows.push(row().id(("lock-delay", ix)).map(tab_button).cursor_pointer().pl(px(32.))
+                        .hover(|s| s.bg(theme::RAISED))
+                        .child(titled(title, None))
+                        .when(minutes == lock.minutes, |r| r.child(icon(ic::CHECK, 18., theme::ACCENT)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.change_auto_lock(minutes, cx))).into_any_element());
+                }
+            }
+            rows.push(row().id("lock-now").map(tab_button).cursor_pointer()
+                .child(div().flex_1().text_color(theme::ACCENT).child("Lock Now"))
+                .child(value_text("⇧⌘L"))
+                .on_click(cx.listener(|this, _, _, cx| this.lock_now(cx))).into_any_element());
+        }
+        let note = lock.error.unwrap_or(if self.demo {
+            "App lock is unavailable in demo mode."
+        } else if !lock.available && !lock.enabled {
+            "Set up Touch ID on a supported Mac in System Settings to use app lock."
+        } else if lock.enabled && lock.minutes == 0 {
+            "Hotline locks only on launch or when you lock it manually. Notification previews stay hidden."
+        } else {
+            "Lock on launch, when you close the window or after inactivity. Notification previews stay hidden. Your Mac password also works for unlocking."
+        });
+        section(Some("App lock on this Mac"), rows, Some(note.into()))
+    }
+
     fn privacy_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let rows = model::PRIVACY
             .iter()
@@ -753,6 +800,7 @@ impl Hotline {
             .collect();
 
         vec![
+            self.app_lock_section(cx),
             section(
                 Some("Who can see or reach you"),
                 rows,
