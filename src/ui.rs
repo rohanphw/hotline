@@ -31,11 +31,15 @@ mod receipt_view;
 mod recorder;
 mod picker;
 mod keyboard;
+mod saved;
 mod schedule;
 mod secret;
 mod region;
+mod chat_alerts;
 mod settings;
 mod sidebar;
+mod organize;
+mod chat_selection;
 mod stickers;
 mod stories;
 mod topics;
@@ -291,6 +295,15 @@ mod tests {
     }
 
     #[test]
+    fn notification_groups_use_a_positive_integer_option() {
+        assert_eq!(notification_group_option(), json!({
+            "@type": "setOption",
+            "name": "notification_group_count_max",
+            "value": {"@type": "optionValueInteger", "value": 10},
+        }));
+    }
+
+    #[test]
     fn an_edit_gives_back_the_unsent_draft_and_is_sent_once() {
         let unsent = |text: &str, reply: i64| Unsent {
             draft: crate::store::RichText { custom_emoji: vec![(0..3, 9)], ..crate::store::RichText::plain(text.to_string()) },
@@ -484,6 +497,8 @@ pub struct Hotline {
     app_lock: app_lock::State,
     config: Option<Config>,
     demo: bool,
+    /// `notification_group_count_max` has been sent for this live client.
+    notification_groups: bool,
     /// Slot id. 0 is the original profile in the app data directory.
     pub account_id: u32,
     /// This slot is the one mounted in the window.
@@ -560,6 +575,9 @@ pub struct Hotline {
     secret: secret::State,
     stories: stories::State,
     topics: topics::State,
+    saved: saved::State,
+    organize: organize::State,
+    chat_selection: chat_selection::State,
     message_tools: message_tools::State,
 
     // Preferences, settings and updates
@@ -584,6 +602,7 @@ pub struct Hotline {
     attachments: Option<attachments::Preview>,
     caption: Entity<TextInput>,
     schedule: schedule::State,
+    alerts: chat_alerts::State,
 
     /// The window's columns, as cached views.
     regions: region::Regions,
@@ -727,6 +746,7 @@ impl Hotline {
         let picker = picker::State::new(window, cx);
         let stories = stories::State::new(window, cx);
         let topics = topics::State::new(window, cx);
+        let saved = saved::State::new(window, cx);
         let message_tools = message_tools::State::new(cx);
         subscriptions.push(cx.subscribe_in(&message_tools.note, window, |this, _, event, _, cx| match event {
             InputEvent::Submit => this.confirm_message_tool(cx),
@@ -757,6 +777,7 @@ impl Hotline {
             app_lock: app_lock::State::new(demo),
             config: Config::load(),
             demo,
+            notification_groups: false,
             account_id,
             account_active: active,
             shell: None,
@@ -813,6 +834,9 @@ impl Hotline {
             secret: secret::State::new(account_id),
             stories,
             topics,
+            saved,
+            organize: organize::State::default(),
+            chat_selection: chat_selection::State::default(),
             message_tools,
             prefs,
             settings,
@@ -830,6 +854,7 @@ impl Hotline {
             attachments: None,
             caption,
             schedule: schedule::State::default(),
+            alerts: chat_alerts::State::default(),
             regions: region::Regions::default(),
             _subscriptions: subscriptions,
         }
@@ -871,6 +896,7 @@ impl Hotline {
             self.create_update(update, cx);
             self.convo_update(update, cx);
             self.topics_update(update, cx);
+            self.saved_update(update, cx);
             self.recorder_update(update, cx);
             self.secret_update(update, cx);
             self.stories_update(update, cx);
@@ -992,6 +1018,7 @@ impl Hotline {
             self.secret.reset();
             self.stories_reset(cx);
             self.topics.reset();
+            self.saved.reset(cx);
             self.stop_playback(cx);
             self.recorder_cancel(cx);
         }
@@ -1033,6 +1060,12 @@ impl Hotline {
 
     fn send_parameters(&mut self, cx: &mut Context<Self>) {
         let Some(config) = self.config.clone() else { return };
+        // TDLib withholds updateNotificationGroup until this is positive.
+        // Once per live client, ahead of parameters. Demo never asks.
+        if !self.demo && !self.notification_groups {
+            self.notification_groups = true;
+            self.store.td.send(notification_group_option());
+        }
         let dir = accounts::account_dir(self.account_id);
         self.auth_request(
             json!({
@@ -1221,7 +1254,7 @@ impl Hotline {
             if back {
                 self.dismiss(window, cx);
             }
-        } else if self.attachments.is_some() || self.create.open || self.convo_overlay_open() || self.topics_overlay_open() || self.message_tools_open() || self.schedule_open() {
+        } else if self.chat_alerts_open() || self.attachments.is_some() || self.create.open || self.convo_overlay_open() || self.topics_overlay_open() || self.message_tools_open() || self.schedule_open() || self.saved_open() {
             // A dialog is in front: the swipe is not for what is behind it.
         } else if self.settings.open {
             if back {
@@ -1236,6 +1269,7 @@ impl Hotline {
             self.close_manage(cx);
         } else if back && self.info.open.is_some() {
             self.info_back(cx);
+        } else if back && self.saved_escape(window, cx) {
         } else if back && self.topics_back(window, cx) {
             // Out of a forum topic, back to the forum's topics.
         } else if back && self.store.open.is_some() {
@@ -1369,6 +1403,7 @@ impl Hotline {
     fn select_list(&mut self, key: ListKey, cx: &mut Context<Self>) {
         if self.list_key != key {
             self.list_key = key;
+            self.note_selection_scope();
             self.chats_scroll.scroll_to_item(0, ScrollStrategy::Top);
             self.load_more_chats(key, cx);
             cx.notify();
@@ -1392,6 +1427,7 @@ impl Hotline {
         self.global.reset(&query);
         if query.is_empty() {
             self.results = None;
+            self.note_selection_scope();
             cx.notify();
             return;
         }
@@ -1406,6 +1442,7 @@ impl Hotline {
         // Empty immediately. Later pages only append, so a late local reply
         // cannot wipe username hits that already arrived.
         self.results = Some(Vec::new());
+        self.note_selection_scope();
         for request in requests {
             let response = self.store.td.request(request);
             cx.spawn(async move |this, cx| {
@@ -1435,6 +1472,7 @@ impl Hotline {
         self.keyboard.cursor = None;
         self.search_seq += 1;
         self.results = None;
+        self.note_selection_scope();
         self.global.reset("");
         self.search.update(cx, |input, cx| input.clear(cx));
     }
@@ -2109,6 +2147,7 @@ impl Hotline {
         accounts::forget_badge(self.account_id);
         self.menu = None;
         self.settings.open = false;
+        self.close_chat_alerts();
         self.recorder_cancel(cx);
         self.store.close_chat();
         self.request_logged(json!({"@type": "logOut"}), cx);
@@ -2154,6 +2193,10 @@ impl Hotline {
         } else if self.stories_dismiss(cx) {
         } else if self.viewer.is_some() {
             self.close_media_viewer(window, cx);
+        } else if self.chat_alerts_escape(cx) {
+        } else if self.folders_open() {
+            self.close_folders(cx);
+        } else if self.selection_escape(cx) {
         } else if self.menu.take().is_some() {
             self.restore_popup_focus(window, cx);
             cx.notify();
@@ -2163,6 +2206,7 @@ impl Hotline {
         } else if self.secret_dismiss(cx) {
         } else if self.create.open {
             self.close_create(cx);
+        } else if self.saved_escape(window, cx) {
         } else if self.topics_overlay_open() {
             self.topics_dismiss(window, cx);
         } else if self.message_tools_open() {
@@ -2300,6 +2344,15 @@ fn attachment_content(path: &std::path::Path, caption: Value) -> Value {
 }
 
 // TDLib replaces the whole object, including per-chat exceptions.
+/// TDLib emits `updateNotificationGroup` only after this option is positive.
+fn notification_group_option() -> Value {
+    json!({
+        "@type": "setOption",
+        "name": "notification_group_count_max",
+        "value": {"@type": "optionValueInteger", "value": 10},
+    })
+}
+
 fn mute_settings(mut settings: Value, mute: bool) -> Option<Value> {
     if settings["@type"] != "chatNotificationSettings" {
         return None;
@@ -2770,6 +2823,7 @@ impl Render for Hotline {
             .children(self.render_convo_overlay(window, cx))
             .children(self.render_message_tools(window, cx))
             .children(self.render_topics_overlay(window, cx))
+            .children(self.render_saved(window, cx))
             .children(self.render_create(window, cx))
             .children(self.render_secret_sheet(cx))
             .children(if self.schedule_open() { None } else { self.render_attachments(window, cx) })
@@ -2777,6 +2831,9 @@ impl Render for Hotline {
             .children(self.render_update_toast(cx))
             .children(self.render_root_notice(window))
             .children(self.render_menu(window, cx))
+            .children(self.render_chat_alerts(cx))
+            .children(self.render_folders(cx))
+            .children(self.render_selection_confirm(cx))
             .children(self.render_bulk_confirm(cx))
             .child(self.regions.overlay_pulse(cx))
             .children(self.render_viewer(cx))

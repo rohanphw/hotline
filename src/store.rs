@@ -35,6 +35,16 @@ fn boolean(v: &Value) -> bool {
     v.as_bool().unwrap_or(false)
 }
 
+/// TDLib's `mute_for` is remaining seconds and never ticks down on its own.
+/// Store the absolute expiry. Zero and below stay unmuted. Addition saturates.
+fn mute_expiry(seconds: i64, now: i64) -> i64 {
+    if seconds <= 0 { 0 } else { now.saturating_add(seconds) }
+}
+
+fn still_muted(until: i64, now: i64) -> bool {
+    until > now
+}
+
 fn present(v: &Value) -> bool {
     v.is_object()
 }
@@ -126,6 +136,8 @@ pub struct User {
     pub accent: i32,
     pub status: Status,
     pub is_bot: bool,
+    /// TDLib `user.is_contact`.
+    pub is_contact: bool,
     pub is_deleted: bool,
     pub premium: bool,
     pub verified: bool,
@@ -291,7 +303,9 @@ pub struct Chat {
     pub unread: i32,
     pub mentions: i32,
     pub marked_unread: bool,
-    mute_for: i32,
+    /// Unix time when this chat's own mute ends. `0` is unmuted. Ignored while
+    /// `use_default_mute` is set; the scope expiry applies instead.
+    mute_for: i64,
     use_default_mute: bool,
     pub last_read_inbox: i64,
     pub last_read_outbox: i64,
@@ -314,6 +328,11 @@ pub struct Chat {
 impl Chat {
     pub fn is_pinned(&self, list: ListKey) -> bool {
         self.positions.iter().any(|p| p.list == list && p.pinned)
+    }
+
+    /// The chat still has a position in `list`. Independent of which list is open.
+    pub fn in_list(&self, list: ListKey) -> bool {
+        self.positions.iter().any(|p| p.list == list)
     }
 
     pub fn scope(&self) -> Scope {
@@ -1094,7 +1113,8 @@ pub struct Store {
     requested_files: RefCell<HashSet<i32>>,
     lists: HashMap<ListKey, Vec<i64>>,
     dirty_lists: HashSet<ListKey>,
-    scope_muted: [bool; 3],
+    /// Unix expiry per `Scope` (private, group, channel). `0` is unmuted.
+    scope_mute_for: [i64; 3],
     pub open: Option<OpenChat>,
     /// Last value handed out as an `OpenChat::epoch`.
     window_epoch: u64,
@@ -1113,6 +1133,8 @@ pub struct Store {
     poll_drafts: HashMap<(i64, i64), Vec<i32>>,
     /// Polls with a `setPollAnswer` awaiting its answer.
     poll_sending: HashSet<(i64, i64)>,
+    /// Saved Messages message ids already surfaced from an explicit Telegram notification.
+    reminded: HashSet<i64>,
 }
 
 const TYPING_TTL: Duration = Duration::from_secs(6);
@@ -1151,7 +1173,7 @@ impl Store {
             requested_files: RefCell::new(HashSet::new()),
             lists: HashMap::new(),
             dirty_lists: HashSet::new(),
-            scope_muted: [false; 3],
+            scope_mute_for: [0; 3],
             open: None,
             window_epoch: 0,
             typing: HashMap::new(),
@@ -1162,6 +1184,7 @@ impl Store {
             group_participants: HashMap::new(),
             poll_drafts: HashMap::new(),
             poll_sending: HashSet::new(),
+            reminded: HashSet::new(),
         }
     }
 
@@ -1368,12 +1391,17 @@ impl Store {
         self.files.get(&file_id).cloned()
     }
 
-    pub fn download(&self, file_id: i32, priority: i32) {
+    /// Starts a download the first time a file is asked for. Later calls,
+    /// including one per sidebar repaint, do not send another request.
+    pub fn download(&self, file_id: i32, priority: i32) -> bool {
         if file_id != 0 && self.requested_files.borrow_mut().insert(file_id) {
             self.td.send(json!({
                 "@type": "downloadFile", "file_id": file_id, "priority": priority,
                 "offset": 0, "limit": 0, "synchronous": false,
             }));
+            true
+        } else {
+            false
         }
     }
 
@@ -1399,11 +1427,13 @@ impl Store {
     }
 
     pub fn is_muted(&self, chat: &Chat) -> bool {
-        if chat.use_default_mute {
-            self.scope_muted[chat.scope() as usize]
+        let now = crate::util::now();
+        let until = if chat.use_default_mute {
+            self.scope_mute_for[chat.scope() as usize]
         } else {
-            chat.mute_for > 0
-        }
+            chat.mute_for
+        };
+        still_muted(until, now)
     }
 
     pub fn sender_name(&self, sender: Sender) -> SharedString {
@@ -1963,7 +1993,7 @@ impl Store {
             "updateChatNotificationSettings" => {
                 let settings = &update["notification_settings"];
                 if let Some(chat) = self.chats.get_mut(&int(&update["chat_id"])) {
-                    chat.mute_for = int(&settings["mute_for"]) as i32;
+                    chat.mute_for = mute_expiry(int(&settings["mute_for"]), crate::util::now());
                     chat.use_default_mute = boolean(&settings["use_default_mute_for"]);
                 }
             }
@@ -1973,8 +2003,8 @@ impl Store {
                     "notificationSettingsScopeGroupChats" => Scope::Group,
                     _ => Scope::Channel,
                 };
-                self.scope_muted[scope as usize] =
-                    int(&update["notification_settings"]["mute_for"]) > 0;
+                self.scope_mute_for[scope as usize] =
+                    mute_expiry(int(&update["notification_settings"]["mute_for"]), crate::util::now());
             }
             "updateUnreadChatCount" => {
                 if let Some(key) = ListKey::parse(&update["chat_list"]) {
@@ -2013,6 +2043,8 @@ impl Store {
                     }
                 }
             }
+            // A Saved Messages reminder is an explicit notification, not the write itself.
+            "updateNotificationGroup" => self.note_saved_reminder(update, changes),
             "updateMessageSendSucceeded" | "updateMessageSendFailed" => {
                 let raw = &update["message"];
                 let still_scheduled = scheduled(raw);
@@ -2327,6 +2359,76 @@ impl Store {
         changes.notify.push((chat.id, message.topic, message.id, message.mention, body.into()));
     }
 
+    /// `notificationTypeNewMessage` inside `updateNotificationGroup` for this account's Saved Messages.
+    /// Ordinary self-saves stay on `maybe_notify`, which skips them. `show_preview: false` redacts the body.
+    fn note_saved_reminder(&mut self, update: &Value, changes: &mut Changes) {
+        changes.repaint = false;
+        if self.me == 0 || self.connection != Connection::Ready {
+            return;
+        }
+        if st(&update["type"]["@type"]) != "notificationGroupTypeMessages" {
+            return;
+        }
+        let chat_id = int(&update["chat_id"]);
+        if chat_id != self.me {
+            return;
+        }
+        let Some(kind) = self.chats.get(&chat_id).map(|chat| chat.kind) else { return };
+        let removed: HashSet<i64> = update["removed_notification_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(int)
+            .collect();
+        let mut seen_notes = HashSet::new();
+        let Some(added) = update["added_notifications"].as_array() else { return };
+        for note in added {
+            let note_id = int(&note["id"]);
+            if note_id == 0 || !seen_notes.insert(note_id) || removed.contains(&note_id) {
+                continue;
+            }
+            if crate::util::now().saturating_sub(int(&note["date"])) > 120 {
+                continue;
+            }
+            let kind_of = &note["type"];
+            if st(&kind_of["@type"]) != "notificationTypeNewMessage" {
+                continue;
+            }
+            let raw = &kind_of["message"];
+            if !present(raw) || scheduled(raw) || int(&raw["chat_id"]) != self.me {
+                continue;
+            }
+            if matches!(st(&raw["sending_state"]["@type"]), "messageSendingStatePending" | "messageSendingStateFailed") {
+                continue;
+            }
+            if !boolean(&raw["is_outgoing"]) || int(&raw["sender_id"]["user_id"]) != self.me {
+                continue;
+            }
+            if st(&raw["sender_id"]["@type"]) != "messageSenderUser" {
+                continue;
+            }
+            let message_id = int(&raw["id"]);
+            if message_id == 0 || !self.reminded.insert(message_id) {
+                continue;
+            }
+            if changes.notify.iter().any(|item| item.0 == chat_id && item.2 == message_id) {
+                continue;
+            }
+            let message = self.parse_message(raw);
+            if message.is_service() || message.sending != Sending::Sent || message.chat_id != self.me {
+                self.reminded.remove(&message_id);
+                continue;
+            }
+            let preview = if boolean(&kind_of["show_preview"]) {
+                preview_text(&message.content)
+            } else {
+                "New message".into()
+            };
+            let body = notification_body(kind, &self.short_name(message.sender), &preview);
+            changes.notify.push((chat_id, message.topic, message.id, message.mention, body.into()));
+        }
+    }
+
     fn apply_user(&mut self, v: &Value) {
         let first = st(&v["first_name"]);
         let last = st(&v["last_name"]);
@@ -2356,6 +2458,7 @@ impl Store {
             accent: int(&v["accent_color_id"]) as i32,
             status: parse_status(&v["status"]),
             is_bot: st(&v["type"]["@type"]) == "userTypeBot",
+            is_contact: boolean(&v["is_contact"]),
             is_deleted,
             premium: boolean(&v["is_premium"]),
             emoji_status: self.emoji_status(&v["emoji_status"]),
@@ -2441,7 +2544,7 @@ impl Store {
             unread: int(&v["unread_count"]) as i32,
             mentions: int(&v["unread_mention_count"]) as i32,
             marked_unread: boolean(&v["is_marked_as_unread"]),
-            mute_for: int(&settings["mute_for"]) as i32,
+            mute_for: mute_expiry(int(&settings["mute_for"]), crate::util::now()),
             use_default_mute: boolean(&settings["use_default_mute_for"]),
             last_read_inbox: int(&v["last_read_inbox_message_id"]),
             last_read_outbox: int(&v["last_read_outbox_message_id"]),
@@ -3423,6 +3526,54 @@ mod tests {
     }
 
     #[test]
+    fn mute_tracks_absolute_expiry_and_inherits_scope() {
+        let now = 1_700_000_000;
+        assert_eq!(mute_expiry(0, now), 0);
+        assert_eq!(mute_expiry(-4, now), 0);
+        assert_eq!(mute_expiry(3_600, now), now + 3_600);
+        assert_eq!(mute_expiry(i64::MAX, i64::MAX - 5), i64::MAX);
+        assert!(!still_muted(0, now));
+        assert!(still_muted(now + 1, now));
+        assert!(!still_muted(now, now));
+
+        let mut store = store();
+        apply(&mut store, json!({"@type": "updateNewChat", "chat": {
+            "id": 1, "title": "Ada", "type": {"@type": "chatTypePrivate", "user_id": 1},
+            "notification_settings": {"use_default_mute_for": false, "mute_for": 3_600},
+        }}));
+        let clock = crate::util::now();
+        let until = store.chats[&1].mute_for;
+        assert!(clock < until && until <= clock.saturating_add(3_600));
+        store.chats.get_mut(&1).unwrap().mute_for = clock;
+        let ada = store.chats[&1].clone();
+        assert!(!store.is_muted(&ada));
+
+        apply(&mut store, json!({"@type": "updateNewChat", "chat": {
+            "id": 2, "title": "Group", "type": {"@type": "chatTypeBasicGroup", "basic_group_id": 2},
+            "notification_settings": {"use_default_mute_for": true, "mute_for": 0},
+        }}));
+        let group = store.chats[&2].clone();
+        assert!(!store.is_muted(&group));
+        apply(&mut store, json!({"@type": "updateScopeNotificationSettings",
+            "scope": {"@type": "notificationSettingsScopeGroupChats"},
+            "notification_settings": {"mute_for": 600},
+        }));
+        assert!(store.is_muted(&group));
+        store.scope_mute_for[Scope::Group as usize] = crate::util::now();
+        assert!(!store.is_muted(&group));
+
+        apply(&mut store, json!({"@type": "updateChatNotificationSettings", "chat_id": 1,
+            "notification_settings": {"use_default_mute_for": true, "mute_for": 9_999}}));
+        apply(&mut store, json!({"@type": "updateScopeNotificationSettings",
+            "scope": {"@type": "notificationSettingsScopePrivateChats"},
+            "notification_settings": {"mute_for": 0},
+        }));
+        let ada = store.chats[&1].clone();
+        assert!(ada.use_default_mute && ada.mute_for > clock);
+        assert!(!store.is_muted(&ada));
+    }
+
+    #[test]
     fn emoji_status_changes_keep_verification_and_premium_fallback() {
         let mut store = store();
         let status = json!({"@type": "emojiStatus", "expiration_date": 0,
@@ -3440,6 +3591,7 @@ mod tests {
             "emoji_status": {"expiration_date": expires,
                 "type": {"@type": "emojiStatusTypeUpgradedGift", "model_custom_emoji_id": "42"}}}));
         assert_eq!(store.take_wanted_custom_emoji(), vec![42]);
+        assert!(!store.users[&7].is_contact);
         assert_eq!(store.users[&7].badges().status.active(expires - 1), Some(42));
         assert_eq!(badges(&store).status.active(expires), None);
 
@@ -3447,6 +3599,34 @@ mod tests {
         let cleared = badges(&store);
         assert_eq!(cleared.status.active(0), None);
         assert!(cleared.verified && cleared.premium);
+    }
+
+    #[test]
+    fn contact_and_archive_follow_the_user_and_the_chat_position() {
+        let mut store = store();
+        apply(&mut store, json!({"@type": "updateUser", "user": {"id": 3, "is_contact": true, "type": {"@type": "userTypeRegular"}}}));
+        apply(&mut store, json!({"@type": "updateUser", "user": {"id": 4, "is_contact": false, "type": {"@type": "userTypeRegular"}}}));
+        apply(&mut store, json!({"@type": "updateUser", "user": {"id": 5, "is_contact": true, "type": {"@type": "userTypeBot"}}}));
+        assert!(store.users[&3].is_contact && !store.users[&3].is_bot);
+        assert!(!store.users[&4].is_contact && !store.users[&4].is_bot);
+        assert!(store.users[&5].is_contact && store.users[&5].is_bot);
+        apply(&mut store, json!({"@type": "updateNewChat", "chat": {"id": 9,
+            "type": {"@type": "chatTypePrivate", "user_id": 3},
+            "positions": [
+                {"list": {"@type": "chatListMain"}, "order": "5", "is_pinned": true},
+                {"list": {"@type": "chatListArchive"}, "order": "4", "is_pinned": false},
+                {"list": {"@type": "chatListFolder", "chat_folder_id": 2}, "order": "3", "is_pinned": false}
+            ]}}));
+        let chat = &store.chats[&9];
+        assert!(chat.is_pinned(ListKey::Main));
+        assert!(chat.in_list(ListKey::Archive));
+        assert!(chat.in_list(ListKey::Folder(2)));
+        assert!(!chat.in_list(ListKey::Folder(8)));
+        apply(&mut store, json!({"@type": "updateChatPosition", "chat_id": 9, "position": {
+            "list": {"@type": "chatListArchive"}, "order": "0", "is_pinned": false
+        }}));
+        assert!(!store.chats[&9].in_list(ListKey::Archive));
+        assert!(store.chats[&9].in_list(ListKey::Folder(2)));
     }
 
     #[test]
@@ -4411,5 +4591,145 @@ mod tests {
         assert_eq!(store.cached_in_chat(9, 10).unwrap().chat_id, 9);
         assert!(store.cached_in_chat(9, 10).unwrap().thumb.is_none());
         assert!(store.cached_in_chat(5, 99).is_none());
+    }
+
+    fn saved_ready() -> Store {
+        let mut store = store();
+        store.me = 42;
+        store.connection = Connection::Ready;
+        apply(&mut store, json!({"@type": "updateNewChat", "chat": {
+            "id": 42, "title": "Saved Messages",
+            "type": {"@type": "chatTypePrivate", "user_id": 42},
+        }}));
+        store
+    }
+
+    fn saved_text(id: i64, text: &str) -> Value {
+        json!({
+            "id": id, "chat_id": 42, "is_outgoing": true, "date": crate::util::now(),
+            "sender_id": {"@type": "messageSenderUser", "user_id": 42},
+            "content": {"@type": "messageText", "text": {"text": text, "entities": []}},
+        })
+    }
+
+    fn saved_note(id: i32, date: i64, show_preview: bool, message: Value) -> Value {
+        json!({
+            "id": id, "date": date, "is_silent": false,
+            "type": {"@type": "notificationTypeNewMessage", "message": message, "show_preview": show_preview},
+        })
+    }
+
+    fn saved_group(chat_id: i64, group_type: &str, notes: Value, removed: Value) -> Value {
+        json!({
+            "@type": "updateNotificationGroup",
+            "notification_group_id": 1,
+            "type": {"@type": group_type},
+            "chat_id": chat_id,
+            "notification_settings_chat_id": chat_id,
+            "notification_sound_id": "0",
+            "total_count": 1,
+            "added_notifications": notes,
+            "removed_notification_ids": removed,
+        })
+    }
+
+    #[test]
+    fn saved_messages_reminder_uses_explicit_notification_only() {
+        let mut store = saved_ready();
+        let now = crate::util::now();
+        let mut message = saved_text(10, "buy milk");
+        message["topic_id"] = json!({"@type": "messageTopicForum", "forum_topic_id": 3});
+        message["contains_unread_mention"] = json!(true);
+        let mut changes = Changes::default();
+        store.apply(
+            &saved_group(42, "notificationGroupTypeMessages", json!([saved_note(7, now, true, message)]), json!([])),
+            &mut changes,
+        );
+        assert!(!changes.repaint);
+        assert_eq!(changes.notify.len(), 1);
+        assert_eq!(
+            (changes.notify[0].0, changes.notify[0].1, changes.notify[0].2, changes.notify[0].3),
+            (42, 3, 10, true)
+        );
+        assert_eq!(changes.notify[0].4.as_ref(), "buy milk");
+
+        // A plain save, including an outgoing write, is not a reminder.
+        changes.notify.clear();
+        store.apply(&json!({"@type": "updateNewMessage", "message": saved_text(11, "just saved")}), &mut changes);
+        assert!(changes.notify.is_empty());
+
+        changes.notify.clear();
+        store.apply(
+            &saved_group(42, "notificationGroupTypeMessages", json!([saved_note(8, now, false, saved_text(12, "secret errand"))]), json!([])),
+            &mut changes,
+        );
+        assert_eq!(changes.notify.len(), 1);
+        assert_eq!(changes.notify[0].4.as_ref(), "New message");
+        assert!(!changes.notify[0].4.contains("secret"));
+
+        // The same message is not delivered twice, nor when it is dismissed in the same update.
+        store.apply(
+            &saved_group(42, "notificationGroupTypeMessages", json!([
+                saved_note(8, now, true, saved_text(12, "secret errand")),
+                saved_note(8, now, true, saved_text(13, "second")),
+            ]), json!([])),
+            &mut changes,
+        );
+        assert_eq!(changes.notify.len(), 1);
+        store.apply(
+            &saved_group(42, "notificationGroupTypeMessages", json!([saved_note(9, now, true, saved_text(14, "gone"))]), json!([9])),
+            &mut changes,
+        );
+        assert_eq!(changes.notify.len(), 1);
+
+        let mut later = saved_text(15, "tomorrow");
+        later["scheduling_state"] = json!({"@type": "messageSchedulingStateSendAtDate", "send_date": now + 86_400, "repeat_period": 0});
+        let mut pending = saved_text(16, "sending");
+        pending["sending_state"] = json!({"@type": "messageSendingStatePending"});
+        let mut incoming = saved_text(17, "not me");
+        incoming["is_outgoing"] = json!(false);
+        let mut anon = saved_text(18, "anon");
+        anon["sender_id"] = json!({"@type": "messageSenderUser", "user_id": 0});
+        let mut other_sender = saved_text(19, "other");
+        other_sender["sender_id"] = json!({"@type": "messageSenderUser", "user_id": 5});
+        let mut service = saved_text(20, "shot");
+        service["content"] = json!({"@type": "messageScreenshotTaken"});
+        let mut foreign = saved_text(21, "elsewhere");
+        foreign["chat_id"] = json!(99);
+        let quiet = [
+            saved_group(99, "notificationGroupTypeMessages", json!([saved_note(21, now, true, saved_text(22, "other chat"))]), json!([])),
+            saved_group(42, "notificationGroupTypeCalls", json!([saved_note(22, now, true, saved_text(23, "call"))]), json!([])),
+            saved_group(42, "notificationGroupTypeMessages", json!([saved_note(23, now - 121, true, saved_text(24, "old"))]), json!([])),
+            saved_group(42, "notificationGroupTypeMessages", json!([saved_note(24, now, true, later)]), json!([])),
+            saved_group(42, "notificationGroupTypeMessages", json!([saved_note(25, now, true, pending)]), json!([])),
+            saved_group(42, "notificationGroupTypeMessages", json!([saved_note(26, now, true, incoming)]), json!([])),
+            saved_group(42, "notificationGroupTypeMessages", json!([saved_note(27, now, true, anon)]), json!([])),
+            saved_group(42, "notificationGroupTypeMessages", json!([saved_note(28, now, true, other_sender)]), json!([])),
+            saved_group(42, "notificationGroupTypeMessages", json!([saved_note(29, now, true, service)]), json!([])),
+            saved_group(42, "notificationGroupTypeMessages", json!([saved_note(30, now, true, foreign)]), json!([])),
+            saved_group(42, "notificationGroupTypeMessages", json!([{
+                "id": 31, "date": now, "is_silent": false,
+                "type": {"@type": "notificationTypeNewSecretChat"},
+            }]), json!([])),
+        ];
+        for update in quiet {
+            store.apply(&update, &mut changes);
+        }
+        assert_eq!(changes.notify.len(), 1);
+
+        store.connection = Connection::Updating;
+        store.apply(
+            &saved_group(42, "notificationGroupTypeMessages", json!([saved_note(32, now, true, saved_text(25, "history"))]), json!([])),
+            &mut changes,
+        );
+        assert_eq!(changes.notify.len(), 1);
+
+        store.connection = Connection::Ready;
+        store.me = 0;
+        store.apply(
+            &saved_group(42, "notificationGroupTypeMessages", json!([saved_note(33, now, true, saved_text(26, "unknown"))]), json!([])),
+            &mut changes,
+        );
+        assert_eq!(changes.notify.len(), 1);
     }
 }

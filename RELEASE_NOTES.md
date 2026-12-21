@@ -1,29 +1,27 @@
-# Hotline 0.3.7
+# Hotline 0.3.8
 
-Keep multiple Telegram accounts signed in, schedule messages and forward a selection to several chats or topics in one go.
+Find a saved photo by the chat it came from, set a reminder for later, or tidy up several chats at once.
 
-## Switch accounts
+## Saved Messages and reminders
 
-Open **Settings → Account → Add account** to sign in again. Return to **Account** to switch. Each account keeps its own chats, drafts and media. The Dock badge combines unread counts, and clicking a notification takes you to the account that received it. If Hotline is locked, unlock it first.
+- Open **Saved Messages** and click the folder in the header to browse by source. Search within a chat, filter by media type and jump back to the original message when Telegram provides a link.
+- Telegram Premium users can filter saved messages by reaction tag and edit tag labels.
+- Right-click **Send** in Saved Messages and choose **Set a reminder**. Use the clock beside the composer to review, reschedule or cancel reminders.
 
-## Send on your schedule
+## Organize your chat list
 
-- Right-click **Send** in a chat or attachment preview to send silently or choose a date and time. **Send when online** is also available for eligible private chats.
-- Click the clock beside the composer to review scheduled messages, change the time, send immediately or cancel.
+- Right-click a pinned chat to move it up or down. Use **Add to Folder** to change folder membership.
+- Choose **Select Chats** or ⌘-click a chat to start a selection. Shift-click to select a range, then archive, mute or mark the chats as read.
+- **Clear History** keeps the chat in your list. **Delete Chat** removes it. Review the affected chats before confirming.
 
-## Work with several messages
+## Notifications and previews
 
-- Right-click a message and choose **Select**, then click more messages or Shift-click a range. Right-click the selection to copy, forward or delete eligible messages. You can still drag over text to quote just a passage.
-- Pick several chats or forum topics and review the forward before sending. Hide sender names or remove media captions. Removing captions also hides the sender.
+- Right-click a chat and choose **Notifications** to mute it for a preset or custom duration, pick an end time or change its notification sound. Review exceptions in Settings.
+- Group previews now show a small avatar beside the last sender’s name.
+- Reactions show up to two avatars when Telegram identifies the people who reacted. Larger groups and reactions with incomplete identities show a count, with improved spacing and alignment.
 
-## See more in the conversation
+## Install 0.3.8
 
-- Right-click a message to see readers and reactions in a submenu. Telegram controls which names and read times are available.
-- Translate a message, copy its link or report spam from the same menu when available.
-- Photo replies show a small thumbnail beside the sender and caption when available. Typing dots now animate in the chat list and header.
+Requires macOS 12 or later on Apple silicon. Choose **Update** when prompted or go to **Settings → General → Check for updates**. To install manually, quit Hotline with **⌘Q**, open **Hotline-0.3.8.dmg** and drag Hotline into Applications.
 
-## Install 0.3.7
-
-Requires macOS 12 or later on Apple silicon. Choose **Update** when prompted or go to **Settings → General → Check for updates**. For a manual install, quit Hotline with **⌘Q**, open **Hotline-0.3.7.dmg** and drag Hotline into Applications.
-
-[Full changelog from 0.3.6](https://github.com/rohanphw/hotline/compare/v0.3.6...v0.3.7)
+[Full changelog from 0.3.7](https://github.com/rohanphw/hotline/compare/v0.3.7...v0.3.8)

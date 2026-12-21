@@ -666,6 +666,9 @@ impl Hotline {
                     .items_center()
                     .justify_end()
                     .gap(px(16.))
+                    .children(schedule::attachment_schedule_label(
+                        self.store.chats.get(&preview.chat).is_some_and(|chat| schedule::saved_messages(self.store.me, chat.kind)),
+                    ).map(|label| div().flex_1().text_size(px(12.)).text_color(theme::TEXT_DIM).child(label)))
                     .child(
                         div()
                             .id("cancel-files")

@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use crate::util::now;
 
 mod extra;
+mod saved;
+mod organization;
 
 const ME: i64 = 1;
 const STEP: i64 = 1_048_576;
@@ -30,6 +32,8 @@ struct State {
     account: Value,
     /// State for the screens scripted in `extra`.
     extra: Value,
+    /// Saved Messages sources, tags, and media kept out of the shared history.
+    saved: saved::Book,
     /// The call in progress: (id, user, outgoing, video, answered).
     call: Option<(i64, i64, bool, bool, bool)>,
     /// We are in the demo video chat; (muted, camera on).
@@ -427,7 +431,7 @@ impl Demo {
             v["id"] = json!(STEP + id);
             v
         };
-        let saved = vec![
+        let mut saved = vec![
             message(1, ME, ME, t - 5 * d, text("Wi-Fi at the studio: ask Priya, it changes monthly")),
             {
                 // Not downloaded yet: it streams as it arrives.
@@ -445,6 +449,11 @@ impl Demo {
             track(3, t - 4 * d + 120, &TRACK_2, "Evening Chord", 10, false),
             message(2, ME, ME, t - 3 * d, styled("Read later: example.com/gpui-internals", &[("example.com/gpui-internals", "textEntityTypeUrl")])),
         ];
+        for note in &mut saved {
+            saved::mark_note(note);
+        }
+        saved::tag_known(&mut saved);
+        saved.extend(saved::forwards(t));
 
         let family = vec![
             message(1, 50, 8, t - d - 6 * h, text("Sunday dinner at ours, 6pm. Bring nothing!")),
@@ -468,6 +477,7 @@ impl Demo {
                 video_chat: None,
                 next_call: 1,
                 extra: extra::new(),
+                saved: saved::new(saved::aside(t)),
             }),
         }
     }
@@ -550,6 +560,7 @@ impl Demo {
         out.extend(crate::demo_ext::secret_initial_updates(last(crate::demo_ext::SECRET_CHAT)));
         out.extend(extra::initial_updates());
         out.extend(crate::demo_ext::topics_initial_updates());
+        out.extend(saved::initial_updates(&state));
         out.push(json!({"@type": "updateChatUnreadMentionCount", "chat_id": 20, "unread_mention_count": 1}));
         out.push(json!({"@type": "updateConnectionState", "state": {"@type": "connectionStateReady"}}));
         out.push(json!({"@type": "updateAuthorizationState", "authorization_state": {"@type": "authorizationStateReady"}}));
@@ -1093,6 +1104,12 @@ impl Demo {
                 (ok, vec![json!({"@type": "updateMessageContentOpened", "chat_id": chat_id, "message_id": message_id})])
             }
             _ => {
+                if let Some(answer) = saved::handle(&mut state, request) {
+                    return answer;
+                }
+                if let Some(answer) = organization::handle(&mut state, request) {
+                    return answer;
+                }
                 if let Some(answer) = extra::handle(&mut state, request) {
                     return answer;
                 }

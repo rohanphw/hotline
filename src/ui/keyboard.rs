@@ -48,7 +48,7 @@ fn row(ids: &[i64], cursor: Option<i64>, step: isize) -> Option<usize> {
 impl Hotline {
     pub(super) fn sync_modal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let call = self.call_in_front();
-        let dialog = self.attachments.is_some() || self.secret.sheet.is_some() || self.convo_overlay_open() || self.topics_overlay_open() || self.schedule_open();
+        let dialog = self.attachments.is_some() || self.secret.sheet.is_some() || self.convo_overlay_open() || self.topics_overlay_open() || self.schedule_open() || self.chat_alerts_open();
         let keys = &mut self.keyboard;
         for (visible, handle, saved) in [
             (call, &keys.call, &mut keys.call_return),
@@ -97,7 +97,9 @@ impl Hotline {
             || self.convo_overlay_open()
             || self.message_tools_open()
             || self.topics_overlay_open()
+            || self.saved_open()
             || self.schedule_open()
+            || self.chat_alerts_open()
             || self.picker_is_open()
     }
 
@@ -228,16 +230,26 @@ impl Hotline {
                         self.chats_scroll.scroll_to_item(ix, ScrollStrategy::Center);
                     }
                 }
-                "enter" => self.open_result(window, cx),
+                "enter" => {
+                    if self.chat_selection.active {
+                        if let Some(id) = self.keyboard.cursor {
+                            self.selection_toggle(id, cx);
+                        }
+                    } else {
+                        self.open_result(window, cx);
+                    }
+                },
                 "tab" => self.move_focus(mods.shift, window, cx),
                 _ => return,
             }
         } else if key == "tab"
             || matches!(key, "up" | "down")
                 && (self.settings.open
+                    || self.chat_alerts_open()
                     || self.menu.is_some()
                     || self.picker_is_open()
                     || self.topics_overlay_open()
+                    || self.saved_open()
                     || self.convo_overlay_open()
                     || self.attachments.is_some()
                     || self.secret.sheet.is_some())
