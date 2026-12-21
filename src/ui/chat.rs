@@ -215,6 +215,7 @@ impl Hotline {
                     .on_click(cx.listener(|this, _, window, cx| this.open_notice_chat(window, cx)))
             });
             let toast = div()
+                .occlude()
                 .max_w(px(460.))
                 .px(px(16.))
                 .py(px(8.))
@@ -282,8 +283,8 @@ impl Hotline {
             let pane = pane
                 .child(self.render_header(chat, cx))
                 .children(self.render_now_playing(cx))
-                .children(notice)
-                .child(self.render_topic_list(chat, window, cx));
+                .child(self.render_topic_list(chat, window, cx))
+                .children(notice);
             return motion::appear(pane, ElementId::NamedInteger("conversation".into(), chat_id as u64), motion::MEDIUM, 8.);
         }
 
@@ -291,10 +292,10 @@ impl Hotline {
             .child(self.render_header(chat, cx))
             .children(self.render_now_playing(cx))
             .children(self.render_pinned_bar(chat, cx))
-            .children(notice)
             .child(messages)
             .child(self.render_composer(chat, window, cx))
             .children(floating)
+            .children(notice)
             .children(self.render_recorder_overlay())
             .children(self.render_picker(cx))
             .children(drop_target)

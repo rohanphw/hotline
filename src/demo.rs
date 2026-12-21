@@ -664,7 +664,7 @@ impl Demo {
                 let body = match content["@type"].as_str() {
                     Some("inputMessageText") => json!({"@type": "messageText", "text": content["text"]}),
                     Some("inputMessageDocument") | Some("inputMessagePhoto") => {
-                        let path = content["document"]["path"].as_str().or(content["photo"]["path"].as_str()).unwrap_or("file");
+                        let path = content["document"]["document"]["path"].as_str().or(content["photo"]["photo"]["path"].as_str()).unwrap_or("file");
                         let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                         json!({"@type": "messageDocument", "document": {"file_name": name, "document": {"id": 0, "size": 0}}, "caption": content["caption"]})
                     }

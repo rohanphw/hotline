@@ -170,6 +170,23 @@ impl Swipe {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn attachments_wrap_local_files_in_tdlib_media_objects() {
+        for (name, field, wrapper) in [
+            ("photo 1.PNG", "photo", "inputPhoto"),
+            ("image.jpeg", "photo", "inputPhoto"),
+            ("data.json", "document", "inputDocument"),
+            ("report.pdf", "document", "inputDocument"),
+            ("README", "document", "inputDocument"),
+        ] {
+            let content = super::attachment_content(std::path::Path::new(name), "caption".into());
+            assert_eq!(content[field]["@type"], wrapper);
+            assert_eq!(content[field][field]["@type"], "inputFileLocal");
+            assert_eq!(content[field][field]["path"], name);
+            assert_eq!(content["caption"]["text"], "caption");
+        }
+    }
+
     use super::*;
 
     fn run(events: &[(f32, f32)]) -> Vec<bool> {
@@ -1293,14 +1310,7 @@ impl Hotline {
         let Some(chat_id) = self.store.open.as_ref().map(|o| o.chat_id) else { return };
         let mut caption = self.composer.read(cx).text().trim().to_string();
         for path in paths.into_iter().filter(|p| p.is_file()) {
-            let file = json!({"@type": "inputFileLocal", "path": path.to_string_lossy()});
-            let text = json!({"@type": "formattedText", "text": std::mem::take(&mut caption)});
-            let extension = util::extension(&path.to_string_lossy());
-            let content = if matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp" | "heic") {
-                json!({"@type": "inputMessagePhoto", "photo": file, "caption": text})
-            } else {
-                json!({"@type": "inputMessageDocument", "document": file, "caption": text})
-            };
+            let content = attachment_content(&path, std::mem::take(&mut caption));
             let mut request = json!({
                 "@type": "sendMessage", "chat_id": chat_id, "input_message_content": content,
             });
@@ -1315,6 +1325,9 @@ impl Hotline {
     }
 
     fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = &self.store.open else { return };
+        let (chat_id, epoch) = (open.chat_id, open.epoch);
+        let td = self.store.td.clone();
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1323,7 +1336,14 @@ impl Hotline {
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = paths.await {
-                this.update(cx, |this, cx| this.send_files(paths, cx)).ok();
+                this.update(cx, |this, cx| {
+                    if std::sync::Arc::ptr_eq(&td, &this.store.td) && this.store.window_is(chat_id, epoch) {
+                        this.send_files(paths, cx);
+                    } else {
+                        this.show_notice("Conversation changed. Choose the files again.", cx);
+                    }
+                })
+                .ok();
             }
         })
         .detach();
@@ -1589,6 +1609,24 @@ impl Hotline {
         self.settings.open = false;
         window.focus(&self.search.focus_handle(cx), cx);
         cx.notify();
+    }
+}
+
+fn attachment_content(path: &std::path::Path, caption: String) -> Value {
+    let path = path.to_string_lossy();
+    let file = json!({"@type": "inputFileLocal", "path": path});
+    let caption = json!({"@type": "formattedText", "text": caption});
+    match util::extension(&path).as_str() {
+        "jpg" | "jpeg" | "png" | "webp" | "heic" => json!({
+            "@type": "inputMessagePhoto",
+            "photo": {"@type": "inputPhoto", "photo": file},
+            "caption": caption,
+        }),
+        _ => json!({
+            "@type": "inputMessageDocument",
+            "document": {"@type": "inputDocument", "document": file},
+            "caption": caption,
+        }),
     }
 }
 
