@@ -1,90 +1,76 @@
-# Hotline 0.3.2 (unreleased)
+# Hotline 0.3.2
 
-## New
+Hotline now supports forum topics, secret chats, stories, group video chats
+and an optional Touch ID lock. Look for the new winking ghost in the Dock.
 
-- **App lock.** Enable Touch ID in Settings → Privacy and Security.
-  Lock Hotline from the chat header or press ⇧⌘L. Auto-Lock defaults to
-  one minute of inactivity. Choose 5 minutes, 15 minutes, 1 hour or Never.
-  Never keeps launch and manual locking. Notification previews stay hidden
-  while app lock is enabled. Calls continue while locked.
+## Install or update
 
-- **Winking ghost logo** in the app, the Dock and the installer.
-- **Bot chats.** Use Start in an empty bot chat, open Menu or type `/` to
-  find commands. Press Tab to complete a command or click it to send.
-  Reply keyboards appear below the composer and inline buttons below messages.
-- **Secret chats.** Start an end-to-end encrypted chat from someone's profile
-  or the new-chat dialog. Compare the key picture, set a self-destruct timer,
-  and end the chat for both sides when you delete it.
-- **Stories.** A row of stories above the chat list, a full viewer with
-  reactions, replies and sharing, and posting your own photo or video stories
-  (they are converted to the size Telegram expects first).
-- **Forum topics.** Groups with topics open as a topic list. Each topic has
-  its own history, draft, unread count and typing line, and you can create,
-  rename, close, pin and delete topics. Forwarding into such a group asks
-  which topic.
-- **Video and music in the app.** Videos open in a viewer and start playing
-  while they download. Music plays in a bar above the chat with a playlist,
-  seeking, playback speed and the Mac's media keys.
-- **Animated stickers, custom emoji and effects.** Stickers and custom emoji
-  move, GIFs play in place, and message effects play once. GIFs larger than
-  3 MB wait for a click. Settings → General has a switch for looping stickers.
-- **Calls.** Start or end a video chat in a group, share your screen or a
-  window, watch live streams, and hear a ringtone and call sounds. Adjust
-  sounds in Settings → Notifications.
-- Insert custom emoji from the picker and send new private text messages
-  with an effect. Some items require Telegram Premium.
-- Press ⌘L for the chat list, ⌘J for the composer and ⇧⌘[ or ⇧⌘] to switch
-  folders. Use ⇧F10 for the selected chat’s menu.
+Requires macOS 12 or later on Apple silicon. On Hotline 0.2.0 or later, use
+**Settings → General → Check for updates**. For a fresh install, or if you
+tried a local 0.3.2 preview, quit Hotline, open `Hotline-0.3.2.dmg` and drag
+Hotline into Applications. Replace the previous copy when prompted.
 
-- Right-click an open photo to save it, show its message, copy it or send
-  it as a sticker. Copy Subject uses on-device Vision on macOS 14 or later.
-  Protected and secret chats only offer Show Message.
-- Animated emoji statuses appear beside names when available.
+## Privacy and security
 
-- Review files before sending from the paperclip or a drag and drop. Edit
-  the caption, check the destination or remove individual attachments.
-- Right-click a failed text or media message and choose Resend when
-  Telegram allows a retry.
+- **App lock** is off by default. Enable Touch ID in **Settings → Privacy
+  and Security**. Click the lock in the chat header or press ⇧⌘L to lock
+  immediately. Auto-Lock defaults to one minute of inactivity. You can
+  also choose 5 minutes, 15 minutes, 1 hour or **Never**.
+- **Never** keeps manual locking and authentication on launch. While app
+  lock is enabled, notifications hide message previews and caller names.
+  Calls continue while locked. You can unlock with your Mac password.
+  App lock protects the interface and does not encrypt the local database.
+- **Secret chats** support end-to-end encryption, key comparison and
+  self-destruct timers. Start one from a profile or the new-chat dialog.
 
-## Fixed
+## Messaging and media
 
-- The reaction picker follows Telegram’s choices for each message. Expand
-  the row to see more reactions, including available custom emoji stickers.
-  Adding and removing a custom reaction preserves its Telegram ID.
+- **Forum topics** have separate histories, drafts, unread counts and
+  notifications. Forward directly to a topic. Voice and video notes stay
+  in the topic where recording started.
+- **Attachments** open in a confirmation window. Check the destination,
+  edit the caption or remove files before sending. Photo and document
+  uploads now use the correct file format, including PDFs and JSON files.
+  Right-click a failed message or attachment to resend it when Telegram allows.
+- **Bots** now have Start and Menu controls, reply keyboards and inline
+  buttons. Type `/` to filter commands, Tab to complete or click to send.
+- **Reactions** reflect what Telegram allows on each message. Expand the
+  picker for more choices, including custom emoji. Hearts display in color.
+- **Photos** keep their proportions in chat. Right-click an open photo to
+  save it, copy it, jump to its message or send it as a sticker. Copy Subject
+  requires macOS 14 or later. Protected and secret chats limit these actions.
+- **Stories** support viewing, replies, reactions, sharing and posting photos
+  or videos. Animated stickers, custom emoji, Premium statuses and message
+  effects now render in chats.
+- **Video and music** play inside Hotline. Videos can start while downloading.
+  Music supports a queue, seeking, speed controls and Mac media keys.
+- **Calls** support starting group video chats, sharing a screen or window
+  and watching live streams. Manage ringtones and call sounds in Settings.
 
-- Forwarding keeps recipient rows spaced apart as the list scrolls.
-  Screen sharing and story creation keep controls visible in small windows.
-- Bot menus and reply keyboards use compact icons beside the paperclip.
+## Mac improvements
 
-- Photos and documents, including JSON files and PDFs, use the file format
-  TDLib expects. Photo previews preserve their aspect ratio, including
-  when older messages lack dimensions. Notices appear above message rows.
-- Voice and video notes stay in the original conversation. Switching topics
-  while a recording finishes cancels the send.
-- Each forum topic has its own notification. Opening one topic leaves
-  notifications for the others intact.
-- Scroll back through history to see the date. Hover over a timestamp for
-  the full date and time.
-- Returning to the window preserves animation state. ⌘W hides Hotline and
-  keeps your session running. The Dock icon and ⌘0 bring it back.
-- Chat navigation keeps working in read-only channels. Escape dismisses
-  the frontmost sheet or menu.
-- Stalled videos offer a retry. Call frames and story progress no longer
-  ask every chat column to redraw.
-- Automatic updates check the GitHub release checksum and require the
-  signed app version to match the release tag.
-
-## Verification
-
-This is a development build. Real-account calls, live streams, screen
-sharing, posting stories and sending messages still need testing. No signed
-or notarized installer has been prepared for this PR.
+- Close the window with ⌘W and return from the Dock or with ⌘0. ⌘Q quits. (#1)
+- Keyboard navigation continues in read-only channels. Use ⌘L for the chat
+  list, ⌘J for the composer and ⇧⌘[ or ⇧⌘] to switch folders. (#2)
+- A floating date follows the conversation as you scroll. Hover over a
+  timestamp for the full date and time. (#3)
+- Returning focus to Hotline no longer restarts entrance animations. (#4)
+- Notices appear above messages. Forwarding, screen sharing and story
+  creation keep controls accessible in smaller windows.
+- Automatic updates check the download checksum, signing identity and
+  app version before replacing Hotline.
 
 ## Known limitations
 
-Bot web apps open in the browser. Actions requiring Telegram mini app
-integration, payments, login, contact or location sharing are unavailable.
+Bot web apps open in the browser. Embedded Mini Apps, bot payments, login
+and contact or location sharing are unavailable. Live streams use the first
+available video channel. Music shuffle, setting your own emoji status,
+editing posted stories and self-destructing photos in secret chats are
+not supported. Some emoji and effects require Telegram Premium.
 
-Live streams play the first available video channel. Music shuffle, setting
-your own emoji status, editing a posted story, self-destructing photos in secret chats
-and changing the app language are unavailable.
+## Verification
+
+All 437 automated tests passed with the call engine and 434 passed without
+it. The Touch ID capability check ran without a fingerprint prompt.
+Fingerprint and password unlock, live calls, screen sharing, story posting
+and the full keyboard-only workflow still need hands-on verification.
