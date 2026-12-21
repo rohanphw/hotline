@@ -149,7 +149,8 @@ impl Hotline {
 
     pub(super) fn reaction_art(&self, kind: &Kind, size: f32, hover: bool) -> AnyElement {
         match kind {
-            Kind::Emoji(text) => div().child(text.clone()).into_any_element(),
+            // Telegram sends bare symbols like U+2764. Keep the wire value and draw the color glyph.
+            Kind::Emoji(text) => div().font_family("Apple Color Emoji").child(text.clone()).into_any_element(),
             Kind::Paid => div().child("⭐").into_any_element(),
             Kind::Custom(id) => {
                 let still = match self.store.custom_emoji_path(*id) {
