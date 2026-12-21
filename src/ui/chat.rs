@@ -150,6 +150,25 @@ impl Hotline {
                 .into_any_element()
         };
 
+        // The list invalidates this region on scroll. Read its anchor here so
+        // prepending older history keeps the date attached to the same row.
+        let top = open.list.logical_scroll_top();
+        let floating_date = open.messages.get(top.item_ix).and_then(|message| {
+            let divider_visible = top.offset_in_item < px(26.)
+                && (top.item_ix == 0 || !util::same_day(open.messages[top.item_ix - 1].date, message.date));
+            (!divider_visible && self.notice.is_none()).then(|| {
+                pill(util::day_label(message.date)).absolute().top(px(6.)).left_0()
+            })
+        });
+        let messages = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(messages)
+            .children(floating_date);
+
         // Jump-to-bottom floats up into place when the user scrolls away (or
         // is looking at old history that doesn't reach the newest message).
         let jump = ((!self.at_bottom || !open.at_tail) && !open.messages.is_empty()).then(|| {
@@ -820,7 +839,13 @@ impl Hotline {
                 })
                 .when(message.edited, |f| f.child("edited"))
                 .children(stickers::effect_badge(store, message, color))
-                .child(SharedString::from(util::clock(message.date)))
+                .child({
+                    let date = message.date;
+                    div()
+                        .id(element_id("message-time"))
+                        .child(SharedString::from(util::clock(date)))
+                        .tooltip(move |_, cx| cx.new(|_| Timestamp(date)).into())
+                })
                 .when_some(state, |f, (path, color)| f.child(icon(path, 14., color)))
         };
 
@@ -1722,6 +1747,23 @@ fn fit(width: f32, height: f32, max_w: f32, max_h: f32) -> (f32, f32) {
     }
     let scale = (max_w / width).min(max_h / height);
     ((width * scale).round().max(96.), (height * scale).round().max(60.))
+}
+
+struct Timestamp(i64);
+
+impl Render for Timestamp {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded(px(8.))
+            .bg(theme::RAISED)
+            .border_1()
+            .border_color(theme::EDGE)
+            .px(px(10.))
+            .py(px(5.))
+            .text_size(px(12.))
+            .text_color(theme::TEXT)
+            .child(util::full_timestamp(self.0))
+    }
 }
 
 /// Centered rounded label used for dates and service messages.
