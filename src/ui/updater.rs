@@ -1,6 +1,6 @@
 //! Update state and its UI. See `crate::update` for the work itself.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, FontWeight, Rgba, SharedString, div, prelude::*, px, relative,
@@ -8,9 +8,11 @@ use gpui::{
 
 use super::{
     Hotline, motion,
-    widgets::{ic, icon, icon_button},
+    widgets::{ic, icon, icon_button, primary_button, tab_button},
 };
 use crate::{theme, update, util};
+
+const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 /// How long "Restarting…" stays up before the app quits, so the user sees
 /// why the window is about to close.
@@ -23,6 +25,7 @@ enum Phase {
     Idle,
     Checking,
     UpToDate,
+    Available(String),
     Downloading {
         version: String,
         received: u64,
@@ -49,7 +52,10 @@ impl Phase {
     fn after(&self, event: update::Event) -> Phase {
         use update::Event;
         match event {
+            // A failed refresh must not erase a known offer.
+            Event::Checking | Event::Failed(_) if matches!(self, Phase::Available(_)) => self.clone(),
             Event::Checking => Phase::Checking,
+            Event::Available { version } => Phase::Available(version),
             Event::UpToDate => Phase::UpToDate,
             Event::Downloading { version, received, total } => Phase::Downloading { version, received, total },
             Event::Installing { version } => Phase::Installing { version },
@@ -70,6 +76,27 @@ pub struct State {
     manual: bool,
     /// The user closed the failure card; the failure still shows in Settings.
     dismissed: bool,
+    later: Option<String>,
+    last_check: Option<SystemTime>,
+}
+
+impl State {
+    fn due(&self, now: SystemTime) -> bool {
+        !self.running && self.last_check.is_none_or(|last| {
+            now.duration_since(last).map_or(true, |elapsed| elapsed >= CHECK_INTERVAL)
+        })
+    }
+
+    fn offer(&self) -> Option<&str> {
+        match &self.phase {
+            Phase::Available(version) => Some(version),
+            _ => None,
+        }
+    }
+
+    fn prompt(&self) -> Option<&str> {
+        self.offer().filter(|version| self.later.as_deref() != Some(*version))
+    }
 }
 
 /// How much of the download has arrived, from 0 to 1.
@@ -87,6 +114,7 @@ fn status_line(phase: &Phase, current: &str) -> String {
     match phase {
         Phase::Idle => format!("Hotline {current}"),
         Phase::Checking => "Checking…".into(),
+        Phase::Available(version) => format!("Hotline {version} is available"),
         Phase::UpToDate => format!("Hotline {current} is up to date"),
         Phase::Downloading { version, received, total } if *total > 0 => {
             format!("Downloading {version} — {}%", percent(*received, *total))
@@ -101,8 +129,41 @@ fn status_line(phase: &Phase, current: &str) -> String {
 }
 
 impl Hotline {
+    pub(super) fn check_updates_if_due(&mut self, activation: bool, cx: &mut Context<Self>) {
+        // The launch timer owns the first check. Wall time includes sleep.
+        if activation && self.updater.last_check.is_none() {
+            return;
+        }
+        if self.prefs.auto_update && self.updater.due(SystemTime::now()) {
+            self.check_for_updates(false, cx);
+        }
+    }
+
     /// Look for a new version. `manual` is true when the user asked for it.
     pub(super) fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if manual {
+            self.updater.later = None;
+        }
+        self.start_update(manual, None, cx);
+    }
+
+    pub(super) fn offered_update(&self) -> Option<&str> {
+        self.updater.offer()
+    }
+
+    pub(super) fn install_update(&mut self, version: &str, cx: &mut Context<Self>) {
+        if self.updater.offer() != Some(version) || self.updater.running || self.app_lock.locked {
+            return;
+        }
+        if self.store.call.is_some() || self.group_call_active() {
+            self.show_notice("Finish your call before updating Hotline.", cx);
+            return;
+        }
+        self.updater.later = None;
+        self.start_update(true, Some(version.to_owned()), cx);
+    }
+
+    fn start_update(&mut self, manual: bool, approved: Option<String>, cx: &mut Context<Self>) {
         if self.updater.phase == Phase::RestartRequired {
             if manual {
                 self.show_notice(self.update_status(), cx);
@@ -117,13 +178,16 @@ impl Hotline {
             self.updater.manual |= manual;
             return;
         }
+        self.updater.last_check = Some(SystemTime::now());
         self.updater.running = true;
         self.updater.manual = manual;
         self.updater.dismissed = false;
-        self.updater.phase = Phase::Checking;
+        if approved.is_some() || self.updater.offer().is_none() {
+            self.updater.phase = Phase::Checking;
+        }
         cx.notify();
 
-        let events = update::run();
+        let events = update::run(approved);
         cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 if this.update(cx, |this, cx| this.on_update_event(event, cx)).is_err() {
@@ -133,6 +197,7 @@ impl Hotline {
             // The channel closes when the updater is done, whatever the outcome.
             this.update(cx, |this, cx| {
                 this.updater.running = false;
+                cx.notify();
                 if this.updater.phase == Phase::Checking {
                     this.on_update_event(update::Event::Failed("The updater stopped unexpectedly".into()), cx);
                 }
@@ -146,6 +211,9 @@ impl Hotline {
         // Debug builds narrate the update on stderr, minus the stream of progress.
         if cfg!(debug_assertions) && !matches!(event, update::Event::Downloading { received: 1.., .. }) {
             eprintln!("update: {event:?}");
+        }
+        if self.updater.manual && self.updater.offer().is_some() && let update::Event::Failed(message) = &event {
+            self.show_notice(format!("Couldn't check for updates: {message}"), cx);
         }
         self.updater.phase = self.updater.phase.after(event);
         match &self.updater.phase {
@@ -162,7 +230,7 @@ impl Hotline {
                     this.update(cx, |this, cx| {
                         // Keep whatever is being typed: it comes back as a draft.
                         this.save_draft(cx);
-                        if update::relaunch_after_exit(&bundle).is_ok() {
+                        if this.store.call.is_none() && !this.group_call_active() && update::relaunch_after_exit(&bundle).is_ok() {
                             cx.quit();
                         } else {
                             this.updater.phase = Phase::RestartRequired;
@@ -184,10 +252,34 @@ impl Hotline {
         status_line(&self.updater.phase, &update::current_version()).into()
     }
 
+    pub(super) fn render_update_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let version = self.updater.prompt()?;
+        if self.notice.is_some() || self.navigation_blocked() || self.store.call.is_some() || self.group_call_active() {
+            return None;
+        }
+        let later = version.to_owned();
+        let install = version.to_owned();
+        let toast = div().occlude().flex().items_center().gap(px(10.)).pl(px(14.)).pr(px(9.)).py(px(9.))
+            .rounded(px(theme::RADIUS_TOAST)).bg(theme::RAISED).border_1().border_color(theme::EDGE).shadow_lg()
+            .text_size(px(13.))
+            .child(badge(ic::DOWNLOAD, theme::LINK))
+            .child(div().max_w(px(280.)).truncate().font_weight(FontWeight::MEDIUM).child(format!("Hotline {version} is available")))
+            .child(div().id("update-later").map(tab_button).px(px(8.)).py(px(5.)).cursor_pointer()
+                .text_color(theme::TEXT_DIM).hover(|s| s.text_color(theme::TEXT)).child("Later")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.updater.later = Some(later.clone());
+                    cx.notify();
+                })))
+            .child(primary_button("update-install", "Update", self.updater.running).w(px(78.)).h(px(30.))
+                .on_click(cx.listener(move |this, _, _, cx| this.install_update(&install, cx))));
+        Some(div().absolute().top(px(70.)).left_0().w_full().flex().justify_center()
+            .child(motion::appear(toast, "update-toast", motion::MEDIUM, -10.)).into_any_element())
+    }
+
     /// Progress strip shown under the chat list while an update is underway.
     pub(super) fn render_update_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let card = match &self.updater.phase {
-            Phase::Idle | Phase::Checking | Phase::UpToDate | Phase::Failed { found: false, .. } => return None,
+            Phase::Idle | Phase::Checking | Phase::Available(_) | Phase::UpToDate | Phase::Failed { found: false, .. } => return None,
             Phase::Failed { .. } if self.updater.dismissed => return None,
             Phase::Downloading { version, received, total } => {
                 let known = *total > 0;
@@ -339,11 +431,44 @@ fn progress_card(path: &'static str, heading: String, trailing: Option<String>, 
 
 #[cfg(test)]
 mod tests {
-    use super::{Phase, fraction, percent, status_line};
+    use super::{Phase, State, fraction, percent, status_line};
     use crate::update::Event;
 
     fn downloading(received: u64, total: u64) -> Phase {
         Phase::Downloading { version: "0.2.0".into(), received, total }
+    }
+
+    #[test]
+    fn background_checks_are_due_after_thirty_minutes_including_sleep() {
+        let start = super::SystemTime::UNIX_EPOCH;
+        let mut state = State::default();
+        assert!(state.due(start));
+        state.last_check = Some(start);
+        assert!(!state.due(start + super::Duration::from_secs(1799)));
+        assert!(state.due(start + super::Duration::from_secs(1800)));
+        let wake = start + super::Duration::from_secs(86400);
+        assert!(state.due(wake));
+        state.running = true;
+        assert!(!state.due(wake));
+        state.running = false;
+        state.last_check = Some(wake);
+        assert!(!state.due(wake));
+    }
+
+    #[test]
+    fn later_hides_only_this_version_and_preserves_the_settings_action() {
+        let available = |v: &str| Event::Available { version: v.to_owned() };
+        let mut state = State { phase: Phase::Checking.after(available("2")), ..State::default() };
+        assert_eq!(state.prompt(), Some("2"));
+        state.later = Some("2".into());
+        state.phase = state.phase.after(Event::Checking).after(Event::Failed("offline".into()));
+        assert_eq!(state.offer(), Some("2"));
+        state.phase = state.phase.after(available("2"));
+        assert_eq!(state.prompt(), None);
+        state.phase = state.phase.after(available("3"));
+        assert_eq!(state.prompt(), Some("3"));
+        state.phase = state.phase.after(Event::UpToDate);
+        assert_eq!(state.offer(), None);
     }
 
     #[test]

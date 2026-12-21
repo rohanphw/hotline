@@ -1,7 +1,7 @@
 //! Self-update from GitHub releases.
 //!
-//! The app asks GitHub for the latest release, and when it is newer than the
-//! running build it downloads the DMG, checks that the app inside is signed by
+//! The app checks GitHub for a newer release. Once the user approves that
+//! version, it downloads the DMG, checks that the app inside is signed by
 //! the same developer, swaps the bundle in place and relaunches. All of it
 //! runs on a background thread and reports progress to the UI.
 
@@ -31,6 +31,7 @@ pub static INSTALLING: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 pub enum Event {
     Checking,
     UpToDate,
+    Available { version: String },
     Downloading { version: String, received: u64, total: u64 },
     Installing { version: String },
     /// The new version is in place; the app should quit so it can relaunch.
@@ -63,9 +64,9 @@ pub fn has_test_feed() -> bool {
     cfg!(debug_assertions) && std::env::var("HOTLINE_UPDATE_FEED").is_ok()
 }
 
-/// Check for an update and, if there is one, download and install it.
+/// Check for an update. Install only if the latest version was explicitly approved.
 /// Runs on its own thread; events arrive on the returned channel.
-pub fn run() -> async_channel::Receiver<Event> {
+pub fn run(approved_version: Option<String>) -> async_channel::Receiver<Event> {
     let (tx, rx) = async_channel::unbounded();
     std::thread::Builder::new()
         .name("updater".into())
@@ -74,25 +75,29 @@ pub fn run() -> async_channel::Receiver<Event> {
                 let _ = tx.send_blocking(event);
             };
             send(Event::Checking);
-            match check_and_install(&send) {
-                Ok(Some((version, bundle))) => send(Event::Ready { version, bundle }),
-                Ok(None) => send(Event::UpToDate),
-                Err(message) => send(Event::Failed(message)),
-            }
+            send(check_and_install(approved_version.as_deref(), &send).unwrap_or_else(Event::Failed));
         })
         .ok();
     rx
 }
 
-fn check_and_install(send: &dyn Fn(Event)) -> Result<Option<(String, PathBuf)>, String> {
+/// A terminal check result stops the updater before any download.
+fn check_result(latest: &str, current: &str, approved: Option<&str>) -> Option<Event> {
+    if !is_newer(latest, current) {
+        return Some(Event::UpToDate);
+    }
+    (approved != Some(latest)).then(|| Event::Available { version: latest.to_owned() })
+}
+
+fn check_and_install(approved: Option<&str>, send: &dyn Fn(Event)) -> Result<Event, String> {
     let release = latest_release()?;
     // Tidy up after any interrupted update, whether or not there is a new one.
     let dir = cache_dir();
     if dir.exists() {
         sweep(&dir);
     }
-    if !is_newer(&release.version, &current_version()) {
-        return Ok(None);
+    if let Some(event) = check_result(&release.version, &current_version(), approved) {
+        return Ok(event);
     }
     send(Event::Downloading { version: release.version.clone(), received: 0, total: release.size });
     let bundle = installed_bundle()?;
@@ -109,7 +114,7 @@ fn check_and_install(send: &dyn Fn(Event)) -> Result<Option<(String, PathBuf)>, 
     });
     let _ = std::fs::remove_file(&dmg);
     result?;
-    Ok(Some((version, bundle)))
+    Ok(Event::Ready { version, bundle })
 }
 
 /// Clear out what an interrupted update left behind: downloads, and disk
@@ -422,7 +427,7 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 mod tests {
     use serde_json::json;
 
-    use super::{is_newer, parse_release, signing_requirement};
+    use super::{Event, check_result, is_newer, parse_release, signing_requirement};
 
     #[test]
     #[ignore = "downloads the latest GitHub DMG and mounts it read-only on macOS"]
@@ -452,6 +457,16 @@ mod tests {
         drop(work);
         assert!(!staged.exists());
         assert_eq!(std::fs::read_to_string(bundle.join("version")).unwrap(), "new");
+    }
+
+    #[test]
+    fn only_the_approved_newer_version_can_start_downloading() {
+        let offer = Some(Event::Available { version: "1.2".into() });
+        assert_eq!(check_result("1.2", "1.0", None), offer);
+        assert_eq!(check_result("1.2", "1.0", Some("1.1")), offer);
+        assert_eq!(check_result("1.2", "1.0", Some("1.2")), None);
+        assert_eq!(check_result("1.2", "1.2", None), Some(Event::UpToDate));
+        assert_eq!(check_result("1.1", "1.2", Some("1.1")), Some(Event::UpToDate));
     }
 
     #[test]

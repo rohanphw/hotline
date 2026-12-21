@@ -810,6 +810,13 @@ impl Hotline {
         column.child(arrive(row.child(bubble), message.id)).into_any_element()
     }
 
+    pub(super) fn outbox_read(&self, chat: &Chat, message: &Message) -> bool {
+        if message.topic != 0 {
+            return self.topic(chat.id, message.topic).is_some_and(|topic| message.id <= topic.last_read_outbox);
+        }
+        message.id <= chat.last_read_outbox
+    }
+
     fn render_bubble(
         &self,
         chat: &Chat,
@@ -835,7 +842,7 @@ impl Hotline {
             let state = (message.outgoing && !chat.is_channel() && chat.id != store.me).then(|| match message.sending {
                 Sending::Pending => (ic::CLOCK, color),
                 Sending::Failed => (ic::ALERT, theme::DANGER),
-                Sending::Sent if id <= chat.last_read_outbox => (ic::CHECKS, color),
+                Sending::Sent if self.outbox_read(chat, message) => (ic::CHECKS, color),
                 Sending::Sent => (ic::CHECK, color),
             });
             div()
@@ -1527,6 +1534,7 @@ impl Hotline {
                             items.push(Item::separator());
                         }
                         items.push(match key {
+                            "info" => item.subtitle(this.message_summary(id)),
                             "copy" => item.shortcut("c"),
                             "reply" => item.shortcut("r"),
                             "delete" => item.destructive(),
@@ -1556,6 +1564,37 @@ impl Hotline {
         }).detach();
     }
 
+    fn message_summary(&self, id: i64) -> String {
+        let Some(message) = self.store.find_message(id) else { return String::new() };
+        let Some(chat) = self.store.chats.get(&message.chat_id) else { return String::new() };
+        let mut parts = Vec::new();
+        if chat.is_channel() || message.channel_post {
+            match message.views {
+                1 => parts.push("1 view".into()),
+                n if n > 1 => parts.push(format!("{n} views")),
+                _ => {}
+            }
+        } else if message.outgoing && chat.user_id() != Some(self.store.me) {
+            parts.push(if !self.outbox_read(chat, message) {
+                "Sent"
+            } else if chat.is_group() {
+                "Read by at least one member"
+            } else {
+                "Read"
+            }.into());
+        }
+        let count: i64 = message.reactions.iter()
+            .filter(|r| r.kind != crate::store::ReactionKind::Paid)
+            .map(|r| i64::from(r.count)).sum();
+        if count > 0 {
+            parts.push(if count == 1 { "1 reaction".into() } else { format!("{count} reactions") });
+        }
+        if parts.is_empty() {
+            parts.push(util::clock(message.date));
+        }
+        parts.join(" · ")
+    }
+
     fn message_actions(&self, id: i64) -> Option<Vec<(&'static str, &'static str, &'static str, &'static str)>> {
         let message = self.store.find_message(id)?;
         let chat = self.store.chats.get(&message.chat_id)?;
@@ -1564,6 +1603,7 @@ impl Hotline {
         let selected = self.selected_range(id).is_some();
         let quote = selected && reply && !matches!(chat.kind, ChatKind::Secret { .. });
         let actions = [
+            ("info", "Message Info", "info.circle", ic::INFO, message.sending == Sending::Sent && (message.outgoing || message.can_get_added_reactions)),
             ("resend", "Resend", "arrow.clockwise", ic::SEND, message.can_resend),
             ("quote", "Quote", "text.quote", ic::QUOTE, quote),
             ("reply", "Reply", "arrowshape.turn.up.left", ic::REPLY, reply),
@@ -1580,6 +1620,12 @@ impl Hotline {
         if !self.message_actions(id).is_some_and(|items| items.iter().any(|item| item.0 == key)) { return; }
         let Some(chat) = self.store.open.as_ref().map(|o| o.chat_id) else { return };
         match key {
+            "info" => {
+                if self.menu.take().is_some() {
+                    self.restore_popup_focus(window, cx);
+                }
+                self.open_receipts(id, cx);
+            }
             "resend" => self.resend_message(chat, id, cx),
             "quote" => self.start_quote(id, window, cx),
             "reply" => self.start_reply(id, window, cx),
