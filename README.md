@@ -49,10 +49,11 @@ Requires macOS 12 or later on Apple silicon.
 - **Link previews** with site, title, description and image
 - **Calls**: one-to-one voice and video calls, and group video chats with a
   participant grid, speaking indicators and video tiles; start or end a video
-  chat, share your screen or a window, and ringtones and call sounds
+  chat, share your screen or a window, watch live streams and control call sounds
 - **Stickers and GIFs**: a picker in the message field with recent stickers,
   your sets, search, saved GIFs and GIF search; animated stickers, custom
-  emoji, GIFs that play in place, and message effects
+  emoji, GIFs that play in place, and message effects. Use Emoji to insert a
+  custom emoji or Effects to send a private text message with an effect.
 - **Video and music**: videos play in an in-app viewer and start before the
   download finishes; music plays in a bar above the chat with a playlist,
   seeking, speed and the Mac's media keys
@@ -65,18 +66,21 @@ Requires macOS 12 or later on Apple silicon.
 - **Settings** (⌘,): edit your name, bio, username and photo; notification
   preferences; privacy rules; blocked users; two-step verification; chat
   folders; active devices; storage and cache
-- **Updates itself**: new releases are downloaded with progress, verified,
-  installed and relaunched automatically
+- **Automatic updates** check GitHub Releases shortly after launch and every
+  four hours. Hotline verifies the download checksum, Developer ID, app
+  identity and version before installing and restarting. Use Settings →
+  General to change this preference or check manually.
 - **Mac-native**: notifications with a Dock badge, keyboard navigation (⌘K
-  search, ⌥↑ / ⌥↓ to switch chats, Esc to step back, ⌘W to close the window while Hotline keeps running, two-finger swipes to go
-  back and to step through folders), a true-black theme with
+  search, ⌘L chat list, ⌘J composer, ⌥↑ / ⌥↓ switch chats, ⇧⌘[ / ⇧⌘]
+  switch folders), ⌘W to close the window while Hotline keeps running,
+  two-finger swipes, a true-black theme with
   quick, subtle animations (and a Reduce Motion switch)
 
 ### Not there yet
 
-Watching live streams, shuffle for music, sending custom emoji and message
-effects, emoji statuses, editing a posted story, self-destructing photos in
-secret chats, and the language setting. Use the official app for those.
+Live streams use the first available video channel. Music shuffle, emoji
+statuses, editing a posted story, self-destructing photos in secret chats
+and changing the app language are unavailable.
 
 ## Build from source
 
@@ -111,6 +115,11 @@ cargo run --release -- --demo
 ```
 
 ### Calls
+
+If you built the engine before live stream support, rerun
+`scripts/calls-engine.sh` to rebuild FFmpeg with the broadcast codecs.
+Use a separate `HOTLINE_CALLS_PREFIX` for each checkout because CMake
+records the source directory.
 
 Calls use Telegram's own media engine, built once into a cache outside the
 project and linked into the app. Without it the app still builds, with the

@@ -41,6 +41,26 @@ fn embed_app_key() {
     }
 }
 
+// Custom prefixes can have broadcast support without the install script's marker.
+fn has_broadcast_codecs(lib: &Path) -> bool {
+    if lib.join(".broadcast-codecs").is_file() {
+        return true;
+    }
+    let Ok(output) = std::process::Command::new("nm")
+        .arg("-gU")
+        .arg(lib.join("libavcodec.a"))
+        .arg(lib.join("libavformat.a"))
+        .output()
+    else {
+        return false;
+    };
+    let symbols = String::from_utf8_lossy(&output.stdout);
+    output.status.success()
+        && ["_ff_aac_decoder", "_ff_hevc_decoder", "_ff_mov_demuxer", "_ff_matroska_demuxer", "_ff_mpegts_demuxer"]
+            .iter()
+            .all(|name| symbols.split_whitespace().any(|symbol| symbol == *name))
+}
+
 /// Link the call engine (WebRTC, tgcalls and the shim in `engine/`) when it
 /// has been built with `scripts/calls-engine.sh`. Without it the app builds
 /// with calling switched off.
@@ -52,8 +72,24 @@ fn link_calls_engine(brew: &str) {
         format!("{}/Library/Caches/hotline-calls", std::env::var("HOME").unwrap_or_default())
     });
     let engine = format!("{prefix}/engine");
+    println!("cargo:rerun-if-changed={engine}/build.ninja");
+    println!("cargo:rerun-if-changed={engine}/CMakeCache.txt");
     if !Path::new(&format!("{engine}/build.ninja")).exists() {
         println!("cargo:warning=Call engine not built; calls are disabled. Run scripts/calls-engine.sh to enable them.");
+        return;
+    }
+    let cache = std::fs::read_to_string(format!("{engine}/CMakeCache.txt")).unwrap_or_default();
+    let source = cache.lines()
+        .find_map(|line| line.strip_prefix("CMAKE_HOME_DIRECTORY:INTERNAL="))
+        .and_then(|dir| Path::new(dir).canonicalize().ok());
+    if source.is_none() || source != Path::new("engine").canonicalize().ok() {
+        println!("cargo:warning=Call engine cache at {engine} does not match this checkout. Calls are disabled. Run scripts/calls-engine.sh with a fresh HOTLINE_CALLS_PREFIX and use it for Cargo too.");
+        return;
+    }
+    println!("cargo:rerun-if-changed={prefix}/local/lib/libavcodec.a");
+    println!("cargo:rerun-if-changed={prefix}/local/lib/libavformat.a");
+    if !has_broadcast_codecs(&Path::new(&prefix).join("local/lib")) {
+        println!("cargo:warning=Could not verify FFmpeg broadcast codecs. Calls are disabled. Run scripts/calls-engine.sh to rebuild them.");
         return;
     }
     // Pick up edits to the shim; a no-op when nothing changed.

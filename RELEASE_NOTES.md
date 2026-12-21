@@ -1,4 +1,4 @@
-# Hotline 0.3.2
+# Hotline 0.3.2 (unreleased)
 
 ## New
 
@@ -20,48 +20,40 @@
   move, GIFs play in place, and message effects play once. GIFs larger than
   3 MB wait for a click. Settings → General has a switch for looping stickers.
 - **Calls.** Start or end a video chat in a group, share your screen or a
-  window, and hear a ringtone, a ringback tone and call sounds (switch in
-  Settings → Notifications).
+  window, watch live streams, and hear a ringtone and call sounds. Adjust
+  sounds in Settings → Notifications.
+- Insert custom emoji from the picker and send new private text messages
+  with an effect. Some items require Telegram Premium.
+- Press ⌘L for the chat list, ⌘J for the composer and ⇧⌘[ or ⇧⌘] to switch
+  folders. Use ⇧F10 for the selected chat’s menu.
 
 ## Fixed
 
-- **Hover and clicks feel immediate.** Rows in the chat list did not always
-  redraw when the pointer moved over them, and every click, call frame,
-  playing track or animation redrew the whole window. Each part of the window
-  now redraws on its own.
-- **⌘W closes the window** and leaves Hotline running, like other Mac apps.
-  Click the Dock icon, press ⌘0 or click a notification to bring it back.
-- Esc and swipes act on whatever is in front.
-- Notifications arrive for other topics of the group you have open.
+- Photos and documents, including JSON files and PDFs, use the file format
+  TDLib expects. Notices appear above message rows.
+- Voice and video notes stay in the original conversation. Switching topics
+  while a recording finishes cancels the send.
+- Each forum topic has its own notification. Opening one topic leaves
+  notifications for the others intact.
+- Scroll back through history to see the date. Hover over a timestamp for
+  the full date and time.
+- Returning to the window preserves animation state. ⌘W hides Hotline and
+  keeps your session running. The Dock icon and ⌘0 bring it back.
+- Chat navigation keeps working in read-only channels. Escape dismisses
+  the frontmost sheet or menu.
+- Stalled videos offer a retry. Call frames and story progress no longer
+  ask every chat column to redraw.
+- Automatic updates check the GitHub release checksum and require the
+  signed app version to match the release tag.
 
-Everything from 0.3.1 is included.
+## Verification
 
-## Not yet tested
-
-This build passed the automated build and test suite and an independent code
-review, and is signed and notarized. The following were **not** tested before
-release:
-
-- Nothing above was checked on screen in this build, and nothing was tried
-  against a real Telegram account. That includes secret chats, posting
-  stories, topics, screen sharing and the macOS screen-recording prompt.
-- As before, no call has been made against a real account.
-
-If something does not work, earlier versions remain available on the releases
-page. To see slow frames, start Hotline from Terminal with
-`HOTLINE_FRAME_LOG=4`.
-
-## Updating
-
-0.2.0 and later update themselves: accept the update when Hotline offers it,
-or use Settings → General → Check for updates. From 0.1.0, download
-`Hotline-0.3.2.dmg` below and drag it into Applications once.
-
-Signed with a Developer ID and notarized by Apple.
-Requires macOS 12 or later on Apple silicon.
+This is a development build. Real-account calls, live streams, screen
+sharing, posting stories and sending messages still need testing. No signed
+or notarized installer has been prepared for this PR.
 
 ## Known limitations
 
-Watching live streams, shuffle for music, sending custom emoji and message
-effects, emoji statuses, editing a posted story, and self-destructing photos
-in secret chats are not implemented yet.
+Live streams play the first available video channel. Music shuffle, emoji
+statuses, editing a posted story, self-destructing photos in secret chats
+and changing the app language are unavailable.
