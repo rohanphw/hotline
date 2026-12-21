@@ -22,6 +22,83 @@ impl File {
     }
 }
 
+/// Files written here for pasted images. They are deleted when this is
+/// dropped, so a cancelled or replaced selection leaves nothing behind.
+#[derive(Default)]
+struct Temp(Vec<PathBuf>);
+
+impl Temp {
+    /// These files were handed to TDLib, which may read them again when it
+    /// retries an upload: they stay until `sweep_pasted` finds them old.
+    fn keep_sent(&mut self, sent: &[File]) {
+        self.0.retain(|path| !sent.iter().any(|file| file.path == *path));
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            std::fs::remove_file(path).ok();
+        }
+    }
+}
+
+const PASTED_PREFIX: &str = "pasted-";
+
+fn image_extension(format: gpui::ImageFormat) -> Option<&'static str> {
+    use gpui::ImageFormat;
+    Some(match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Webp => "webp",
+        ImageFormat::Gif => "gif",
+        ImageFormat::Tiff => "tiff",
+        _ => return None,
+    })
+}
+
+/// Write pasted images (extension, bytes) to files of their own. If any
+/// cannot be written, none are left behind.
+fn save_images(directory: &std::path::Path, images: &[(&str, &[u8])]) -> std::io::Result<Temp> {
+    use std::{io::Write, sync::atomic::{AtomicU64, Ordering}};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    std::fs::create_dir_all(directory)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut temp = Temp::default();
+    for (extension, bytes) in images {
+        let name = format!(
+            "{PASTED_PREFIX}{stamp}-{}-{}.{extension}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = directory.join(name);
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        temp.0.push(path);
+        file.write_all(bytes)?;
+    }
+    Ok(temp)
+}
+
+/// Delete pasted images sent more than `days` ago: TDLib is done with them.
+fn sweep_pasted(directory: &std::path::Path, days: u64) {
+    let Ok(entries) = std::fs::read_dir(directory) else { return };
+    let limit = Duration::from_secs(days * 86_400);
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > limit);
+        if old && entry.file_name().to_string_lossy().starts_with(PASTED_PREFIX) {
+            std::fs::remove_file(entry.path()).ok();
+        }
+    }
+}
+
 pub(super) struct Preview {
     chat: i64,
     epoch: u64,
@@ -29,6 +106,7 @@ pub(super) struct Preview {
     reply: Option<i64>,
     quote: Option<Value>,
     files: Vec<File>,
+    temp: Temp,
 }
 
 impl Preview {
@@ -87,7 +165,53 @@ impl Hotline {
             })
     }
 
+    /// Cmd+V in the composer with files or an image on the clipboard.
+    pub(super) fn paste_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.app_lock.locked || !self.composer.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        let Some(item) = cx.read_from_clipboard() else { return };
+        if self.navigation_blocked() || !self.accepts_files() {
+            // No attachments here (editing a message, say): paste as before.
+            if let Some(text) = item.text() {
+                self.composer.update(cx, |input, cx| input.paste_text(&text, window, cx));
+            }
+            return;
+        }
+        let mut paths = Vec::new();
+        let mut images = Vec::new();
+        for entry in item.entries() {
+            match entry {
+                gpui::ClipboardEntry::ExternalPaths(external) => paths.extend(external.paths().iter().cloned()),
+                gpui::ClipboardEntry::Image(image) => {
+                    if let Some(extension) = image_extension(image.format) {
+                        images.push((extension, image.bytes.as_slice()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !paths.is_empty() {
+            return self.preview_files(paths, Temp::default(), cx);
+        }
+        if images.is_empty() {
+            return self.show_notice("This kind of image can't be pasted.", cx);
+        }
+        let directory = self.recorder.directory.join("pasted");
+        sweep_pasted(&directory, 7);
+        match save_images(&directory, &images) {
+            Ok(temp) => self.preview_files(temp.0.clone(), temp, cx),
+            Err(_) => self.show_notice("Could not prepare the pasted image.", cx),
+        }
+    }
+
     pub(super) fn preview_attachments(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.preview_files(paths, Temp::default(), cx);
+    }
+
+    /// `temp` lists the files among `paths` that were written for this
+    /// selection; they go with it unless it is sent.
+    fn preview_files(&mut self, paths: Vec<PathBuf>, temp: Temp, cx: &mut Context<Self>) {
         if paths.is_empty() || self.navigation_blocked() || !self.accepts_files() {
             return;
         }
@@ -103,6 +227,7 @@ impl Hotline {
             reply: self.reply_to,
             quote: self.reply_quote.clone(),
             files,
+            temp,
         });
         let input = self.composer.read(cx);
         let draft = crate::store::RichText {
@@ -135,6 +260,9 @@ impl Hotline {
         }
         let input = self.caption.read(cx);
         let requests = preview.requests(emoji_text(input.text(), input.custom_emoji()));
+        if let Some(preview) = &mut self.attachments {
+            preview.temp.keep_sent(&preview.files);
+        }
         self.cancel_attachments(cx);
         self.reply_to = None;
         self.reply_quote = None;
@@ -344,6 +472,7 @@ mod tests {
                 reply: Some(41),
                 quote: Some(json!({"@type":"inputTextQuote","text":emoji_text("hello", &[]),"position":3})),
                 files,
+                temp: Temp::default(),
             },
         )
     }
@@ -388,6 +517,48 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0]["input_message_content"]["@type"], "inputMessageDocument");
         assert_eq!(remaining[0]["input_message_content"]["caption"], caption);
+    }
+
+    #[test]
+    fn pasted_images_are_deleted_unless_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("pasted");
+        let images: [(&str, &[u8]); 3] = [("png", b"one"), ("png", b"two"), ("jpg", b"three")];
+        let mut temp = save_images(&folder, &images).unwrap();
+        let paths = temp.0.clone();
+        assert_eq!(paths.len(), 3);
+        assert_ne!(paths[0], paths[1]);
+        assert_eq!(std::fs::read(&paths[1]).unwrap(), b"two");
+        assert_eq!(paths[2].extension().unwrap(), "jpg");
+
+        // The second was removed from the selection before sending.
+        let sent = [File::read(paths[0].clone()).unwrap(), File::read(paths[2].clone()).unwrap()];
+        temp.keep_sent(&sent);
+        drop(temp);
+        assert!(paths[0].exists() && !paths[1].exists() && paths[2].exists());
+
+        // A cancelled selection leaves nothing.
+        let cancelled = save_images(&folder, &images[..1]).unwrap();
+        let path = cancelled.0[0].clone();
+        assert!(path.exists());
+        drop(cancelled);
+        assert!(!path.exists());
+
+        // Sent images go once they are old; other files are not ours.
+        std::fs::write(folder.join("keep.txt"), b"x").unwrap();
+        sweep_pasted(&folder, 7);
+        assert!(paths[0].exists());
+        std::thread::sleep(Duration::from_millis(20));
+        sweep_pasted(&folder, 0);
+        assert!(!paths[0].exists() && !paths[2].exists());
+        assert!(folder.join("keep.txt").exists());
+    }
+
+    #[test]
+    fn pasted_image_formats_keep_their_extension() {
+        assert_eq!(image_extension(gpui::ImageFormat::Png), Some("png"));
+        assert_eq!(image_extension(gpui::ImageFormat::Jpeg), Some("jpg"));
+        assert_eq!(image_extension(gpui::ImageFormat::Svg), None);
     }
 
     #[test]

@@ -72,6 +72,9 @@ fn main() {
                 MenuItem::action(format!("Quit {}", theme::APP_NAME), ui::Quit),
             ]),
             Menu::new("Edit").items([
+                MenuItem::action("Undo", input::Undo),
+                MenuItem::action("Redo", input::Redo),
+                MenuItem::separator(),
                 MenuItem::action("Cut", input::Cut),
                 MenuItem::action("Copy", input::Copy),
                 MenuItem::action("Paste", input::Paste),

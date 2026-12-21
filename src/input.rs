@@ -1,10 +1,10 @@
 //! Text input: single-line (search, login) or wrapping multi-line (composer),
 //! with IME support, selection, word/line navigation and clipboard.
 
-use std::ops::Range;
+use std::{collections::VecDeque, ops::Range};
 
 use gpui::{
-    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler,
+    App, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla,
     KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
@@ -50,6 +50,8 @@ actions!(
         FormatStrike,
         FormatCode,
         FormatSpoiler,
+        Undo,
+        Redo,
     ]
 );
 
@@ -94,7 +96,90 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-x", FormatStrike, c),
         KeyBinding::new("cmd-shift-m", FormatCode, c),
         KeyBinding::new("cmd-shift-p", FormatSpoiler, c),
+        KeyBinding::new("cmd-z", Undo, c),
+        KeyBinding::new("cmd-shift-z", Redo, c),
     ]);
+}
+
+/// Whether a paste carries files (copied in Finder) or a bare image (a
+/// screenshot) rather than text. Text wins over an image that comes with it.
+pub fn has_files(item: &ClipboardItem) -> bool {
+    let entries = item.entries();
+    let paths = entries.iter().any(|e| matches!(e, ClipboardEntry::ExternalPaths(p) if !p.paths().is_empty()));
+    let image = entries.iter().any(|e| matches!(e, ClipboardEntry::Image(_)));
+    paths || (image && item.text().is_none_or(|text| text.is_empty()))
+}
+
+/// Everything an edit can change, as it was at one moment.
+#[derive(Clone, Debug, PartialEq)]
+struct Snapshot {
+    content: SharedString,
+    custom_emoji: Vec<(Range<usize>, i64)>,
+    selected_range: Range<usize>,
+    selection_reversed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EditKind {
+    Type,
+    Delete,
+}
+
+/// Undo and redo steps of one input. Both are bounded, by count and by the
+/// text they hold; the oldest undo steps are dropped first.
+#[derive(Default)]
+struct History {
+    undo: VecDeque<Snapshot>,
+    redo: Vec<Snapshot>,
+    /// The last edit and where it left the caret: a run of typing (or of
+    /// deleting) that carries on from there is one step.
+    last: Option<(EditKind, usize)>,
+}
+
+impl History {
+    const MAX_STEPS: usize = 200;
+    const MAX_BYTES: usize = 4 << 20;
+
+    fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.last = None;
+    }
+
+    /// Remember the state an edit is about to replace.
+    fn push(&mut self, before: Snapshot) {
+        self.redo.clear();
+        self.undo.push_back(before);
+        self.trim();
+    }
+
+    fn undo(&mut self, current: Snapshot) -> Option<Snapshot> {
+        let previous = self.undo.pop_back()?;
+        self.redo.push(current);
+        self.last = None;
+        Some(previous)
+    }
+
+    fn redo(&mut self, current: Snapshot) -> Option<Snapshot> {
+        let next = self.redo.pop()?;
+        self.undo.push_back(current);
+        self.last = None;
+        self.trim();
+        Some(next)
+    }
+
+    fn bytes(&self) -> usize {
+        self.undo.iter().chain(&self.redo).map(|s| s.content.len()).sum()
+    }
+
+    fn trim(&mut self) {
+        while self.undo.len() > Self::MAX_STEPS || self.bytes() > Self::MAX_BYTES {
+            if self.undo.pop_front().is_none() {
+                self.redo.clear();
+                break;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -122,6 +207,11 @@ pub struct TextInput {
     is_selecting: bool,
     scroll_y: Pixels,
     layout: Option<Laid>,
+    /// Never filled for masked inputs; emptied whenever the text is set from
+    /// outside (another chat's draft, a sent message).
+    history: History,
+    /// Pasted files and images are left to the parent view (see `has_files`).
+    files: bool,
 }
 
 /// Result of the last paint, used for hit-testing and vertical movement.
@@ -243,7 +333,123 @@ impl TextInput {
             is_selecting: false,
             scroll_y: px(0.),
             layout: None,
+            history: History::default(),
+            files: false,
         }
+    }
+
+    /// Leave pasted files and images to a `Paste` handler further up.
+    pub fn files(mut self) -> Self {
+        self.files = true;
+        self
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            content: self.content.clone(),
+            custom_emoji: self.custom_emoji.clone(),
+            selected_range: self.selected_range.clone(),
+            selection_reversed: self.selection_reversed,
+        }
+    }
+
+    /// Call before replacing `range` with `inserted`: saves an undo step,
+    /// unless this edit carries on the run of typing or deleting before it.
+    fn record(&mut self, range: &Range<usize>, inserted: &str) {
+        if self.masked || (range.is_empty() && inserted.is_empty()) {
+            return;
+        }
+        let kind = if inserted.is_empty() {
+            Some(EditKind::Delete)
+        } else if range.is_empty() && inserted != "\n" && inserted.graphemes(true).count() == 1 {
+            Some(EditKind::Type)
+        } else {
+            None
+        };
+        let continues = match (kind, self.history.last) {
+            // A new word starts a new step.
+            (Some(EditKind::Type), Some((EditKind::Type, caret))) => {
+                range.start == caret && !inserted.chars().all(char::is_whitespace)
+            }
+            (Some(EditKind::Delete), Some((EditKind::Delete, caret))) => range.end == caret || range.start == caret,
+            _ => false,
+        };
+        if !continues {
+            let before = self.snapshot();
+            self.history.push(before);
+        }
+        self.history.last = kind.map(|kind| (kind, range.start + inserted.len()));
+    }
+
+    fn restore(&mut self, snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
+        self.content = snapshot.content;
+        self.custom_emoji = snapshot.custom_emoji;
+        self.selected_range = snapshot.selected_range;
+        self.selection_reversed = snapshot.selection_reversed;
+        self.marked_range = None;
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(InputEvent::Changed);
+        cx.notify();
+    }
+
+    fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        // Not while the input method is composing: its text is not a step.
+        if self.marked_range.is_some() {
+            return;
+        }
+        let current = self.snapshot();
+        if let Some(previous) = self.history.undo(current) {
+            self.restore(previous, window, cx);
+        }
+    }
+
+    fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.is_some() {
+            return;
+        }
+        let current = self.snapshot();
+        if let Some(next) = self.history.redo(current) {
+            self.restore(next, window, cx);
+        }
+    }
+
+    /// Replace `range` (or the marked text an input method is composing).
+    fn edit(&mut self, range: Range<usize>, new_text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let new_text = self.sanitize(new_text);
+        if self.marked_range.is_some() {
+            // The end of a composition, whose start was already recorded.
+            self.history.last = None;
+        } else {
+            self.record(&range, &new_text);
+        }
+        edit_emoji(&mut self.custom_emoji, range.clone(), new_text.len());
+
+        self.content =
+            (self.content[0..range.start].to_owned() + &new_text + &self.content[range.end..]).into();
+        self.selected_range = range.start + new_text.len()..range.start + new_text.len();
+        self.selection_reversed = false;
+        self.marked_range.take();
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(InputEvent::Changed);
+        cx.notify();
+    }
+
+    /// The range a deleting key removes: the selection, or from the caret to
+    /// `to` when nothing is selected.
+    fn delete_to(&mut self, to: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let range = if self.marked_range.is_none() && self.selected_range.is_empty() {
+            let caret = self.cursor_offset();
+            to.min(caret)..to.max(caret)
+        } else {
+            self.marked_range.clone().unwrap_or(self.selected_range.clone())
+        };
+        self.edit(range, "", window, cx)
+    }
+
+    /// Insert pasted text over the selection.
+    pub fn paste_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = if self.multiline { text.replace("\r\n", "\n") } else { text.replace(['\n', '\r'], " ") };
+        self.replace_text_in_range(None, &text, window, cx);
     }
 
     pub fn multiline(mut self, max_lines: usize) -> Self {
@@ -270,6 +476,9 @@ impl TextInput {
         }
         let range = self.selected_range.clone();
         let n = marker.len();
+        let before = self.snapshot();
+        self.history.push(before);
+        self.history.last = None;
         let text = self.content.to_string();
         let wrapped_outside = range.start >= n
             && text[..range.start].ends_with(marker)
@@ -321,6 +530,8 @@ impl TextInput {
     }
 
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        // Whatever was typed before belongs to another draft.
+        self.history.clear();
         self.custom_emoji.clear();
         self.content = text.into();
         let end = self.content.len();
@@ -353,6 +564,8 @@ impl TextInput {
         if start > end || !self.content.is_char_boundary(start) || !self.content.is_char_boundary(end) {
             return;
         }
+        self.record(&(start..end), text);
+        self.history.last = None;
         edit_emoji(&mut self.custom_emoji, start..end, text.len());
         self.content = format!("{}{}{}", &self.content[..start], text, &self.content[end..]).into();
         let caret = start + text.len();
@@ -570,39 +783,27 @@ impl TextInput {
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            let prev = self.previous_boundary(self.cursor_offset());
-            if self.cursor_offset() == prev {
-                return;
-            }
-            self.select_to(prev, window, cx)
+        let prev = self.previous_boundary(self.cursor_offset());
+        if self.selected_range.is_empty() && self.cursor_offset() == prev {
+            return;
         }
-        self.replace_text_in_range(None, "", window, cx)
+        self.delete_to(prev, window, cx)
     }
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            let next = self.next_boundary(self.cursor_offset());
-            if self.cursor_offset() == next {
-                return;
-            }
-            self.select_to(next, window, cx)
+        let next = self.next_boundary(self.cursor_offset());
+        if self.selected_range.is_empty() && self.cursor_offset() == next {
+            return;
         }
-        self.replace_text_in_range(None, "", window, cx)
+        self.delete_to(next, window, cx)
     }
 
     fn delete_word_left(&mut self, _: &DeleteWordLeft, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            self.select_to(self.previous_word(self.cursor_offset()), window, cx);
-        }
-        self.replace_text_in_range(None, "", window, cx)
+        self.delete_to(self.previous_word(self.cursor_offset()), window, cx)
     }
 
     fn delete_to_start(&mut self, _: &DeleteToStart, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            self.select_to(self.line_start(self.cursor_offset()), window, cx);
-        }
-        self.replace_text_in_range(None, "", window, cx)
+        self.delete_to(self.line_start(self.cursor_offset()), window, cx)
     }
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
@@ -646,13 +847,15 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let text = if self.multiline {
-                text.replace("\r\n", "\n")
-            } else {
-                text.replace(['\n', '\r'], " ")
-            };
-            self.replace_text_in_range(None, &text, window, cx);
+        let Some(item) = cx.read_from_clipboard() else { return };
+        if self.files && has_files(&item) {
+            // Attachments are the parent's business; it falls back to
+            // `paste_text` when it cannot take them.
+            cx.propagate();
+            return;
+        }
+        if let Some(text) = item.text() {
+            self.paste_text(&text, window, cx);
         }
     }
 
@@ -811,17 +1014,7 @@ impl EntityInputHandler for TextInput {
             .map(|range_utf16| self.range_from_utf16(range_utf16))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
-        let new_text = self.sanitize(new_text);
-        edit_emoji(&mut self.custom_emoji, range.clone(), new_text.len());
-
-        self.content =
-            (self.content[0..range.start].to_owned() + &new_text + &self.content[range.end..]).into();
-        self.selected_range = range.start + new_text.len()..range.start + new_text.len();
-        self.selection_reversed = false;
-        self.marked_range.take();
-        window.notify_text_input_changed(&self.focus_handle);
-        cx.emit(InputEvent::Changed);
-        cx.notify();
+        self.edit(range, new_text, window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -838,6 +1031,11 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
         let new_text = self.sanitize(new_text);
+        // A whole composition is one step, saved as it starts.
+        if self.marked_range.is_none() {
+            self.record(&range, &new_text);
+        }
+        self.history.last = None;
         edit_emoji(&mut self.custom_emoji, range.clone(), new_text.len());
 
         self.content =
@@ -1296,6 +1494,8 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::format_strike))
             .on_action(cx.listener(Self::format_code))
             .on_action(cx.listener(Self::format_spoiler))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -1338,6 +1538,70 @@ mod tests {
         assert_eq!(kinds("**a\nb**"), vec![]);
         assert_eq!(kinds("```\nfn x() {}\n```"), vec![("\nfn x() {}\n", Span::Code)]);
         assert_eq!(kinds("héllo **wörld** ✓"), vec![("wörld", Span::Bold)]);
+    }
+
+    fn state(text: &str, emoji: &[(Range<usize>, i64)], selected: Range<usize>) -> Snapshot {
+        Snapshot {
+            content: text.to_owned().into(),
+            custom_emoji: emoji.to_vec(),
+            selected_range: selected,
+            selection_reversed: false,
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_restore_text_emoji_and_selection() {
+        let mut history = History::default();
+        let typed = state("hi 😀", &[], 0..2);
+        let picked = state("hi 😀😀", &[(7..11, 42)], 11..11);
+        let replaced = state("x", &[], 1..1);
+        history.push(typed.clone());
+        history.push(picked.clone());
+
+        assert_eq!(history.undo(replaced.clone()), Some(picked.clone()));
+        assert_eq!(history.undo(picked.clone()), Some(typed.clone()));
+        assert_eq!(history.undo(typed.clone()), None);
+        assert_eq!(history.redo(typed.clone()), Some(picked.clone()));
+        assert_eq!(history.redo(picked.clone()), Some(replaced.clone()));
+        assert_eq!(history.redo(replaced.clone()), None);
+
+        // A new edit after undoing drops what could have been redone.
+        assert_eq!(history.undo(replaced), Some(picked.clone()));
+        history.push(picked);
+        assert!(history.redo.is_empty());
+    }
+
+    #[test]
+    fn history_is_bounded_and_cleared() {
+        let mut history = History::default();
+        for ix in 0..History::MAX_STEPS + 50 {
+            history.push(state(&ix.to_string(), &[], 0..0));
+        }
+        assert_eq!(history.undo.len(), History::MAX_STEPS);
+        assert_eq!(history.undo.front().unwrap().content.as_ref(), "50");
+
+        // Large texts are dropped oldest first, down to nothing if need be.
+        let large = "x".repeat(History::MAX_BYTES / 2 + 1);
+        history.push(state(&large, &[], 0..0));
+        assert!(history.bytes() <= History::MAX_BYTES);
+        assert_eq!(history.undo.back().unwrap().content.len(), large.len());
+        history.push(state(&large, &[], 0..0));
+        assert_eq!(history.undo.len(), 1);
+        history.push(state(&"x".repeat(History::MAX_BYTES + 1), &[], 0..0));
+        assert!(history.undo.is_empty() && history.redo.is_empty());
+
+        history.push(state("a", &[], 0..0));
+        history.undo(state("b", &[], 0..0));
+        history.last = Some((EditKind::Type, 1));
+        history.clear();
+        assert!(history.undo.is_empty() && history.redo.is_empty() && history.last.is_none());
+    }
+
+    #[test]
+    fn pasted_text_stays_text_and_bare_images_are_files() {
+        assert!(!has_files(&ClipboardItem::new_string("hello".into())));
+        let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![1, 2, 3]);
+        assert!(has_files(&ClipboardItem::new_image(&image)));
     }
 
     #[test]

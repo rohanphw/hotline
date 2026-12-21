@@ -426,7 +426,7 @@ impl Hotline {
         let first_name = input(cx, "First name");
         let last_name = input(cx, "Last name (optional)");
         let search = input(cx, "Search");
-        let composer = cx.new(|cx| TextInput::new(cx, "Message").multiline(10).markdown());
+        let composer = cx.new(|cx| TextInput::new(cx, "Message").multiline(10).markdown().files());
 
         let caption = cx.new(|cx| TextInput::new(cx, "Add a caption").multiline(3));
         let mut subscriptions = Vec::new();
@@ -1939,6 +1939,8 @@ impl Render for Hotline {
                     cx.propagate();
                 }
             }))
+            // Files and images pasted into the composer, which passes them on.
+            .on_action(cx.listener(|this, _: &crate::input::Paste, window, cx| this.paste_files(window, cx)))
             .on_key_down(cx.listener(Self::navigate))
             .on_action(cx.listener(|this, _: &FocusChats, window, cx| this.focus_chats(window, cx)))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| this.focus_composer(window, cx)))
