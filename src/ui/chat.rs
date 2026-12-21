@@ -255,6 +255,7 @@ impl Hotline {
                 .children(open_chat);
             // Below the header, and below the pinned bar when there is one.
             let top = if self.shown_pin().is_some() && !pin_inline { 116. } else { 70. } + if self.player.bar_visible() { super::player::BAR_HEIGHT } else { 0. };
+            let top = top + if self.find_open() { super::convo::FIND_HEIGHT } else { 0. };
             div().absolute().top(px(top)).left_0().w_full().px(px(16.)).flex().justify_center().child(motion::appear(
                 toast,
                 ElementId::NamedInteger("notice-in".into(), self.notice_seq),
@@ -313,6 +314,7 @@ impl Hotline {
 
         let pane = pane
             .child(self.render_header(chat, window, cx))
+            .children(self.render_find_bar(cx))
             .children(self.render_now_playing(cx))
             .children(if pin_inline { None } else { self.render_pinned_bar(chat, cx) })
             .child(messages)
@@ -2001,6 +2003,9 @@ fn linked_text(
     // Entities may nest or overlap; flatten into disjoint styled segments.
     let mut cuts: Vec<usize> = text.entities.iter().flat_map(|(r, _)| [r.start, r.end]).collect();
     cuts.extend(selected.iter().flat_map(|r| [r.start, r.end]));
+    let found = this.find_query().map(|query| find_ranges(&text.text, query)).unwrap_or_default();
+    let current = this.current_match() == Some(id);
+    cuts.extend(found.iter().flat_map(|r| [r.start, r.end]));
     cuts.extend(hidden.iter().flat_map(|r| [r.start, r.end]));
     cuts.sort_unstable();
     cuts.dedup();
@@ -2015,6 +2020,7 @@ fn linked_text(
         let mut style = HighlightStyle::default();
         let mut styled = false;
         let mut is_code = false;
+        let mut is_spoiler = false;
         for (range, entity) in &text.entities {
             if range.start > segment.start || range.end < segment.end {
                 continue;
@@ -2034,6 +2040,7 @@ fn linked_text(
                     style.background_color = Some(theme::CODE_BG.into());
                 }
                 Entity::Spoiler => {
+                    is_spoiler = true;
                     style.background_color = Some(if outgoing { theme::OUT_TINT.into() } else { theme::RAISED.into() });
                     style.fade_out = Some(0.85);
                 }
@@ -2058,7 +2065,15 @@ fn linked_text(
             styled = true;
             style.color = Some(stickers::transparent());
         }
-        if selected.as_ref().is_some_and(|r| r.contains(&segment.start)) {
+        let is_selected = selected.as_ref().is_some_and(|r| r.contains(&segment.start));
+        let is_found = found.get(found.partition_point(|r| r.end <= segment.start)).is_some_and(|r| r.contains(&segment.start));
+        // A match only tints the background, so links keep their colour and
+        // their click ranges.
+        if let Some(tint) = find_tint(is_found, current, is_spoiler, is_selected) {
+            styled = true;
+            style.background_color = Some(tint.into());
+        }
+        if is_selected {
             styled = true;
             style.background_color = Some(if outgoing { theme::hexa(0xffffff, 0.32) } else { theme::SELECTION }.into());
         }
@@ -2107,6 +2122,69 @@ fn linked_text(
     }
     let active = this.selection.as_ref().is_some_and(|s| s.id == id);
     super::selection::selectable(view, id, text.text.clone(), layout, child, active)
+}
+
+/// Byte ranges of every occurrence of `query` in `text`, ignoring case.
+/// Ranges never overlap and always fall on character boundaries of `text`.
+fn find_ranges(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
+    let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    let mut found = Vec::new();
+    let mut start = 0;
+    while !needle.is_empty() && start < text.len() {
+        let mut matched = 0;
+        let mut end = None;
+        'scan: for (offset, ch) in text[start..].char_indices() {
+            for lower in ch.to_lowercase() {
+                if needle.get(matched) != Some(&lower) {
+                    break 'scan;
+                }
+                matched += 1;
+            }
+            if matched == needle.len() {
+                end = Some(start + offset + ch.len_utf8());
+                break;
+            }
+        }
+        match end {
+            Some(end) => {
+                found.push(start..end);
+                start = end;
+            }
+            None => start += text[start..].chars().next().map_or(1, char::len_utf8),
+        }
+    }
+    found
+}
+
+/// Background for a find match: strong in the focused result, subtle in the
+/// others. Spoilers stay hidden and the selection keeps its own colour.
+fn find_tint(found: bool, current: bool, spoiler: bool, selected: bool) -> Option<Rgba> {
+    (found && !spoiler && !selected).then(|| theme::hexa(0xffd24a, if current { 0.55 } else { 0.22 }))
+}
+
+#[test]
+fn find_ranges_are_case_insensitive_and_utf8_safe() {
+    assert_eq!(find_ranges("Hello hELLo", "hello"), vec![0..5, 6..11]);
+    assert_eq!(find_ranges("aaa", "aa"), vec![0..2]);
+    assert!(find_ranges("abc", "").is_empty());
+    let text = "Привет 👋 ПРИВЕТ, İstanbul straße";
+    assert!(find_ranges("İ", "i").is_empty());
+    for query in ["привет", "👋", "İ", "STRA", "ß", "е"] {
+        let found = find_ranges(text, query);
+        assert!(!found.is_empty(), "{query}");
+        assert!(found.iter().all(|r| text.is_char_boundary(r.start) && text.is_char_boundary(r.end)), "{query}");
+    }
+    assert_eq!(find_ranges(text, "привет").len(), 2);
+}
+
+#[test]
+fn find_tint_respects_selection_and_spoilers() {
+    let subtle = find_tint(true, false, false, false).unwrap();
+    let strong = find_tint(true, true, false, false).unwrap();
+    assert!(strong.a > subtle.a);
+    assert_eq!(find_tint(false, true, false, false), None);
+    assert_eq!(find_tint(true, true, true, false), None);
+    assert_eq!(find_tint(true, true, false, true), None);
 }
 
 /// Name to show for a message's author ("You" for our own).

@@ -1495,6 +1495,7 @@ impl Hotline {
     }
 
     fn close_chat(&mut self, cx: &mut Context<Self>) {
+        self.clear_find();
         self.recorder_cancel(cx);
         self.save_draft(cx);
         self.store.close_chat();
@@ -2059,6 +2060,8 @@ impl Hotline {
                 self.restore_settings_focus(window, cx);
             }
         } else if self.close_picker(window, cx) || self.recorder_dismiss(cx) {
+        } else if self.find_open() {
+            self.close_find(window, cx);
         } else if self.topics_dismiss(window, cx) || self.convo_dismiss(cx) {
         } else if self.manage.open.is_some() {
             self.close_manage(cx);

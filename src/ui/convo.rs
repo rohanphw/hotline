@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use logic::TgLink;
 pub(super) use logic::{BottomBar, Gone};
 pub(super) use overlay::dialog_row;
+pub(super) const FIND_HEIGHT: f32 = 42.;
 
 use super::Hotline;
 use crate::{
@@ -23,13 +24,16 @@ use crate::{
 
 #[derive(Default)]
 struct SearchResults {
-    items: Vec<Pin>,
+    query: String,
+    ids: Vec<i64>,
+    current: usize,
+    total: usize,
     next: i64,
     loading: bool,
-    error: Option<String>,
+    failed: bool,
 }
 
-/// A message summary for the pinned bar, pin list and search results.
+/// A message summary for the pinned bar and pin list.
 pub(super) struct Pin {
     pub id: i64,
     pub text: SharedString,
@@ -188,16 +192,12 @@ pub struct State {
 impl State {
     pub fn new(window: &mut Window, cx: &mut Context<Hotline>) -> Self {
         let find_input = cx.new(|cx| TextInput::new(cx, "Search messages"));
-        let find_sub = cx.subscribe_in(&find_input, window, |this, _, event, _, cx| {
+        let find_sub = cx.subscribe_in(&find_input, window, |this, _, event, window, cx| {
             if this.convo.find_results.is_some() {
                 match event {
                     InputEvent::Changed => this.find_messages(0, cx),
-                    InputEvent::Submit => {
-                        if let Some(id) = this.convo.find_results.as_ref().and_then(|r| r.items.first()).map(|p| p.id) {
-                            this.pins_jump(id, cx);
-                        }
-                    }
-                    InputEvent::Escape => this.close_pins(cx),
+                    InputEvent::Submit => this.step_find(true, cx),
+                    InputEvent::Escape => this.close_find(window, cx),
                     InputEvent::UpWhenEmpty => {}
                 }
             }
@@ -383,7 +383,6 @@ impl Hotline {
     /// Escape: close whatever this area has open. True if something closed.
     pub(super) fn convo_dismiss(&mut self, cx: &mut Context<Self>) -> bool {
         if self.convo.delete.take().is_some() || self.convo.invite.take().is_some() || std::mem::take(&mut self.convo.pins_open) {
-            self.convo.find_results = None;
             cx.notify();
             return true;
         }
@@ -725,16 +724,64 @@ impl Hotline {
         page
     }
 
+    pub(super) fn find_open(&self) -> bool {
+        self.convo.find_results.is_some()
+    }
+
     pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.pins_here() || self.navigation_blocked() {
+        if !self.pins_here() || self.navigation_blocked() || self.settings.open {
             return;
         }
         let input = self.convo.find_input.clone();
-        input.update(cx, |field, cx| field.clear(cx));
-        self.convo.find_results = Some(SearchResults::default());
-        self.convo.pins_open = true;
-        self.convo.pins_scroll = ScrollHandle::new();
+        if self.convo.find_results.is_none() {
+            self.convo.find_seq += 1;
+            input.update(cx, |field, cx| field.clear(cx));
+            self.convo.find_results = Some(SearchResults::default());
+        }
         window.focus(&input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    pub(super) fn clear_find(&mut self) {
+        if self.convo.find_results.take().is_some() {
+            self.convo.find_seq += 1;
+            self.convo.jump_seq += 1;
+        }
+    }
+
+    pub(super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_find();
+        if self.convo.find_input.focus_handle(cx).is_focused(window) {
+            self.focus_composer(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn find_query(&self) -> Option<&str> {
+        self.convo.find_results.as_ref().map(|r| r.query.as_str()).filter(|q| !q.is_empty())
+    }
+
+    pub(super) fn current_match(&self) -> Option<i64> {
+        let r = self.convo.find_results.as_ref()?;
+        r.ids.get(r.current).copied()
+    }
+
+    fn step_find(&mut self, older: bool, cx: &mut Context<Self>) {
+        let Some(r) = &mut self.convo.find_results else { return };
+        if r.loading { return; }
+        if r.failed {
+            let from = r.next;
+            self.find_messages(from, cx);
+            return;
+        }
+        let Some(index) = logic::search_step(r.current, r.ids.len(), r.next != 0, older) else { return };
+        if let Some(&id) = r.ids.get(index) {
+            r.current = index;
+            self.jump_in_open(id, cx);
+        } else {
+            let from = r.next;
+            self.find_messages(from, cx);
+        }
         cx.notify();
     }
 
@@ -742,13 +789,13 @@ impl Hotline {
         let query = self.convo.find_input.read(cx).text().trim().to_owned();
         let Some(results) = &mut self.convo.find_results else { return };
         if from == 0 {
-            *results = SearchResults::default();
-            self.convo.pins_scroll = ScrollHandle::new();
+            *results = SearchResults { query: query.clone(), ..Default::default() };
+            self.convo.jump_seq += 1;
         }
         self.convo.find_seq += 1;
         let seq = self.convo.find_seq;
         results.loading = !query.is_empty();
-        results.error = None;
+        results.failed = false;
         cx.notify();
         if query.is_empty() {
             return;
@@ -767,16 +814,24 @@ impl Hotline {
                 if this.convo.find_seq != seq || this.convo.find_results.is_none() {
                     return;
                 }
-                let page = result.map(|found| (this.message_summaries(&found), int(&found["next_from_message_id"])));
                 let Some(results) = &mut this.convo.find_results else { return };
                 results.loading = false;
-                match page {
-                    Ok((items, next)) => {
-                        let before = results.items.len();
-                        logic::merge_pinned(&mut results.items, items, |p| p.id);
-                        results.next = if before == results.items.len() { 0 } else { next };
+                match result {
+                    Ok(found) => {
+                        let before = results.ids.len();
+                        let ids = found["messages"].as_array().into_iter().flatten()
+                            .map(|message| int(&message["id"])).filter(|id| *id != 0);
+                        logic::merge_pinned(&mut results.ids, ids, |id| *id);
+                        results.next = if before == results.ids.len() { 0 } else { int(&found["next_from_message_id"]) };
+                        results.total = if results.next == 0 { results.ids.len() } else {
+                            logic::pinned_total(int(&found["total_count"]), results.ids.len())
+                        };
+                        results.current = if before < results.ids.len() { before } else { 0 };
+                        if let Some(&id) = results.ids.get(results.current) {
+                            this.jump_in_open(id, cx);
+                        }
                     }
-                    Err(error) => results.error = Some(error.to_string()),
+                    Err(_) => results.failed = true,
                 }
                 cx.notify();
             }).ok();
@@ -919,14 +974,12 @@ impl Hotline {
 
     pub(super) fn close_pins(&mut self, cx: &mut Context<Self>) {
         self.convo.pins_open = false;
-        self.convo.find_results = None;
         cx.notify();
     }
 
     /// A row of that list was picked: show the message, and it in the preview.
     pub(super) fn pins_jump(&mut self, message_id: i64, cx: &mut Context<Self>) {
         self.convo.pins_open = false;
-        self.convo.find_results = None;
         if let Some(ix) = self.convo.pinned.iter().position(|p| p.id == message_id) {
             self.convo.pinned_ix = ix;
         }
@@ -1002,6 +1055,7 @@ impl Hotline {
     /// Jump within the conversation on screen (a chat or a comment thread).
     pub(super) fn jump_in_open(&mut self, message_id: i64, cx: &mut Context<Self>) {
         let Some(open) = &self.store.open else { return };
+        self.convo.jump_seq += 1;
         if let Some(ix) = open.index_of(message_id) {
             self.reveal(ix, message_id, false, cx);
             return;
@@ -1014,7 +1068,6 @@ impl Hotline {
                 "offset": -25, "limit": 50, "only_local": false,
             }),
         };
-        self.convo.jump_seq += 1;
         let seq = self.convo.jump_seq;
         cx.spawn(async move |this, cx| {
             // TDLib may answer the first request with only what it has

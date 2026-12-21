@@ -1064,3 +1064,41 @@ fn history_search_scopes_pages_without_a_pinned_filter() {
     assert!(request["filter"].is_null());
     assert!(history_search(7, None, "hello", 0)["topic_id"].is_null());
 }
+
+/// Results are newest first. One past the end requests the next page.
+pub fn search_step(current: usize, count: usize, has_more: bool, older: bool) -> Option<usize> {
+    if count == 0 {
+        None
+    } else if older {
+        Some(if current + 1 < count || has_more { current + 1 } else { 0 })
+    } else if current == 0 && !has_more {
+        Some(count - 1)
+    } else {
+        Some(current.saturating_sub(1))
+    }
+}
+
+#[test]
+fn search_step_older_newer_and_single_match() {
+    assert_eq!(search_step(0, 0, false, true), None);
+    assert_eq!(search_step(0, 0, true, true), None);
+    assert_eq!(search_step(0, 0, false, false), None);
+    assert_eq!(search_step(0, 0, true, false), None);
+
+    assert_eq!(search_step(0, 1, false, true), Some(0));
+    assert_eq!(search_step(0, 1, false, false), Some(0));
+    assert_eq!(search_step(0, 1, true, true), Some(1));
+    assert_eq!(search_step(0, 1, true, false), Some(0));
+
+    assert_eq!(search_step(0, 4, false, true), Some(1));
+    assert_eq!(search_step(1, 4, true, true), Some(2));
+    assert_eq!(search_step(2, 4, true, true), Some(3));
+    assert_eq!(search_step(3, 4, true, true), Some(4));
+    assert_eq!(search_step(3, 4, false, true), Some(0));
+
+    assert_eq!(search_step(3, 4, false, false), Some(2));
+    assert_eq!(search_step(2, 4, true, false), Some(1));
+    assert_eq!(search_step(1, 4, true, false), Some(0));
+    assert_eq!(search_step(0, 4, true, false), Some(0));
+    assert_eq!(search_step(0, 4, false, false), Some(3));
+}

@@ -413,6 +413,58 @@ impl Hotline {
 
     // -- dialogs ------------------------------------------------------------
 
+    pub(in crate::ui) fn render_find_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let results = self.convo.find_results.as_ref()?;
+        let label = if results.loading {
+            "Searching…".to_owned()
+        } else if results.failed {
+            "Enter to retry".to_owned()
+        } else if results.query.is_empty() {
+            String::new()
+        } else if results.ids.is_empty() {
+            "No matches".to_owned()
+        } else {
+            format!("{} of {}", results.current + 1, results.total)
+        };
+        let arrow = |older: bool, cx: &mut Context<Self>| {
+            let (name, path) = if older {
+                ("find-older", "icons/chevron-up.svg")
+            } else {
+                ("find-newer", ic::CHEVRON_DOWN)
+            };
+            let enabled = !results.loading && (results.failed || results.ids.len() > 1 || results.next != 0)
+                && (older || results.current > 0 || results.next == 0);
+            if enabled {
+                icon_button(name, path, 28.)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.step_find(older, cx);
+                        window.focus(&this.convo.find_input.focus_handle(cx), cx);
+                    }))
+                    .into_any_element()
+            } else {
+                div().size(px(28.)).flex_none().flex().items_center().justify_center()
+                    .child(icon(path, 15., theme::TEXT_FAINT)).into_any_element()
+            }
+        };
+        let field = div()
+            .flex().items_center().flex_1().min_w_0().h(px(32.))
+            .rounded_full().bg(theme::FIELD).pl(px(12.)).pr(px(10.)).gap(px(8.))
+            .child(icon(ic::SEARCH, 15., theme::TEXT_DIM))
+            .child(div().flex_1().min_w_0().child(self.convo.find_input.clone()))
+            .child(div().flex_none().text_color(theme::TEXT_DIM).text_size(px(12.)).child(label))
+            .capture_action(cx.listener(|this, _: &crate::input::Newline, _, cx| {
+                cx.stop_propagation();
+                this.step_find(false, cx);
+            }));
+        Some(div().flex().items_center().flex_none().h(px(super::FIND_HEIGHT)).px(px(12.)).pb(px(6.)).gap(px(3.))
+            .child(field)
+            .child(arrow(true, cx))
+            .child(arrow(false, cx))
+            .child(icon_button("find-close", ic::CLOSE, 28.)
+                .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))))
+            .into_any_element())
+    }
+
     /// Dialogs drawn over the whole window.
     pub(in crate::ui) fn render_convo_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.convo.delete.is_some() {
@@ -466,13 +518,12 @@ impl Hotline {
     /// its message in the chat.
     fn render_pins_dialog(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let convo = &self.convo;
-        let search = convo.find_results.as_ref();
-        let items = search.map_or(&convo.pinned, |results| &results.items);
-        let can_unpin = search.is_none() && self.store.chats.get(&convo.chat_id).is_some_and(|chat| self.can_pin_here(chat));
+        let can_unpin = self.store.chats.get(&convo.chat_id).is_some_and(|chat| self.can_pin_here(chat));
         let shown = self.shown_pin().map(|(pin, ..)| pin.id);
         let count = self.pinned_count();
 
-        let mut rows: Vec<AnyElement> = items
+        let mut rows: Vec<AnyElement> = convo
+            .pinned
             .iter()
             .map(|pin| {
                 let id = pin.id;
@@ -492,7 +543,7 @@ impl Hotline {
                     .hover(|s| s.bg(theme::hexa(0xffffff, 0.07)))
                     .active(|s| s.bg(theme::hexa(0xffffff, 0.11)))
                     // The one the header shows is the lit one.
-                    .child(icon(if search.is_some() { ic::SEARCH } else { ic::PIN }, 16., if shown == Some(id) { theme::ACCENT } else { theme::TEXT_FAINT }))
+                    .child(icon(ic::PIN, 16., if shown == Some(id) { theme::ACCENT } else { theme::TEXT_FAINT }))
                     .child(
                         div()
                             .flex_1()
@@ -522,9 +573,8 @@ impl Hotline {
             })
             .collect();
         // Telegram hands the pins out a page at a time.
-        let next = search.map_or(convo.pinned_next, |r| r.next);
-        if next != 0 {
-            let busy = search.map_or(convo.pinned_more_busy, |r| r.loading);
+        if convo.pinned_next != 0 {
+            let busy = convo.pinned_more_busy;
             rows.push(
                 div()
                     .id("pins-more")
@@ -538,15 +588,8 @@ impl Hotline {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if busy { theme::TEXT_FAINT } else { theme::ACCENT })
                     .when(!busy, |row| row.cursor_pointer().hover(|s| s.bg(theme::hexa(0xffffff, 0.07))).active(|s| s.opacity(0.75)))
-                    .child(if busy { "Loading…" } else if search.is_some() { "Show older matches" } else { "Show older pinned messages" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if busy { return; }
-                        if this.convo.find_results.is_some() {
-                            this.find_messages(next, cx);
-                        } else {
-                            this.load_more_pinned(cx);
-                        }
-                    }))
+                    .child(if busy { "Loading…" } else { "Show older pinned messages" })
+                    .on_click(cx.listener(|this, _, _, cx| this.load_more_pinned(cx)))
                     .into_any_element(),
             );
         }
@@ -558,13 +601,7 @@ impl Hotline {
                 .items_center()
                 .justify_center()
                 .text_color(theme::TEXT_FAINT)
-                .child(match search {
-                    None => "No pinned messages".to_owned(),
-                    Some(r) if r.loading => "Searching…".to_owned(),
-                    Some(r) if r.error.is_some() => r.error.clone().unwrap_or_default(),
-                    Some(_) if convo.find_input.read(cx).text().trim().is_empty() => "Type to search this conversation".to_owned(),
-                    Some(_) => "No messages found".to_owned(),
-                })
+                .child("No pinned messages")
                 .into_any_element()
         } else {
             div()
@@ -580,7 +617,6 @@ impl Hotline {
                 .into_any_element()
         };
         let title: SharedString = match count {
-            _ if search.is_some() => "Search messages".into(),
             0 => "Pinned messages".into(),
             1 => "1 pinned message".into(),
             n => format!("{n} pinned messages").into(),
@@ -603,10 +639,6 @@ impl Hotline {
                     .child(div().truncate().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(title))
                     .child(icon_button("pins-close", ic::CLOSE, 32.).on_click(cx.listener(|this, _, _, cx| this.close_pins(cx)))),
             )
-            .when(search.is_some(), |card| card.child(
-                div().mx(px(12.)).mb(px(10.)).p(px(10.)).rounded(px(theme::RADIUS_FIELD))
-                    .bg(theme::FIELD).child(convo.find_input.clone()),
-            ))
             .child(body);
         self.dialog("pins-dialog", card, |this, _, cx| this.close_pins(cx), cx)
     }
