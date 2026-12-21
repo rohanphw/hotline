@@ -1,25 +1,29 @@
-# Hotline 0.3.6
+# Hotline 0.3.7
 
-Search messages across chats, jump to a day in a conversation, and browse shared media from a profile. This update also fixes a crash when closing the window with **⌘W**.
+Keep multiple Telegram accounts signed in, schedule messages and forward a selection to several chats or topics in one go.
 
-## Find a message
+## Switch accounts
 
-- Press **⌘K** and type a phrase to find messages across conversations. Chat and username results stay available in the same sidebar. Scroll for older matches and select a result to open the original message.
-- Press **⌘F** in a chat or forum topic to narrow the search by sender, date or media type. Combine filters with a keyword, or choose a day without typing anything to jump straight to that date.
-- Press **Enter** for older matches and **Shift+Enter** for newer ones. Remove individual filters without clearing the rest of your search.
+Open **Settings → Account → Add account** to sign in again. Return to **Account** to switch. Each account keeps its own chats, drafts and media. The Dock badge combines unread counts, and clicking a notification takes you to the account that received it. If Hotline is locked, unlock it first.
 
-## Browse shared media
+## Send on your schedule
 
-Open a profile and choose **Shared media** to browse photos, videos, files, links, music and voice messages. Scroll beyond the messages already loaded in the chat, or use the calendar to find items from a particular day. Select an item to see it in the original conversation.
+- Right-click **Send** in a chat or attachment preview to send silently or choose a date and time. **Send when online** is also available for eligible private chats.
+- Click the clock beside the composer to review scheduled messages, change the time, send immediately or cancel.
 
-## Close and reopen safely
+## Work with several messages
 
-Fixed a crash in 0.3.5 when using **⌘W** or **Window → Close Window**. Hotline keeps running in the background. Click the Dock icon to reopen the window. Your existing App Lock settings still apply.
+- Right-click a message and choose **Select**, then click more messages or Shift-click a range. Right-click the selection to copy, forward or delete eligible messages. You can still drag over text to quote just a passage.
+- Pick several chats or forum topics and review the forward before sending. Hide sender names or remove media captions. Removing captions also hides the sender.
 
-## Install 0.3.6
+## See more in the conversation
 
-Requires macOS 12 or later on Apple silicon. Choose **Update** when prompted or go to **Settings → General → Check for updates**.
+- Right-click a message to see readers and reactions in a submenu. Telegram controls which names and read times are available.
+- Translate a message, copy its link or report spam from the same menu when available.
+- Photo replies show a small thumbnail beside the sender and caption when available. Typing dots now animate in the chat list and header.
 
-If you tested the 0.3.6 preview, quit Hotline with **⌘Q**, open the new DMG and drag Hotline into Applications to replace the preview. The updater skips builds with the same version number.
+## Install 0.3.7
 
-[Full changelog from 0.3.5](https://github.com/rohanphw/hotline/compare/v0.3.5...v0.3.6)
+Requires macOS 12 or later on Apple silicon. Choose **Update** when prompted or go to **Settings → General → Check for updates**. For a manual install, quit Hotline with **⌘Q**, open **Hotline-0.3.7.dmg** and drag Hotline into Applications.
+
+[Full changelog from 0.3.6](https://github.com/rohanphw/hotline/compare/v0.3.6...v0.3.7)

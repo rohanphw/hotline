@@ -50,15 +50,17 @@ pub struct State {
     link_previews: bool,
     /// Bumped when the account changes, so late answers are dropped.
     account: u64,
+    /// Which signed-in slot these preferences belong to.
+    slot: u32,
 }
 
-fn prefs_path() -> PathBuf {
-    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join(crate::theme::APP_NAME).join("secret-chats.json")
+fn prefs_path(account_id: u32) -> PathBuf {
+    super::accounts::account_dir(account_id).join("secret-chats.json")
 }
 
 impl State {
-    pub fn new() -> Self {
-        let link_previews = std::fs::read(prefs_path()).map(|bytes| logic::parse_prefs(&bytes)).unwrap_or(false);
+    pub fn new(account_id: u32) -> Self {
+        let link_previews = std::fs::read(prefs_path(account_id)).map(|bytes| logic::parse_prefs(&bytes)).unwrap_or(false);
         State {
             chats: HashMap::new(),
             by_chat: HashMap::new(),
@@ -71,6 +73,7 @@ impl State {
             deleting: None,
             link_previews,
             account: 0,
+            slot: account_id,
         }
     }
 
@@ -338,7 +341,7 @@ impl Hotline {
 
     pub(super) fn toggle_secret_link_previews(&mut self, cx: &mut Context<Self>) {
         self.secret.link_previews = !self.secret.link_previews;
-        let path = prefs_path();
+        let path = prefs_path(self.secret.slot);
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }

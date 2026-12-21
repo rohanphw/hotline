@@ -1102,3 +1102,174 @@ fn search_step_older_newer_and_single_match() {
     assert_eq!(search_step(0, 4, true, false), Some(0));
     assert_eq!(search_step(0, 4, false, false), Some(3));
 }
+
+/// A chat, or one forum topic in it.
+pub type ForwardDest = (i64, Option<i32>);
+
+/// `forwardMessages` flags. Removing the caption sends a copy, so the sender is hidden too.
+pub fn forward_copy_flags(hide_sender: bool, remove_caption: bool) -> (bool, bool) {
+    (hide_sender || remove_caption, remove_caption)
+}
+
+pub fn sorted_forward_ids(mut ids: Vec<i64>) -> Vec<i64> {
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+pub fn toggle_dest(dests: &mut Vec<ForwardDest>, dest: ForwardDest) {
+    match dests.iter().position(|d| *d == dest) {
+        Some(ix) => {
+            dests.remove(ix);
+        }
+        None => dests.push(dest),
+    }
+}
+
+/// One message as it will be described in the review. `label` is the text or the media kind.
+pub struct ForwardItem {
+    pub sender: String,
+    pub label: String,
+    pub caption: String,
+}
+
+/// Sender is included only while the forward keeps it. A removed caption is not shown; the media label stays.
+pub fn forward_line(item: &ForwardItem, hide_sender: bool, remove_caption: bool) -> String {
+    let hide = hide_sender || remove_caption;
+    let caption = if remove_caption { "" } else { item.caption.as_str() };
+    let mut line = String::new();
+    if !hide && !item.sender.is_empty() {
+        line.push_str(&item.sender);
+        line.push(':');
+        line.push(' ');
+    }
+    line.push_str(&item.label);
+    if !caption.is_empty() {
+        if !item.label.is_empty() {
+            line.push_str(", ");
+        }
+        line.push_str(caption);
+    }
+    line
+}
+
+pub fn remember_accepted(accepted: &mut Vec<(ForwardDest, Vec<i64>)>, dest: ForwardDest, ids: &[i64]) {
+    if ids.is_empty() {
+        return;
+    }
+    if let Some((_, have)) = accepted.iter_mut().find(|(have_dest, _)| *have_dest == dest) {
+        for id in ids {
+            if !have.contains(id) {
+                have.push(*id);
+            }
+        }
+    } else {
+        accepted.push((dest, ids.to_vec()));
+    }
+}
+
+/// Destinations that still have source ids Telegram has not accepted, in pick order.
+pub fn pending_forward(dests: &[ForwardDest], ids: &[i64], accepted: &[(ForwardDest, Vec<i64>)]) -> Vec<(ForwardDest, Vec<i64>)> {
+    dests
+        .iter()
+        .filter_map(|dest| {
+            let done = accepted.iter().find(|(have, _)| have == dest).map(|(_, done)| done.as_slice()).unwrap_or(&[]);
+            let left: Vec<i64> = ids.iter().copied().filter(|id| !done.contains(id)).collect();
+            (!left.is_empty()).then_some((*dest, left))
+        })
+        .collect()
+}
+
+/// TDLib's `messages.messages` lines up with `requested`; a null entry was not forwarded.
+/// The demo returns only the copies it created and never inserts nulls, so a shorter list
+/// cannot be paired with ids and is not treated as success.
+pub fn classify_forward(requested: &[i64], response: &Value) -> Option<(Vec<i64>, Vec<i64>)> {
+    let rows = response["messages"].as_array()?;
+    if rows.len() != requested.len() {
+        return None;
+    }
+    let mut accepted = Vec::new();
+    let mut failed = Vec::new();
+    for (id, row) in requested.iter().zip(rows) {
+        if row.is_object() {
+            accepted.push(*id);
+        } else {
+            failed.push(*id);
+        }
+    }
+    Some((accepted, failed))
+}
+
+pub fn forward_request(chat_id: i64, topic: Option<i32>, from_chat_id: i64, message_ids: &[i64], hide_sender: bool, remove_caption: bool) -> Value {
+    let (send_copy, remove_caption) = forward_copy_flags(hide_sender, remove_caption);
+    let mut request = json!({
+        "@type": "forwardMessages",
+        "chat_id": chat_id,
+        "from_chat_id": from_chat_id,
+        "message_ids": message_ids,
+        "send_copy": send_copy,
+        "remove_caption": remove_caption,
+    });
+    if let Some(topic) = topic {
+        request["topic_id"] = thread_topic(0, topic);
+    }
+    request
+}
+
+#[test]
+fn forward_hides_the_sender_when_the_caption_is_removed() {
+    assert_eq!(forward_copy_flags(false, false), (false, false));
+    assert_eq!(forward_copy_flags(true, false), (true, false));
+    assert_eq!(forward_copy_flags(false, true), (true, true));
+    assert_eq!(forward_copy_flags(true, true), (true, true));
+}
+
+#[test]
+fn forward_ids_are_sorted_and_retries_skip_sent_destinations() {
+    assert_eq!(sorted_forward_ids(vec![30, 10, 30, 20]), vec![10, 20, 30]);
+    let mut dests = Vec::new();
+    toggle_dest(&mut dests, (2, None));
+    toggle_dest(&mut dests, (9, Some(4)));
+    toggle_dest(&mut dests, (2, None));
+    toggle_dest(&mut dests, (2, None));
+    assert_eq!(dests, vec![(9, Some(4)), (2, None)]);
+    let mut accepted = Vec::new();
+    remember_accepted(&mut accepted, (9, Some(4)), &[10]);
+    remember_accepted(&mut accepted, (9, Some(4)), &[10, 20]);
+    assert_eq!(accepted, vec![((9, Some(4)), vec![10, 20])]);
+    assert_eq!(pending_forward(&dests, &[10, 20, 30], &accepted), vec![((9, Some(4)), vec![30]), ((2, None), vec![10, 20, 30])]);
+    let request = forward_request(2, None, 5, &[10, 20], false, true);
+    assert_eq!(request["send_copy"], true);
+    assert_eq!(request["remove_caption"], true);
+    assert!(request["topic_id"].is_null());
+    let topic = forward_request(9, Some(4), 5, &[10], true, false);
+    assert_eq!(topic["topic_id"], thread_topic(0, 4));
+    assert_eq!(topic["send_copy"], true);
+    assert_eq!(topic["message_ids"], json!([10]));
+}
+
+#[test]
+fn forward_preview_follows_the_toggles() {
+    let photo = ForwardItem { sender: "Ada".into(), label: "Photo".into(), caption: "sunset".into() };
+    assert_eq!(forward_line(&photo, false, false), "Ada: Photo, sunset");
+    assert_eq!(forward_line(&photo, true, false), "Photo, sunset");
+    assert_eq!(forward_line(&photo, false, true), "Photo");
+    let text = ForwardItem { sender: "Ada".into(), label: "hello".into(), caption: String::new() };
+    assert_eq!(forward_line(&text, false, true), "hello");
+    assert_eq!(forward_line(&text, false, false), "Ada: hello");
+}
+
+#[test]
+fn forward_result_keeps_only_aligned_messages() {
+    let requested = [10, 20, 30];
+    let partial = json!({"@type": "messages", "total_count": 3, "messages": [
+        {"@type": "message", "id": 1}, null, {"@type": "message", "id": 3},
+    ]});
+    assert_eq!(classify_forward(&requested, &partial), Some((vec![10, 30], vec![20])));
+    let demo_ok = json!({"@type": "messages", "total_count": 1, "messages": [{"@type": "message", "id": 9}]});
+    assert_eq!(classify_forward(&[10], &demo_ok), Some((vec![10], vec![])));
+    // Demo omits failures instead of leaving a null hole, so the ids cannot be retried safely.
+    let demo_short = json!({"@type": "messages", "total_count": 1, "messages": [{"@type": "message", "id": 9}]});
+    assert_eq!(classify_forward(&requested, &demo_short), None);
+    assert_eq!(classify_forward(&requested, &json!({"@type": "messages"})), None);
+}

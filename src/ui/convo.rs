@@ -4,9 +4,9 @@
 
 pub(crate) mod logic;
 mod find;
-mod overlay;
+pub(super) mod overlay;
 
-use std::{collections::HashMap, ops::Range, time::Duration};
+use std::{collections::HashMap, ops::Range, sync::Arc, time::Duration};
 
 use crate::theme::px;
 use gpui::{AnyWindowHandle, App, AppContext, Context, Entity, Focusable, ListOffset, ScrollHandle, SharedString, Subscription, Window};
@@ -97,8 +97,22 @@ pub(super) struct Forward {
     selected: usize,
     scroll: ScrollHandle,
     seq: u64,
+    /// Bumped when the dialog is replaced or the account changes.
+    generation: u64,
     sending: bool,
     error: Option<SharedString>,
+    /// Chats and forum topics chosen, in pick order.
+    pub(super) dests: Vec<logic::ForwardDest>,
+    /// Source messages captured when the dialog opened, so a later chat does not change the preview.
+    pub(super) items: Vec<logic::ForwardItem>,
+    /// Source ids already accepted at each destination. A retry sends only the rest.
+    accepted: Vec<(logic::ForwardDest, Vec<i64>)>,
+    /// `send_copy` and `remove_caption` from the first send. Later tries keep them.
+    locked: Option<(bool, bool)>,
+    pub(super) hide_sender: bool,
+    pub(super) remove_caption: bool,
+    /// The chosen destinations, with the send options, before anything is sent.
+    pub(super) review: bool,
     /// A forum was picked: its topics are offered next.
     pub(super) forum: Option<i64>,
     /// The search text while topics are offered, lower case.
@@ -145,6 +159,14 @@ pub(super) struct Props {
     pub reply: bool,
     pub delete_self: bool,
     pub delete_all: bool,
+    /// The message has text Telegram can translate.
+    pub translate: bool,
+    /// `getMessageLink` is allowed for this message.
+    pub link: bool,
+    /// `reportChat` may be offered.
+    pub report: bool,
+    /// `reportSupergroupSpam` may be offered.
+    pub spam: bool,
 }
 
 /// Names picked from the member list for a text not sent yet, and that text.
@@ -201,6 +223,7 @@ pub struct State {
     mention_jump_busy: bool,
 
     pub(super) forward: Option<Forward>,
+    forward_gen: u64,
     forward_search: Entity<TextInput>,
     pub(super) invite: Option<Invite>,
     pub(super) delete: Option<DeleteDialog>,
@@ -257,9 +280,17 @@ impl State {
         let forward_search = cx.new(|cx| TextInput::new(cx, "Search chats"));
         let subscription = cx.subscribe_in(&forward_search, window, |this, _, event, window, cx| match event {
             InputEvent::Changed => this.forward_search_changed(cx),
-            InputEvent::Submit => this.forward_pick_selected(cx),
+            InputEvent::Submit => {
+                if this.convo.forward.as_ref().is_some_and(|f| f.review) {
+                    this.forward_confirm(cx);
+                } else {
+                    this.forward_pick_selected(cx);
+                }
+            }
             InputEvent::Escape => {
-                if this.convo.forward.as_ref().is_some_and(|f| f.forum.is_some()) {
+                if this.convo.forward.as_ref().is_some_and(|f| f.review) {
+                    this.forward_leave_review(cx);
+                } else if this.convo.forward.as_ref().is_some_and(|f| f.forum.is_some()) {
                     this.forward_back(cx);
                 } else {
                     this.close_forward(window, cx);
@@ -300,6 +331,7 @@ impl State {
             composer_sub: None,
             mention_jump_busy: false,
             forward: None,
+            forward_gen: 0,
             forward_search,
             invite: None,
             delete: None,
@@ -339,6 +371,7 @@ impl State {
         self.text_mentions.clear();
         self.mention_jump_busy = false;
         self.forward = None;
+        self.forward_gen += 1;
         self.invite = None;
         self.delete = None;
         self.props = None;
@@ -378,6 +411,9 @@ impl Hotline {
 
     /// Run `f` with the window, from somewhere that has none (a finished
     /// request, an update). Runs on the next turn of the event loop.
+    /// A switch or lock in between drops the window work so a hidden account
+    /// cannot focus or navigate the shared window. A queued jump is cleared
+    /// with it; other state belongs to the caller, ahead of this call.
     pub(super) fn in_window(
         &self,
         cx: &mut Context<Self>,
@@ -387,7 +423,14 @@ impl Hotline {
         cx.spawn(async move |this, cx| {
             handle
                 .update(cx, |_, window, cx| {
-                    this.update(cx, |this, cx| f(this, window, cx)).ok();
+                    this.update(cx, |this, cx| {
+                        if !account_in_front(this.account_active, this.app_lock.locked) {
+                            this.convo.pending_jump = None;
+                            return;
+                        }
+                        f(this, window, cx);
+                    })
+                    .ok();
                 })
                 .ok();
         })
@@ -453,7 +496,15 @@ impl Hotline {
             return true;
         }
         if self.convo.forward.is_some() {
-            self.in_window(cx, |this, window, cx| this.close_forward(window, cx));
+            // Clear the sheet now. Focusing the composer waits, and only if this
+            // account is still the one on screen.
+            self.convo.forward = None;
+            cx.notify();
+            self.in_window(cx, |this, window, cx| {
+                if this.store.open.is_some() {
+                    this.focus_composer(window, cx);
+                }
+            });
             return true;
         }
         // A list with no matches isn't on screen: nothing to close.
@@ -1714,7 +1765,7 @@ impl Hotline {
             let result = response.await;
             this.update(cx, |this, cx| {
                 this.convo.mention_jump_busy = false;
-                if this.app_lock.locked || this.convo.chat_id != chat_id {
+                if !account_in_front(this.account_active, this.app_lock.locked) || this.convo.chat_id != chat_id {
                     return;
                 }
                 let oldest = result
@@ -1963,6 +2014,9 @@ impl Hotline {
             handle
                 .update(cx, |_, window, cx| {
                     this.update(cx, |this, cx| {
+                        if !account_in_front(this.account_active, this.app_lock.locked) {
+                            return;
+                        }
                         if this.store.chats.contains_key(&chat_id) {
                             f(this, window, cx);
                         } else {
@@ -2175,6 +2229,13 @@ impl Hotline {
         });
         let private = chat.is_some_and(|c| c.user_id().is_some());
         let basic = chat.is_some_and(|c| matches!(c.kind, ChatKind::BasicGroup { .. }));
+        let tools = super::message_tools::fallback_tools(super::message_tools::ToolChat {
+            secret: chat.is_some_and(|c| matches!(c.kind, ChatKind::Secret { .. })),
+            protected: chat.is_some_and(|c| c.protected),
+            sent,
+            service: message.is_service(),
+            has_text: !message.copy_text().is_empty(),
+        });
         Props {
             edit: sent && message.outgoing && message.can_edit_text() && !chat.is_some_and(|c| c.is_channel()),
             pin: sent && !message.is_service() && chat.is_some_and(|c| self.can_pin_here(c)),
@@ -2183,6 +2244,10 @@ impl Hotline {
             reply: sent && !message.is_service(),
             delete_self: private || basic,
             delete_all: message.outgoing || private || admin,
+            translate: tools.translate,
+            link: false,
+            report: false,
+            spam: false,
         }
     }
 
@@ -2199,6 +2264,16 @@ impl Hotline {
     /// Telegram's answer to `getMessageProperties`, as what a message allows.
     pub(super) fn props_from(&self, found: &Value, message: &Message) -> Props {
         let flag = |name: &str| found[name].as_bool().unwrap_or(false);
+        let chat = self.store.chats.get(&message.chat_id);
+        let tools = super::message_tools::answered_tools(super::message_tools::ToolAnswer {
+            secret: chat.is_some_and(|c| matches!(c.kind, ChatKind::Secret { .. })),
+            protected: chat.is_some_and(|c| c.protected),
+            service: message.is_service(),
+            has_text: !message.copy_text().is_empty(),
+            can_get_link: flag("can_get_link"),
+            can_report: flag("can_report_chat"),
+            can_spam: flag("can_report_supergroup_spam"),
+        });
         Props {
             edit: flag("can_be_edited") && message.can_edit_text(),
             pin: flag("can_be_pinned") && self.pins_here(),
@@ -2207,6 +2282,10 @@ impl Hotline {
             reply: flag("can_be_replied"),
             delete_self: flag("can_be_deleted_only_for_self"),
             delete_all: flag("can_be_deleted_for_all_users"),
+            translate: tools.translate,
+            link: tools.link,
+            report: tools.report,
+            spam: tools.spam,
         }
     }
 
@@ -2322,26 +2401,70 @@ impl Hotline {
 
     // -- forwarding ---------------------------------------------------------
 
+    fn forward_same_source(&self, from_chat: i64) -> bool {
+        self.store.open.as_ref().is_some_and(|open| open.chat_id == from_chat)
+    }
+
+    fn forward_item(store: &crate::store::Store, message: &Message) -> logic::ForwardItem {
+        use crate::store::Content;
+        let (label, caption) = match &message.content {
+            Content::Photo { caption, .. } => ("Photo".into(), caption.text.to_string()),
+            Content::Video { gif: true, caption, .. } => ("GIF".into(), caption.text.to_string()),
+            Content::Video { caption, .. } => ("Video".into(), caption.text.to_string()),
+            Content::Document { name, caption, .. } => (name.to_string(), caption.text.to_string()),
+            Content::Audio { title, caption, .. } => (title.to_string(), caption.text.to_string()),
+            Content::Voice { caption, .. } => ("Voice message".into(), caption.text.to_string()),
+            other => (preview_text(other).to_string(), String::new()),
+        };
+        logic::ForwardItem { sender: store.sender_name(message.sender).to_string(), label, caption }
+    }
+
     /// Context menu "Forward": pick where the message should go.
     pub(super) fn start_forward(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_forward_many(vec![message_id], window, cx);
+    }
+
+    /// Selection "Forward": the same dialog, for every message that may leave this chat.
+    pub(super) fn start_forward_many(&mut self, ids: Vec<i64>, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
-        let Some(message) = self.store.find_message(message_id) else { return };
-        let from_chat = message.chat_id;
+        let mut ids = logic::sorted_forward_ids(ids);
+        let Some(from_chat) = ids.iter().find_map(|id| {
+            let message = self.store.find_message(*id)?;
+            self.message_props(&message).forward.then_some(message.chat_id)
+        }) else {
+            return;
+        };
+        ids.retain(|id| {
+            self.store.find_message(*id).is_some_and(|m| m.chat_id == from_chat && self.message_props(&m).forward)
+        });
+        if ids.is_empty() {
+            return;
+        }
         let me = self.store.me;
         let recent: Vec<i64> = self.store.chat_list(ListKey::Main).iter().copied().take(80).collect();
         let mut base = vec![me];
         base.extend(recent.into_iter().filter(|id| *id != me));
         base.retain(|id| *id == me || self.store.chats.get(id).is_some_and(|c| self.can_write(c)));
+        self.convo.forward_gen += 1;
+        let items = ids.iter().filter_map(|id| self.store.find_message(*id).map(|m| Self::forward_item(&self.store, m))).collect();
         self.convo.forward = Some(Forward {
             from_chat,
-            ids: vec![message_id],
+            ids,
             base,
             results: None,
             selected: 0,
             scroll: ScrollHandle::new(),
             seq: 0,
+            generation: self.convo.forward_gen,
             sending: false,
             error: None,
+            dests: Vec::new(),
+            items,
+            accepted: Vec::new(),
+            locked: None,
+            hide_sender: false,
+            remove_caption: false,
+            review: false,
             forum: None,
             topic_query: String::new(),
         });
@@ -2364,7 +2487,7 @@ impl Hotline {
 
     fn forward_search_changed(&mut self, cx: &mut Context<Self>) {
         let query = self.convo.forward_search.read(cx).text().trim().to_string();
-        let Some(forward) = self.convo.forward.as_mut() else { return };
+        let Some(forward) = self.convo.forward.as_mut().filter(|f| !f.review && !f.sending) else { return };
         forward.seq += 1;
         forward.selected = 0;
         forward.scroll.scroll_to_item(0);
@@ -2376,6 +2499,7 @@ impl Hotline {
             return;
         }
         let seq = forward.seq;
+        let generation = forward.generation;
         if query.is_empty() {
             forward.results = None;
             cx.notify();
@@ -2397,7 +2521,7 @@ impl Hotline {
                         .filter_map(Value::as_i64)
                         .filter(|id| *id == me || this.store.chats.get(id).is_some_and(|c| this.can_write(c)))
                         .collect();
-                    let Some(forward) = this.convo.forward.as_mut().filter(|f| f.seq == seq) else { return };
+                    let Some(forward) = this.convo.forward.as_mut().filter(|f| f.seq == seq && f.generation == generation) else { return };
                     let results = forward.results.get_or_insert_with(Vec::new);
                     for id in ids {
                         if !results.contains(&id) {
@@ -2425,11 +2549,11 @@ impl Hotline {
     }
 
     fn forward_pick_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(forward) = self.convo.forward.as_ref() else { return };
+        let Some(forward) = self.convo.forward.as_ref().filter(|f| !f.sending && !f.review) else { return };
         let selected = forward.selected;
         if let Some(forum) = forward.forum {
             if let Some(topic) = self.forward_topics().and_then(|t| t.get(selected).copied()) {
-                self.forward_send(forum, Some(topic), cx);
+                self.forward_toggle_topic(forum, topic, cx);
             }
             return;
         }
@@ -2444,13 +2568,13 @@ impl Hotline {
         Some(self.topics_pick_view(forward.forum?, &forward.topic_query))
     }
 
-    /// A chat was picked; a forum asks for the topic next.
+    /// A chat was picked. A forum asks for topics; anything else is toggled.
     pub(super) fn forward_to(&mut self, chat_id: i64, cx: &mut Context<Self>) {
         if !self.is_forum(chat_id) {
-            self.forward_send(chat_id, None, cx);
+            self.forward_toggle((chat_id, None), cx);
             return;
         }
-        let Some(forward) = self.convo.forward.as_mut().filter(|f| !f.sending) else { return };
+        let Some(forward) = self.convo.forward.as_mut().filter(|f| !f.sending && !f.review) else { return };
         forward.forum = Some(chat_id);
         forward.topic_query.clear();
         forward.selected = 0;
@@ -2473,56 +2597,188 @@ impl Hotline {
         cx.notify();
     }
 
-    pub(super) fn forward_send(&mut self, chat_id: i64, topic: Option<i32>, cx: &mut Context<Self>) {
+    pub(super) fn forward_toggle_topic(&mut self, chat_id: i64, topic: i32, cx: &mut Context<Self>) {
+        self.forward_toggle((chat_id, Some(topic)), cx);
+    }
+
+    fn forward_toggle(&mut self, dest: logic::ForwardDest, cx: &mut Context<Self>) {
+        let Some(forward) = self.convo.forward.as_mut().filter(|f| !f.sending && !f.review) else { return };
+        logic::toggle_dest(&mut forward.dests, dest);
+        forward.error = None;
+        cx.notify();
+    }
+
+    pub(super) fn forward_open_review(&mut self, cx: &mut Context<Self>) {
+        let Some(forward) = self.convo.forward.as_mut().filter(|f| !f.sending && !f.dests.is_empty()) else { return };
+        forward.review = true;
+        forward.error = None;
+        cx.notify();
+    }
+
+    pub(super) fn forward_leave_review(&mut self, cx: &mut Context<Self>) {
         let Some(forward) = self.convo.forward.as_mut().filter(|f| !f.sending) else { return };
+        forward.review = false;
+        cx.notify();
+    }
+
+    pub(super) fn forward_toggle_hide(&mut self, cx: &mut Context<Self>) {
+        let Some(forward) = self.convo.forward.as_mut().filter(|f| !f.sending && !f.remove_caption) else { return };
+        forward.hide_sender = !forward.hide_sender;
+        cx.notify();
+    }
+
+    pub(super) fn forward_toggle_caption(&mut self, cx: &mut Context<Self>) {
+        let Some(forward) = self.convo.forward.as_mut().filter(|f| !f.sending) else { return };
+        forward.remove_caption = !forward.remove_caption;
+        if forward.remove_caption {
+            forward.hide_sender = true;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn forward_dest_chosen(&self, dest: logic::ForwardDest) -> bool {
+        self.convo.forward.as_ref().is_some_and(|f| f.dests.contains(&dest))
+    }
+
+    fn forward_place_name(&self, chat_id: i64, topic: Option<i32>) -> String {
+        let name = if chat_id == self.store.me {
+            "Saved Messages".to_string()
+        } else {
+            self.store.chats.get(&chat_id).map(|c| c.title.to_string()).unwrap_or_default()
+        };
+        match topic {
+            Some(topic) => format!("{} · {name}", self.topic_name(chat_id, topic)),
+            None => name,
+        }
+    }
+
+    /// Send to each destination still waiting. A late answer for another dialog or account is dropped.
+    pub(super) fn forward_confirm(&mut self, cx: &mut Context<Self>) {
+        let Some(forward) = self.convo.forward.as_mut().filter(|f| f.review && !f.sending) else { return };
+        if forward.locked.is_none() {
+            let (send_copy, remove_caption) = logic::forward_copy_flags(forward.hide_sender, forward.remove_caption);
+            forward.locked = Some((send_copy, remove_caption));
+        }
+        let (send_copy, remove_caption) = forward.locked.unwrap_or((false, false));
+        let pending = logic::pending_forward(&forward.dests, &forward.ids, &forward.accepted);
+        if pending.is_empty() {
+            return;
+        }
         forward.sending = true;
         forward.error = None;
-        let mut request = json!({
-            "@type": "forwardMessages", "chat_id": chat_id, "from_chat_id": forward.from_chat,
-            "message_ids": forward.ids, "send_copy": false, "remove_caption": false,
-        });
-        if let Some(topic) = topic {
-            request["topic_id"] = logic::thread_topic(0, topic);
-        }
-        let response = self.store.td.request(request);
+        let from = forward.from_chat;
+        let generation = forward.generation;
+        let account = self.account_id;
+        let td = Arc::clone(&self.store.td);
         cx.spawn(async move |this, cx| {
-            let result = response.await;
-            this.update(cx, |this, cx| {
-                match result {
-                    Ok(_) => {
-                        this.convo.forward = None;
-                        let here = this.store.open.as_ref().is_some_and(|o| {
-                            o.chat_id == chat_id && o.thread.as_ref().map(|t| t.topic) == topic
+            for (chat_id, topic, ids) in pending.into_iter().map(|(dest, ids)| (dest.0, dest.1, ids)) {
+                let mut request = logic::forward_request(chat_id, topic, from, &ids, false, false);
+                request["send_copy"] = json!(send_copy);
+                request["remove_caption"] = json!(remove_caption);
+                let response = match this.update(cx, |this, cx| {
+                    if this.account_id != account || !Arc::ptr_eq(&td, &this.store.td) {
+                        return None;
+                    }
+                    let same_source = this.forward_same_source(from);
+                    let Some(forward) = this.convo.forward.as_mut() else { return None };
+                    if forward.generation != generation || forward.from_chat != from {
+                        return None;
+                    }
+                    if !same_source {
+                        forward.sending = false;
+                        forward.error = Some("Switch back to the original chat before forwarding".into());
+                        cx.notify();
+                        return None;
+                    }
+                    Some(this.store.td.request(request))
+                }) {
+                    Ok(Some(response)) => response,
+                    _ => return,
+                };
+                match response.await {
+                    Ok(value) => {
+                        let keep = this.update(cx, |this, cx| {
+                            if this.account_id != account || !Arc::ptr_eq(&td, &this.store.td) {
+                                return false;
+                            }
+                            let Some(forward) = this.convo.forward.as_mut().filter(|f| f.generation == generation && f.from_chat == from) else {
+                                return false;
+                            };
+                            match logic::classify_forward(&ids, &value) {
+                                Some((accepted, failed)) => {
+                                    logic::remember_accepted(&mut forward.accepted, (chat_id, topic), &accepted);
+                                    if !failed.is_empty() {
+                                        forward.sending = false;
+                                        forward.error = Some("Some messages were not forwarded".into());
+                                        cx.notify();
+                                        return false;
+                                    }
+                                }
+                                None => {
+                                    // Copies with no null holes cannot be paired, so they are not sent again.
+                                    logic::remember_accepted(&mut forward.accepted, (chat_id, topic), &ids);
+                                    forward.sending = false;
+                                    forward.error = Some("Some messages could not be matched and were not sent again".into());
+                                    cx.notify();
+                                    return false;
+                                }
+                            }
+                            cx.notify();
+                            true
                         });
-                        let mut name: SharedString = if chat_id == this.store.me {
-                            "Saved Messages".into()
-                        } else {
-                            this.store.chats.get(&chat_id).map(|c| c.title.clone()).unwrap_or_default()
-                        };
-                        if let Some(topic) = topic {
-                            name = format!("{} · {name}", this.topic_name(chat_id, topic)).into();
+                        if !matches!(keep, Ok(true)) {
+                            return;
                         }
+                    }
+                    Err(error) => {
+                        let _ = this.update(cx, |this, cx| {
+                            if this.account_id != account || !Arc::ptr_eq(&td, &this.store.td) {
+                                return;
+                            }
+                            let Some(forward) = this.convo.forward.as_mut().filter(|f| f.generation == generation && f.from_chat == from) else {
+                                return;
+                            };
+                            forward.sending = false;
+                            forward.error = Some(error.to_string().into());
+                            cx.notify();
+                        });
+                        return;
+                    }
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.account_id != account || !Arc::ptr_eq(&td, &this.store.td) {
+                    return;
+                }
+                let dests = {
+                    let Some(forward) = this.convo.forward.as_ref().filter(|f| f.generation == generation && f.from_chat == from) else {
+                        return;
+                    };
+                    if !logic::pending_forward(&forward.dests, &forward.ids, &forward.accepted).is_empty() {
+                        return;
+                    }
+                    forward.dests.clone()
+                };
+                this.convo.forward = None;
+                if account_in_front(this.account_active, this.app_lock.locked) {
+                        let here = dests.len() == 1
+                            && this.store.open.as_ref().is_some_and(|o| o.chat_id == dests[0].0 && o.thread.as_ref().map(|t| t.topic) == dests[0].1);
                         if here {
                             this.jump_to_latest(cx);
-                        } else {
-                            this.show_notice_with_chat(format!("Forwarded to {name}"), chat_id, cx);
+                        } else if dests.len() == 1 {
+                            let (chat_id, topic) = dests[0];
+                            this.show_notice_with_chat(format!("Forwarded to {}", this.forward_place_name(chat_id, topic)), chat_id, cx);
+                        } else if let Some(&(chat_id, _)) = dests.first() {
+                            this.show_notice_with_chat(format!("Forwarded to {} chats", dests.len()), chat_id, cx);
                         }
                         this.in_window(cx, |this, window, cx| {
                             if this.store.open.is_some() {
                                 this.focus_composer(window, cx);
                             }
                         });
-                    }
-                    Err(error) => {
-                        if let Some(forward) = this.convo.forward.as_mut() {
-                            forward.sending = false;
-                            forward.error = Some(error.to_string().into());
-                        }
-                    }
                 }
                 cx.notify();
-            })
-            .ok();
+            });
         })
         .detach();
         cx.notify();
@@ -2610,7 +2866,7 @@ impl Hotline {
                     }
                     if this.at_bottom != at_bottom {
                         this.at_bottom = at_bottom;
-                        if at_bottom && !this.app_lock.locked {
+                        if at_bottom && account_in_front(this.account_active, this.app_lock.locked) {
                             this.store.mark_open_chat_read();
                         }
                         cx.notify();
@@ -2684,7 +2940,7 @@ impl Hotline {
                 if !open.reached_top && open.messages.len() < 40 {
                     this.convo_load_history(cx);
                 }
-                if !this.app_lock.locked && this.at_bottom && super::window_is_active(cx) {
+                if account_in_front(this.account_active, this.app_lock.locked) && this.at_bottom && super::window_is_active(cx) {
                     this.store.mark_open_chat_read();
                 }
                 cx.notify();
@@ -2694,6 +2950,13 @@ impl Hotline {
         .detach();
         true
     }
+}
+
+/// The account on screen, and only while unlocked, may mark messages read
+/// or move focus. A hidden slot keeps its own chats but must not touch the
+/// shared window or send read receipts for them.
+fn account_in_front(account_active: bool, locked: bool) -> bool {
+    account_active && !locked
 }
 
 /// Handler for clicks on links inside message text.
@@ -2718,5 +2981,18 @@ fn join_error(message: &str) -> String {
             "You can't join this chat.".into()
         }
         other => crate::td::humanize_error(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::account_in_front;
+
+    #[test]
+    fn hidden_or_locked_account_does_not_mark_read_or_take_the_window() {
+        assert!(account_in_front(true, false));
+        assert!(!account_in_front(false, false));
+        assert!(!account_in_front(true, true));
+        assert!(!account_in_front(false, true));
     }
 }

@@ -143,6 +143,13 @@ fn recording_destination(store: &crate::store::Store, chat_id: i64, thread: Opti
 }
 
 #[test]
+fn demo_recordings_keep_the_legacy_folder_and_split_other_slots() {
+    assert!(demo_recordings_dir(0).ends_with("hotline-demo-recordings"));
+    assert!(demo_recordings_dir(3).ends_with("hotline-demo-recordings-3"));
+    assert_ne!(demo_recordings_dir(0), demo_recordings_dir(3));
+}
+
+#[test]
 fn recording_completion_requires_the_same_chat_and_topic() {
     let mut store = crate::store::Store::new(crate::td::Td::start_demo().0);
     store.auth = Auth::Ready;
@@ -154,15 +161,25 @@ fn recording_completion_requires_the_same_chat_and_topic() {
     assert!(!recording_destination(&store, -100, Some((7, 7))));
 }
 
+fn demo_recordings_dir(account_id: u32) -> PathBuf {
+    let name = if account_id == 0 {
+        "hotline-demo-recordings".to_string()
+    } else {
+        format!("hotline-demo-recordings-{account_id}")
+    };
+    std::env::temp_dir().join(name)
+}
+
+pub(super) fn recordings_directory(demo: bool, account_id: u32) -> PathBuf {
+    if demo { demo_recordings_dir(account_id) } else { super::accounts::account_dir(account_id).join("recordings") }
+}
+
 impl State {
     pub fn new(demo: bool, window: &mut Window, cx: &mut Context<Hotline>) -> Self {
         // The demo keeps nothing: its recordings live in the temporary
-        // folder and are cleared at every start.
-        let directory = if demo {
-            std::env::temp_dir().join("hotline-demo-recordings")
-        } else {
-            super::data_dir().join("recordings")
-        };
+        // folder and are cleared at every start. Slot 0 until the account
+        // is known; later starts retarget `recordings_directory`.
+        let directory = recordings_directory(demo, 0);
         let grace_days = if demo { 0 } else { 7 };
         {
             let directory = directory.clone();
@@ -242,7 +259,15 @@ impl Hotline {
 
     /// Every update passes through here: permissions, privacy, and voice
     /// or video messages that Telegram refused after all.
+    fn scope_recordings(&mut self) {
+        let directory = recordings_directory(self.demo, self.account_id);
+        if self.recorder.directory != directory {
+            self.recorder.directory = directory;
+        }
+    }
+
     pub(super) fn recorder_update(&mut self, update: &Value, cx: &mut Context<Self>) {
+        self.scope_recordings();
         self.recorder.rules.apply(update);
         if update["@type"] == "updateMessageSendFailed" {
             let mode = match update["message"]["content"]["@type"].as_str() {
@@ -499,6 +524,7 @@ impl Hotline {
     }
 
     fn recorder_start(&mut self, mode: Mode, chat_id: i64, thread: Option<(i64, i32)>, cx: &mut Context<Self>) {
+        self.scope_recordings();
         let extension = if mode == Mode::Video { "mp4" } else { "ogg" };
         let path = match capture::new_path(&self.recorder.directory, extension) {
             Ok(path) => path,

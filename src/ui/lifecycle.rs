@@ -11,14 +11,14 @@ use std::cell::Cell;
 
 use gpui::{Action, AnyWindowHandle, App, Window, WindowHandle, actions};
 
-use super::Hotline;
+use super::accounts::Accounts;
 
 actions!(hotline, [CloseWindow, ShowWindow]);
 
 thread_local! {
     static CLOSED: Cell<bool> = const { Cell::new(false) };
     /// The main window, once open.
-    static MAIN: Cell<Option<WindowHandle<Hotline>>> = const { Cell::new(None) };
+    static MAIN: Cell<Option<WindowHandle<Accounts>>> = const { Cell::new(None) };
 }
 
 /// A standalone executable (including cargo run) has no bundle icon.
@@ -45,7 +45,7 @@ pub fn reopen(cx: &mut App) {
 
 /// Wire the window's close button, the Dock icon and the window actions to
 /// hiding and showing `window`.
-pub fn install(window: WindowHandle<Hotline>, cx: &mut App) {
+pub fn install(window: WindowHandle<Accounts>, cx: &mut App) {
     MAIN.set(Some(window));
     // The red button: hide instead of close.
     window
@@ -69,12 +69,12 @@ pub fn install(window: WindowHandle<Hotline>, cx: &mut App) {
     });
     // With no key window AppKit routes menu commands to the application.
     // Dispatch directly into the restored window so activation needn't finish first.
-    fn route<A: Action>(window: WindowHandle<Hotline>, cx: &mut App) {
+    fn route<A: Action>(window: WindowHandle<Accounts>, cx: &mut App) {
         cx.on_action(move |action: &A, cx| {
             if cx.active_window().is_none() {
                 show(window, cx);
                 window.update(cx, |view, window, cx| {
-                    if !view.app_lock.locked { window.dispatch_action(action.boxed_clone(), cx); }
+                    if !view.session_locked(cx) { window.dispatch_action(action.boxed_clone(), cx); }
                 }).ok();
             }
         });
@@ -107,7 +107,7 @@ pub fn install(window: WindowHandle<Hotline>, cx: &mut App) {
 }
 
 /// Bring the window back (if hidden) and to the front.
-pub fn show(window: WindowHandle<Hotline>, cx: &mut App) {
+pub fn show(window: WindowHandle<Accounts>, cx: &mut App) {
     CLOSED.set(false);
     cx.activate(true);
     window.update(cx, |_, window, _| window.activate_window()).ok();
@@ -120,7 +120,7 @@ pub(super) fn incoming_call(cx: &mut App) {
 }
 
 fn hide(window: &mut Window, cx: &mut App) {
-    if let Some(Some(view)) = window.root::<Hotline>() {
+    if let Some(Some(view)) = window.root::<Accounts>() {
         view.update(cx, |view, cx| view.lock_on_hide(cx));
     }
     CLOSED.set(true);

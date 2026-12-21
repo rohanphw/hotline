@@ -329,6 +329,12 @@ impl Hotline {
             }
         };
 
+        if offer_account_return(!self.other_accounts(cx).is_empty(), self.switch_blocked()) {
+            card = card.child(link("return-accounts", "Back to your other account").on_click(cx.listener(|this, _, _, cx| {
+                this.request_return(cx);
+            })));
+        }
+
         if let Some(error) = &self.auth_error {
             card = card.child(
                 div()
@@ -474,4 +480,28 @@ fn qr_code(link: &str) -> AnyElement {
             .size_full(),
         )
         .into_any_element()
+}
+
+/// Switch and add stay quiet while a recording or call owns this session.
+pub(in crate::ui) fn account_switch_enabled(blocked: bool) -> bool {
+    !blocked
+}
+
+/// Login offers a way back only when another slot exists and this one can leave.
+pub(in crate::ui) fn offer_account_return(other_slots: bool, blocked: bool) -> bool {
+    other_slots && !blocked
+}
+
+#[cfg(test)]
+mod account_switch_tests {
+    use super::{account_switch_enabled, offer_account_return};
+
+    #[test]
+    fn recording_or_call_blocks_account_changes() {
+        assert!(account_switch_enabled(false));
+        assert!(!account_switch_enabled(true));
+        assert!(offer_account_return(true, false));
+        assert!(!offer_account_return(true, true));
+        assert!(!offer_account_return(false, false));
+    }
 }

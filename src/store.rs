@@ -39,6 +39,11 @@ fn present(v: &Value) -> bool {
     v.is_object()
 }
 
+/// A message waiting to be sent (`message.scheduling_state` is an object).
+fn scheduled(v: &Value) -> bool {
+    present(&v["scheduling_state"])
+}
+
 // ---------------------------------------------------------------------------
 // Model
 // ---------------------------------------------------------------------------
@@ -643,9 +648,16 @@ pub enum Content {
 pub struct Reply {
     pub message_id: i64,
     pub same_chat: bool,
-    /// Quote text, when TDLib includes it inline.
+    /// Quote text, when TDLib includes it inline. Takes precedence over the caption.
     pub quote: SharedString,
     pub origin: SharedString,
+    /// Small thumbnail from `reply_to.content` when the original is not loaded.
+    /// Absent for spoilers, secret items and types with nothing to crop.
+    pub thumb: Option<SidebarMedia>,
+    /// Caption, or the type label when there is no caption, for `thumb`.
+    pub summary: SharedString,
+    /// `preview_text` of `reply_to.content`, used when the thumbnail is not shown.
+    pub fallback: SharedString,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -727,6 +739,8 @@ pub struct Message {
     pub big_emoji: Option<Animated>,
     /// The caption sits above the media rather than below it.
     pub caption_above: bool,
+    /// Sidebar-sized thumbnail. None for spoilers, secret items and plain text.
+    pub thumb: Option<SidebarMedia>,
 }
 
 impl Message {
@@ -1459,6 +1473,17 @@ impl Store {
         open.index_of(message_id).map(|ix| &open.messages[ix])
     }
 
+    /// A message in this chat only: the open window, else the chat's last message.
+    /// The same id in another chat is never returned.
+    pub fn cached_in_chat(&self, chat_id: i64, message_id: i64) -> Option<&Message> {
+        let loaded = self.open.as_ref().filter(|open| open.chat_id == chat_id).and_then(|open| {
+            open.index_of(message_id).map(|ix| &open.messages[ix]).filter(|message| message.chat_id == chat_id)
+        });
+        loaded.or_else(|| {
+            self.chats.get(&chat_id).and_then(|chat| chat.last.as_ref()).filter(|message| message.id == message_id && message.chat_id == chat_id)
+        })
+    }
+
     // -- polls -------------------------------------------------------------
 
     /// Options ticked in a multiple-choice poll, waiting to be submitted.
@@ -1570,10 +1595,7 @@ impl Store {
     /// Replace the loaded messages of the open chat with a page of history
     /// from somewhere else in it (a jump to an old message).
     pub fn replace_window(&mut self, chat_id: i64, page: &Value) {
-        let mut parsed: Vec<Message> = page["messages"]
-            .as_array()
-            .map(|a| a.iter().filter(|m| present(m)).map(|m| self.parse_message(m)).collect())
-            .unwrap_or_default();
+        let mut parsed = self.history_messages(&page["messages"]);
         parsed.sort_by_key(|m| m.id);
         parsed.dedup_by_key(|m| m.id);
         let newest = self.chats.get(&chat_id).and_then(|c| c.last.as_ref()).map(|m| m.id);
@@ -1612,10 +1634,7 @@ impl Store {
 
     /// Put the post that starts a comment thread at its head and remember it.
     pub fn set_thread_root(&mut self, chat_id: i64, info: &Value) {
-        let root: Vec<Message> = info["messages"]
-            .as_array()
-            .map(|a| a.iter().filter(|m| present(m)).map(|m| self.parse_message(m)).collect())
-            .unwrap_or_default();
+        let root = self.history_messages(&info["messages"]);
         let Some(open) = self.open.as_mut().filter(|o| o.chat_id == chat_id) else { return };
         if let Some(thread) = open.thread.as_mut() {
             thread.root = root;
@@ -1673,10 +1692,7 @@ impl Store {
 
     /// Merge messages into the open chat regardless of how they were asked for.
     pub fn merge_page(&mut self, chat_id: i64, page: &Value) -> usize {
-        let parsed: Vec<Message> = page["messages"]
-            .as_array()
-            .map(|a| a.iter().filter(|m| present(m)).map(|m| self.parse_message(m)).collect())
-            .unwrap_or_default();
+        let parsed = self.history_messages(&page["messages"]);
         let Some(open) = self.open.as_mut().filter(|o| o.chat_id == chat_id) else {
             return 0;
         };
@@ -1873,9 +1889,12 @@ impl Store {
             }
             "updateChatLastMessage" => {
                 let chat_id = int(&update["chat_id"]);
-                let last = present(&update["last_message"])
-                    .then(|| self.parse_message(&update["last_message"]));
-                self.set_last_message(chat_id, last, &update["last_message"]["content"]);
+                let raw = &update["last_message"];
+                // A scheduled message is not the chat's last visible message.
+                if !scheduled(raw) {
+                    let last = present(raw).then(|| self.parse_message(raw));
+                    self.set_last_message(chat_id, last, &raw["content"]);
+                }
                 self.set_positions(chat_id, &update["positions"]);
             }
             "updateChatPosition" => {
@@ -1985,15 +2004,19 @@ impl Store {
                 changes.repaint = self.note_file(&update["file"]);
             }
             "updateNewMessage" => {
-                let message = self.parse_message(&update["message"]);
-                self.maybe_notify(&message, changes);
-                self.clear_typing(message.chat_id, message.sender);
-                if let Some(open) = self.open.as_mut().filter(|o| o.accepts(&message)) {
-                    insert_message(open, message);
+                if !scheduled(&update["message"]) {
+                    let message = self.parse_message(&update["message"]);
+                    self.maybe_notify(&message, changes);
+                    self.clear_typing(message.chat_id, message.sender);
+                    if let Some(open) = self.open.as_mut().filter(|o| o.accepts(&message)) {
+                        insert_message(open, message);
+                    }
                 }
             }
             "updateMessageSendSucceeded" | "updateMessageSendFailed" => {
-                let message = self.parse_message(&update["message"]);
+                let raw = &update["message"];
+                let still_scheduled = scheduled(raw);
+                let message = self.parse_message(raw);
                 let old_id = int(&update["old_message_id"]);
                 if old_id != message.id {
                     self.inline_keyboards.remove(&(message.chat_id, old_id));
@@ -2001,7 +2024,10 @@ impl Store {
                 if let Some(open) = self.open.as_mut().filter(|o| o.chat_id == message.chat_id) {
                     let had_old = open.index_of(old_id).is_some();
                     remove_message(open, old_id);
-                    if had_old || open.accepts(&message) {
+                    // Sending a scheduled message drops `scheduling_state` and
+                    // only then joins normal history. A failed or still-scheduled
+                    // copy stays out, including any id that was already loaded.
+                    if !still_scheduled && (had_old || open.accepts(&message)) {
                         insert_message(open, message);
                     }
                 }
@@ -2011,10 +2037,12 @@ impl Store {
                 let content = self.parse_content(&update["new_content"]);
                 let preview = self.parse_preview(&update["new_content"]);
                 let caption_above = boolean(&update["new_content"]["show_caption_above_media"]);
+                let thumb = self.sidebar_media(&update["new_content"], &content);
                 self.with_open_message(update, |message| {
                     message.content = content;
                     message.preview = preview;
                     message.caption_above = caption_above;
+                    message.thumb = thumb;
                 });
                 // Ticks don't outlive the chance to submit them (the poll
                 // closed, or was answered from another device).
@@ -2433,11 +2461,24 @@ impl Store {
             }
         }
         self.chats.insert(id, chat);
-        if present(&v["last_message"]) {
+        if present(&v["last_message"]) && !scheduled(&v["last_message"]) {
             let last = self.parse_message(&v["last_message"]);
             self.set_last_message(id, Some(last), &v["last_message"]["content"]);
         }
         self.set_positions(id, &v["positions"]);
+    }
+
+    /// History pages never include messages that are still scheduled.
+    fn history_messages(&mut self, messages: &Value) -> Vec<Message> {
+        messages
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter(|m| present(m) && !scheduled(m))
+                    .map(|m| self.parse_message(m))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn sidebar_media(&mut self, raw: &Value, content: &Content) -> Option<SidebarMedia> {
@@ -2618,18 +2659,23 @@ impl Store {
         self.want_custom_emoji(&reactions);
         let reply = (st(&v["reply_to"]["@type"]) == "messageReplyToMessage").then(|| {
             let r = &v["reply_to"];
+            let quote = if present(&r["quote"]) { one_line(st(&r["quote"]["text"]["text"])) } else { SharedString::default() };
+            let (thumb, summary, fallback) = if present(&r["content"]) {
+                let content = self.parse_content(&r["content"]);
+                let thumb = self.sidebar_media(&r["content"], &content);
+                let summary = if quote.is_empty() { reply_snippet(&content, thumb.is_some()) } else { SharedString::default() };
+                (thumb, summary, preview_text(&content))
+            } else {
+                (None, SharedString::default(), SharedString::default())
+            };
             Reply {
                 message_id: int(&r["message_id"]),
                 same_chat: int(&r["chat_id"]) == int(&v["chat_id"]),
-                quote: if present(&r["quote"]) {
-                    one_line(st(&r["quote"]["text"]["text"]))
-                } else if present(&r["content"]) {
-                    let content = self.parse_content(&r["content"]);
-                    preview_text(&content)
-                } else {
-                    SharedString::default()
-                },
+                quote,
                 origin: self.origin_name(&r["origin"]),
+                thumb,
+                summary,
+                fallback,
             }
         });
         let origin = &v["forward_info"]["origin"];
@@ -2640,7 +2686,10 @@ impl Store {
             "messageOriginChannel" => Origin::Chat(int(&origin["chat_id"]), int(&origin["message_id"])),
             _ => Origin::Unknown,
         };
-        let content = &v["content"];
+        let raw_content = &v["content"];
+        let parsed = self.parse_content(raw_content);
+        let thumb = self.sidebar_media(raw_content, &parsed);
+        let content = raw_content;
         let effect_id = int(&v["effect_id"]);
         if effect_id != 0 && self.requested_effects.insert(effect_id) {
             self.wanted_effects.push(effect_id);
@@ -2665,8 +2714,8 @@ impl Store {
             date: int(&v["date"]),
             edited: int(&v["edit_date"]) > 0,
             channel_post: boolean(&v["is_channel_post"]),
-            content: self.parse_content(&v["content"]),
-            preview: self.parse_preview(&v["content"]),
+            content: parsed,
+            preview: self.parse_preview(raw_content),
             reply,
             forwarded_from,
             forward_origin,
@@ -2698,6 +2747,7 @@ impl Store {
             effect_id,
             big_emoji,
             caption_above: boolean(&content["show_caption_above_media"]),
+            thumb,
         };
         let secret = self.chats.get(&message.chat_id).is_some_and(|c| matches!(c.kind, ChatKind::Secret { .. }));
         let actor = match int(&content["from_user_id"]) {
@@ -3226,6 +3276,19 @@ pub fn preview_text(content: &Content) -> SharedString {
     }
 }
 
+/// Reply and chat-list line: a visible thumbnail keeps the caption (or the
+/// type label when there is none) and drops the "Photo, " prefix.
+pub fn reply_snippet(content: &Content, thumb: bool) -> SharedString {
+    match content {
+        Content::Photo { caption, .. } | Content::Video { caption, .. } | Content::Document { caption, .. }
+            if thumb && !caption.is_empty() =>
+        {
+            one_line(&caption.text)
+        }
+        _ => preview_text(content),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3485,6 +3548,82 @@ mod tests {
         assert_eq!(pin.pin_target, 50);
         assert!(pin.is_service() && pin.can_be_saved && pin.replies.is_none());
         assert_eq!((pin.forward_origin, pin.thread_id), (Origin::Unknown, 0));
+    }
+
+    #[test]
+    fn scheduled_messages_stay_out_of_history_preview_unread_and_notifications() {
+        let mut store = store();
+        let mut changes = Changes::default();
+        store.apply(&json!({"@type": "updateConnectionState", "state": {"@type": "connectionStateReady"}}), &mut changes);
+        store.apply(&json!({"@type": "updateNewChat", "chat": {
+            "id": 5, "title": "Ada", "type": {"@type": "chatTypePrivate", "user_id": 5},
+            "unread_count": 1,
+            "last_message": {"id": 10, "chat_id": 5, "is_outgoing": false, "date": crate::util::now(),
+                "sender_id": {"@type": "messageSenderUser", "user_id": 5},
+                "content": {"@type": "messageText", "text": {"text": "seen", "entities": []}}},
+        }}), &mut changes);
+        store.open_chat(5);
+        let seen = json!({
+            "id": 10, "chat_id": 5, "is_outgoing": false, "date": crate::util::now(),
+            "sender_id": {"@type": "messageSenderUser", "user_id": 5},
+            "content": {"@type": "messageText", "text": {"text": "seen", "entities": []}},
+        });
+        store.merge_page(5, &json!({"messages": [seen]}));
+        assert_eq!(store.chats[&5].preview.as_ref(), "seen");
+        assert_eq!(store.chats[&5].unread, 1);
+
+        let when_online = json!({
+            "id": 20, "chat_id": 5, "is_outgoing": true, "date": crate::util::now(),
+            "sender_id": {"@type": "messageSenderUser", "user_id": 1},
+            "scheduling_state": {"@type": "messageSchedulingStateSendWhenOnline"},
+            "content": {"@type": "messageText", "text": {"text": "later", "entities": []}},
+        });
+        let at_date = json!({
+            "id": 21, "chat_id": 5, "is_outgoing": false, "date": crate::util::now(),
+            "sender_id": {"@type": "messageSenderUser", "user_id": 5},
+            "scheduling_state": {"@type": "messageSchedulingStateSendAtDate", "send_date": 9_000_000_000_i64, "repeat_period": 0},
+            "content": {"@type": "messageText", "text": {"text": "tomorrow", "entities": []}},
+        });
+        changes.notify.clear();
+        store.apply(&json!({"@type": "updateNewMessage", "message": when_online.clone()}), &mut changes);
+        store.apply(&json!({"@type": "updateNewMessage", "message": at_date.clone()}), &mut changes);
+        store.apply(&json!({"@type": "updateChatLastMessage", "chat_id": 5, "last_message": at_date, "positions": []}), &mut changes);
+        assert!(changes.notify.is_empty());
+        assert_eq!(store.open.as_ref().unwrap().messages.iter().map(|m| m.id).collect::<Vec<_>>(), vec![10]);
+        assert_eq!(store.chats[&5].preview.as_ref(), "seen");
+        assert_eq!(store.chats[&5].unread, 1);
+        assert_eq!(store.chats[&5].last.as_ref().map(|m| m.id), Some(10));
+
+        let added = store.merge_page(5, &json!({"messages": [
+            when_online.clone(),
+            {"id": 11, "chat_id": 5, "is_outgoing": false, "date": crate::util::now(),
+                "sender_id": {"@type": "messageSenderUser", "user_id": 5},
+                "content": {"@type": "messageText", "text": {"text": "now", "entities": []}}},
+            Value::Null,
+        ]}));
+        assert_eq!(added, 1);
+        assert_eq!(store.open.as_ref().unwrap().messages.iter().map(|m| m.id).collect::<Vec<_>>(), vec![10, 11]);
+
+        let sent = json!({
+            "id": 30, "chat_id": 5, "is_outgoing": true, "date": crate::util::now(),
+            "sender_id": {"@type": "messageSenderUser", "user_id": 1},
+            "content": {"@type": "messageText", "text": {"text": "later", "entities": []}},
+        });
+        store.apply(&json!({"@type": "updateMessageSendSucceeded", "old_message_id": 20, "message": sent}), &mut changes);
+        assert!(store.open.as_ref().unwrap().messages.iter().any(|m| m.id == 30));
+        assert!(store.open.as_ref().unwrap().messages.iter().all(|m| m.id != 20));
+
+        let failed = json!({
+            "id": 21, "chat_id": 5, "is_outgoing": true, "date": crate::util::now(),
+            "sender_id": {"@type": "messageSenderUser", "user_id": 1},
+            "scheduling_state": {"@type": "messageSchedulingStateSendAtDate", "send_date": 1, "repeat_period": 0},
+            "sending_state": {"@type": "messageSendingStateFailed"},
+            "content": {"@type": "messageText", "text": {"text": "tomorrow", "entities": []}},
+        });
+        store.apply(&json!({"@type": "updateMessageSendFailed", "old_message_id": 21, "message": failed}), &mut changes);
+        assert!(store.open.as_ref().unwrap().messages.iter().all(|m| m.id != 21));
+        assert_eq!(store.chats[&5].unread, 1);
+        assert_eq!(store.chats[&5].preview.as_ref(), "seen");
     }
 
     fn incoming(id: i64, chat: i64, thread: i64) -> Value {
@@ -4187,5 +4326,90 @@ mod tests {
     fn preview_is_single_line() {
         let content = Content::Text(RichText::plain("one\ntwo"));
         assert_eq!(preview_text(&content).as_ref(), "one two");
+    }
+
+    fn photo_content(caption: &str, spoiler: bool) -> Value {
+        json!({"@type": "messagePhoto", "has_spoiler": spoiler, "caption": {"text": caption}, "photo": {"minithumbnail": {"data": ""}, "sizes": [
+            {"width": 90, "height": 90, "photo": {"id": 21}},
+            {"width": 1280, "height": 1280, "photo": {"id": 22}},
+        ]}})
+    }
+
+    #[test]
+    fn reply_photo_keeps_small_thumb_caption_and_quote() {
+        let mut store = store();
+        let reply_to = |content: Value, quote: &str| {
+            let mut reply = json!({"@type": "messageReplyToMessage", "chat_id": 5, "message_id": 10, "content": content});
+            if !quote.is_empty() {
+                reply["quote"] = json!({"text": {"text": quote}});
+            }
+            reply
+        };
+        let message = store.parse_message(&json!({
+            "id": 30, "chat_id": 5, "content": {"@type": "messageText", "text": {"text": "back"}},
+            "reply_to": reply_to(photo_content("Khudko hi salaam\nkardiya", false), ""),
+        }));
+        let reply = message.reply.unwrap();
+        assert_eq!(reply.summary.as_ref(), "Khudko hi salaam kardiya");
+        assert_eq!(reply.fallback.as_ref(), "Photo, Khudko hi salaam kardiya");
+        assert!(reply.quote.is_empty());
+        let thumb = reply.thumb.unwrap();
+        assert_eq!((thumb.thumbnail, thumb.local_only), (21, 22));
+
+        let quoted = store.parse_message(&json!({
+            "id": 31, "chat_id": 5, "content": {"@type": "messageText", "text": {"text": "q"}},
+            "reply_to": reply_to(photo_content("caption", false), "just this"),
+        }));
+        let reply = quoted.reply.unwrap();
+        assert_eq!(reply.quote.as_ref(), "just this");
+        assert!(reply.summary.is_empty());
+        assert!(reply.thumb.is_some());
+
+        let hidden = store.parse_message(&json!({
+            "id": 32, "chat_id": 5, "content": {"@type": "messageText", "text": {"text": "s"}},
+            "reply_to": reply_to(photo_content("secret", true), ""),
+        }));
+        let reply = hidden.reply.unwrap();
+        assert!(reply.thumb.is_none());
+        assert_eq!(reply.summary.as_ref(), "Photo, secret");
+
+        let expired = store.parse_message(&json!({
+            "id": 33, "chat_id": 5, "content": {"@type": "messageText", "text": {"text": "e"}},
+            "reply_to": {"@type": "messageReplyToMessage", "chat_id": 5, "message_id": 10,
+                "content": {"@type": "messageExpiredPhoto"}},
+        }));
+        let reply = expired.reply.unwrap();
+        assert!(reply.thumb.is_none());
+        assert_eq!(reply.fallback.as_ref(), "Photo expired");
+
+        let video = json!({"@type": "messageVideo", "caption": {"text": "clip"}, "video": {
+            "thumbnail": {"width": 40, "height": 40, "format": {"@type": "thumbnailFormatJpeg"}, "file": {"id": 41}},
+            "video": {"id": 42},
+        }});
+        let message = store.parse_message(&json!({
+            "id": 34, "chat_id": 5, "content": {"@type": "messageText", "text": {"text": "v"}},
+            "reply_to": reply_to(video, ""),
+        }));
+        let reply = message.reply.unwrap();
+        assert_eq!(reply.thumb.unwrap().thumbnail, 41);
+        assert_eq!(reply.summary.as_ref(), "clip");
+        assert_eq!(reply_snippet(&Content::Photo { picture: None, caption: RichText::plain("") }, true).as_ref(), "Photo");
+    }
+
+    #[test]
+    fn cached_reply_original_stays_in_its_chat() {
+        let mut store = store();
+        store.apply_new_chat(&json!({"id": 5, "type": {"@type": "chatTypePrivate", "user_id": 5},
+            "last_message": {"chat_id": 5, "id": 10, "content": photo_content("from five", false)}}));
+        store.apply_new_chat(&json!({"id": 9, "type": {"@type": "chatTypePrivate", "user_id": 9},
+            "last_message": {"chat_id": 9, "id": 10, "content": {"@type": "messageText", "text": {"text": "from nine"}}}}));
+        store.open_chat(5);
+        apply(&mut store, json!({"@type": "updateNewMessage", "message": {"id": 10, "chat_id": 5, "content": photo_content("from five", false)}}));
+        let loaded = store.cached_in_chat(5, 10).unwrap();
+        assert_eq!(loaded.chat_id, 5);
+        assert!(loaded.thumb.is_some());
+        assert_eq!(store.cached_in_chat(9, 10).unwrap().chat_id, 9);
+        assert!(store.cached_in_chat(9, 10).unwrap().thumb.is_none());
+        assert!(store.cached_in_chat(5, 99).is_none());
     }
 }

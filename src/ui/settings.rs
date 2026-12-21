@@ -587,6 +587,7 @@ impl Hotline {
             }
         }
         self.prefs.save();
+        self.share_prefs(cx);
         cx.notify();
     }
 

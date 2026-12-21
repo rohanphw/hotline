@@ -1014,11 +1014,15 @@ impl Hotline {
         let name: SharedString = me.map(|u| u.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "You".into());
         let phone = me.map(|u| phone_label(&u.phone)).filter(|p| !p.is_empty());
         let armed = self.settings.confirm == Some(Confirm::LogOut);
+        let blocked = self.switch_blocked();
+        let can_switch = crate::ui::auth::account_switch_enabled(blocked);
 
         let who = row()
+            .id("active-account")
             .py(px(10.))
             .child(avatar(&self.store, me.and_then(|u| u.photo), me.map(|u| u.accent).unwrap_or(5), &name, 36.))
-            .child(titled(name.clone(), phone.map(Into::into)))
+            .child(titled(name.clone(), phone.map(Into::into).or_else(|| Some("Active".into()))))
+            .child(icon(ic::CHECK, 16., theme::ACCENT))
             .child(pill(
                 "account-edit",
                 "Edit",
@@ -1027,6 +1031,40 @@ impl Hotline {
                 cx.listener(|this, _, _, cx| this.select_settings_page(Page::Profile, cx)),
             ))
             .into_any_element();
+
+        let mut accounts = Vec::new();
+        for account in self.other_accounts(cx) {
+            let id = account.id;
+            let subtitle: SharedString = if account.ready { "Signed in".into() } else { "Finish signing in".into() };
+            let mut line = row()
+                .id(("switch-account", id))
+                .map(crate::ui::widgets::tab_button)
+                .child(icon(ic::USER, 18., theme::TEXT_DIM))
+                .child(titled(account.name, Some(subtitle)));
+            if can_switch {
+                line = line.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.request_switch(id, cx)));
+            } else {
+                line = line.opacity(0.45);
+            }
+            accounts.push(line.into_any_element());
+        }
+        let mut add = row()
+            .id("add-account")
+            .map(crate::ui::widgets::tab_button)
+            .child(icon(ic::USER_ADD, 18., theme::ACCENT))
+            .child(titled("Add account", Some("Sign in to another Telegram account".into())).text_color(theme::ACCENT));
+        if can_switch {
+            add = add.cursor_pointer().on_click(cx.listener(|this, _, window, cx| this.request_add(window, cx)));
+        } else {
+            add = add.opacity(0.45);
+        }
+        accounts.push(add.into_any_element());
+        let accounts_note = if blocked {
+            Some("Finish the recording or call before switching or adding an account.".into())
+        } else {
+            None
+        };
+
         let log_out = row()
             .child(icon(ic::LOGOUT, 18., theme::DANGER))
             .child(titled("Log out", Some("Sign out of Telegram on this Mac".into())).text_color(theme::DANGER))
@@ -1041,6 +1079,7 @@ impl Hotline {
 
         vec![
             section(Some("Signed in as"), vec![who], None),
+            section(Some("Accounts"), accounts, accounts_note),
             section(
                 None,
                 vec![log_out],

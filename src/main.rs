@@ -128,7 +128,7 @@ fn main() {
                 inactive_frame_interval: None,
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| ui::Hotline::new(demo, window, cx)),
+            move |window, cx| cx.new(|cx| ui::accounts::Accounts::open(demo, window, cx)),
         );
         cx.spawn(async move |cx| {
             let window = window.await?;
@@ -139,7 +139,7 @@ fn main() {
                 cx.on_system_notification_response(move |response, cx| {
                     ui::lifecycle::show(window, cx);
                     window
-                        .update(cx, |view, window, cx| view.open_from_notification(&response.tag, window, cx))
+                        .update(cx, |view, window, cx| view.open_notification(&response.tag, window, cx))
                         .ok();
                 });
                 anyhow::Ok(())

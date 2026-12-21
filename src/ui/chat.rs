@@ -12,7 +12,10 @@ use gpui::{
 
 use super::{Hotline, Menu, MenuTarget, auth::drag_strip, convo, motion, stickers, widgets::*};
 use crate::{
-    store::{Chat, ChatKind, Content, Entity, LinkPreview, Message, Origin, Picture, RichText, Sender, Sending, Store, preview_text},
+    store::{
+        Chat, ChatKind, Content, Entity, LinkPreview, Message, Origin, Picture, Reply, RichText, Sender, Sending, SidebarMedia, Store,
+        preview_text, reply_snippet,
+    },
     theme, util,
 };
 
@@ -450,9 +453,18 @@ impl Hotline {
                                 .text_size(px(12.5))
                                 .line_height(px(16.))
                                 .text_color(if highlight { theme::ACCENT } else { theme::TEXT_DIM })
-                                // Rippling dots for as long as someone is typing.
-                                .when(is_typing, |line| line.child(motion::dots("typing-dots", theme::ACCENT)))
-                                .child(div().min_w_0().truncate().child(subtitle)),
+                                .child(div().min_w_0().truncate().child(if is_typing {
+                                    // The rippling dots stand in for the trailing ellipsis.
+                                    SharedString::from(subtitle.trim_end_matches(['…', '.']).trim_end())
+                                } else {
+                                    subtitle
+                                }))
+                                .when(is_typing, |line| {
+                                    line.gap(px(3.)).child(motion::dots(
+                                        ElementId::NamedInteger("typing-dots".into(), chat_id as u64),
+                                        theme::ACCENT,
+                                    ))
+                                }),
                         )
                     }),
             );
@@ -620,6 +632,11 @@ impl Hotline {
             } else {
                 format!("Reply to {}", display_sender(store, message)).into()
             };
+            let show_thumb = !chat.protected && !matches!(chat.kind, ChatKind::Secret { .. }) && message.can_be_saved;
+            let media = show_thumb.then(|| message.thumb.clone()).flatten();
+            let line = quote
+                .map(|s| SharedString::from(s.replace('\n', " ")))
+                .unwrap_or_else(|| reply_snippet(&message.content, media.is_some()));
             let bar = div()
                 .flex()
                 .items_center()
@@ -637,8 +654,7 @@ impl Hotline {
                         .py(px(4.))
                         .rounded(px(theme::RADIUS_INSET))
                         .bg(theme::hexa(0x3b8bff, 0.1))
-                        .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(theme::ACCENT).child(label))
-                        .child(div().truncate().text_size(px(13.)).text_color(theme::TEXT_DIM).child(quote.map(|s| SharedString::from(s.replace('\n', " "))).unwrap_or_else(|| preview_text(&message.content)))),
+                        .child(reply_block(store, media.as_ref(), Some(&message.content), label, theme::ACCENT, line, theme::TEXT_DIM)),
                 )
                 .child(icon_button("cancel-context", ic::CLOSE, 30.).on_click(cx.listener(|this, _, _, cx| this.cancel_compose_mode(cx))));
             // Rises into place; replays when the target message or mode changes.
@@ -702,6 +718,12 @@ impl Hotline {
                                 field.child(div().flex_none().h(px(20.)).flex().items_center().mr(px(-6.)).child(self.picker_button(cx)))
                             }),
                     )
+                    .when(self.editing.is_none() && !matches!(chat.kind, ChatKind::Secret { .. }), |row| {
+                        row.child(
+                            icon_button("scheduled-messages", ic::CLOCK, 40.)
+                                .on_click(cx.listener(|this, _, _, cx| this.open_schedule_queue(cx))),
+                        )
+                    })
                     // Nothing typed: the button records a voice or video message.
                     .child(if empty && self.editing.is_none() {
                         self.render_record_button(chat, cx)
@@ -727,6 +749,12 @@ impl Hotline {
                                         .child(icon(if self.editing.is_some() { ic::CHECK } else { ic::SEND }, 18., gpui::white()))
                                 }
                             })
+                            .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                if this.editing.is_none() {
+                                    cx.stop_propagation();
+                                    this.open_send_menu(super::schedule::Target::Text, cx);
+                                }
+                            }))
                             .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
                             .into_any_element()
                     }),
@@ -833,7 +861,36 @@ impl Hotline {
         let show_avatars = chat.is_group() && !outgoing;
         let bubble = self.render_bubble(chat, message, album, outgoing, first_in_group && show_avatars, last_in_group, cx);
 
-        let mut row = div().flex().items_end().gap(px(8.)).when(outgoing, |r| r.justify_end());
+        let picking = self.bulk_live();
+        let picked = picking && album.iter().any(|m| self.bulk_has(m.id));
+        let mut row = div().flex().items_end().gap(px(8.)).when(outgoing, |r| r.justify_end()).when(picked, |r| {
+            r.rounded(px(12.)).bg(theme::ACCENT_SOFT)
+        });
+        if picking {
+            let mark_id = message.id;
+            let on = picked;
+            row = row.child(
+                div()
+                    .id(ElementId::NamedInteger("bulk-mark".into(), mark_id as u64))
+                    .mb(px(6.))
+                    .size(px(22.))
+                    .flex_none()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if on { theme::ACCENT } else { theme::TEXT_FAINT })
+                    .when(on, |mark| mark.bg(theme::ACCENT))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .children(on.then(|| icon(ic::CHECK, 12., gpui::white())))
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        let mods = event.modifiers();
+                        this.bulk_click(mark_id, mods.platform, mods.shift, cx);
+                    })),
+            );
+        }
         if show_avatars {
             row = row.child(if last_in_group {
                 let (photo, accent) = store.sender_photo(message.sender);
@@ -1052,17 +1109,22 @@ impl Hotline {
         // In a comment thread every message replies to the post: say so only
         // for replies to other comments.
         if let Some(reply) = message.reply.as_ref().filter(|r| Some(r.message_id) != thread_root || !r.quote.is_empty()) {
-            let target = reply.same_chat.then(|| store.find_message(reply.message_id)).flatten();
+            let target = reply.same_chat.then(|| store.cached_in_chat(message.chat_id, reply.message_id)).flatten();
             let name: SharedString = if !reply.origin.is_empty() {
                 reply.origin.clone()
             } else {
                 target.map(|m| display_sender(store, m)).unwrap_or_else(|| "Reply".into())
             };
-            let quote: SharedString = if !reply.quote.is_empty() {
-                reply.quote.clone()
+            let saved = target.map(|m| m.can_be_saved).unwrap_or(true);
+            let show_thumb = !chat.protected && !matches!(chat.kind, ChatKind::Secret { .. }) && saved;
+            let media = if !show_thumb {
+                None
+            } else if target.is_some() {
+                target.and_then(|m| m.thumb.clone())
             } else {
-                target.map(|m| preview_text(&m.content)).unwrap_or_else(|| "Message".into())
+                reply.thumb.clone()
             };
+            let quote = reply_quote_text(reply, target, media.is_some());
             let reply_id = reply.message_id;
             let same_chat = reply.same_chat;
             header.push(
@@ -1077,8 +1139,7 @@ impl Hotline {
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.85))
                     .active(|s| s.opacity(0.7))
-                    .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(accent).child(name))
-                    .child(div().truncate().text_size(px(13.)).text_color(dim).child(quote))
+                    .child(reply_block(store, media.as_ref(), target.map(|m| &m.content), name, accent, quote, dim))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         // Loads the history around it if it isn't in memory.
                         if same_chat {
@@ -1430,6 +1491,11 @@ impl Hotline {
                 }),
             )
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                let mods = event.modifiers();
+                if this.bulk_click(id, mods.platform, mods.shift, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.click_count() == 2 {
                     this.start_reply(id, window, cx);
                 }
@@ -1600,11 +1666,18 @@ impl Hotline {
                         .child(label),
                 )
             })
-            .on_click(cx.listener(move |this, _, window, cx| match file {
-                Some(file) => this.open_file(file, cx),
-                None => {
-                    if path.is_some() {
-                        this.open_media_viewer(message_id, window, cx);
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                let mods = event.modifiers();
+                if this.bulk_click(message_id, mods.platform, mods.shift, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                match file {
+                    Some(file) => this.open_file(file, cx),
+                    None => {
+                        if path.is_some() {
+                            this.open_media_viewer(message_id, window, cx);
+                        }
                     }
                 }
             }))
@@ -1688,8 +1761,12 @@ impl Hotline {
                         .child(SharedString::from(util::duration(duration))),
                 )
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                 cx.stop_propagation();
+                let mods = event.modifiers();
+                if this.bulk_click(id, mods.platform, mods.shift, cx) {
+                    return;
+                }
                 if ready {
                     this.open_media_viewer(id, window, cx);
                 }
@@ -1741,20 +1818,36 @@ impl Hotline {
     // -- overlays -----------------------------------------------------------
 
     fn open_message_menu(&mut self, id: i64, position: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.present_bulk_menu(id, position, window, cx) {
+            return;
+        }
         let Some(open) = &self.store.open else { return };
         let (chat, epoch) = (open.chat_id, open.epoch);
         let request = self.menu_request;
         self.fetch_props(id, cx);
+        self.prime_receipts(id, cx);
         let choices = self.quick_reactions(chat, id);
         cx.spawn_in(window, async move |this, cx| {
-            // Never make opening the menu depend on a network round trip.
-            let timeout = cx.background_executor().timer(std::time::Duration::from_millis(150));
+            // One bounded wait for reactions and receipts. Opening never stacks a second delay.
+            let started = std::time::Instant::now();
+            let budget = std::time::Duration::from_millis(150);
+            let timeout = cx.background_executor().timer(budget);
             let quick = match futures::future::select(Box::pin(choices), timeout).await {
                 futures::future::Either::Left((list, _)) => list,
                 futures::future::Either::Right(_) => None,
             };
+            let remaining = budget.saturating_sub(started.elapsed());
+            if !remaining.is_zero() {
+                let pending = this.update(cx, |this, _| this.receipts_pending(id)).unwrap_or(false);
+                if pending {
+                    cx.background_executor().timer(remaining).await;
+                }
+            }
             this.update_in(cx, |this, window, cx| {
-                if this.app_lock.locked || this.menu_request != request || !this.store.window_is(chat, epoch) {
+                if !this.account_active || this.app_lock.locked || this.menu_request != request || !this.store.window_is(chat, epoch) {
+                    return;
+                }
+                if this.store.find_message(id).is_none() {
                     return;
                 }
                 let Some(actions) = this.message_actions(id) else { return };
@@ -1769,23 +1862,41 @@ impl Hotline {
                         palette.push(Item::new("more", "More Reactions", "chevron.down.circle"));
                         items.push(Item::palette(palette));
                     }
+                    let mut placed = false;
                     for (key, title, symbol, _) in actions {
                         let item = Item::new(key, title, symbol);
                         if matches!(key, "copy" | "delete") && !items.is_empty() {
                             items.push(Item::separator());
                         }
+                        if key == "delete" && !this.bulk_has(id) {
+                            if let Some(receipt) = this.receipt_item(id) {
+                                items.push(receipt);
+                                placed = true;
+                            }
+                        }
                         items.push(match key {
-                            "info" => item.subtitle(this.message_summary(id)),
                             "copy" => item.shortcut("c"),
                             "reply" => item.shortcut("r"),
                             "delete" => item.destructive(),
                             _ => item,
                         });
                     }
+                    if !placed && !this.bulk_has(id) {
+                        if let Some(receipt) = this.receipt_item(id) {
+                            items.push(receipt);
+                        }
+                    }
                     let selected = this.selected_range(id);
                     if native_menu::popup(window, cx, items, move |this, key, window, cx| {
-                        if !this.store.window_is(chat, epoch) || this.selected_range(id) != selected { return; }
-                        if key == "more" {
+                        if !this.account_active || this.app_lock.locked || this.menu_request != request || !this.store.window_is(chat, epoch) || this.selected_range(id) != selected {
+                            return;
+                        }
+                        if key == "receipt-more" {
+                            this.menu = Some(fallback);
+                            this.receipts.detail = true;
+                            this.load_more_receipts(cx);
+                            cx.notify();
+                        } else if key == "more" {
                             this.menu = Some(fallback);
                             this.load_reactions(id, true, cx);
                             cx.notify();
@@ -1805,37 +1916,6 @@ impl Hotline {
         }).detach();
     }
 
-    fn message_summary(&self, id: i64) -> String {
-        let Some(message) = self.store.find_message(id) else { return String::new() };
-        let Some(chat) = self.store.chats.get(&message.chat_id) else { return String::new() };
-        let mut parts = Vec::new();
-        if chat.is_channel() || message.channel_post {
-            match message.views {
-                1 => parts.push("1 view".into()),
-                n if n > 1 => parts.push(format!("{n} views")),
-                _ => {}
-            }
-        } else if message.outgoing && chat.user_id() != Some(self.store.me) {
-            parts.push(if !self.outbox_read(chat, message) {
-                "Sent"
-            } else if chat.is_group() {
-                "Read by at least one member"
-            } else {
-                "Read"
-            }.into());
-        }
-        let count: i64 = message.reactions.iter()
-            .filter(|r| r.kind != crate::store::ReactionKind::Paid)
-            .map(|r| i64::from(r.count)).sum();
-        if count > 0 {
-            parts.push(if count == 1 { "1 reaction".into() } else { format!("{count} reactions") });
-        }
-        if parts.is_empty() {
-            parts.push(util::clock(message.date));
-        }
-        parts.join(" · ")
-    }
-
     fn message_actions(&self, id: i64) -> Option<Vec<(&'static str, &'static str, &'static str, &'static str)>> {
         let message = self.store.find_message(id)?;
         let chat = self.store.chats.get(&message.chat_id)?;
@@ -1843,14 +1923,21 @@ impl Hotline {
         let reply = self.bottom_bar(chat) == convo::BottomBar::Composer && props.reply;
         let selected = self.selected_range(id).is_some();
         let quote = selected && reply && !matches!(chat.kind, ChatKind::Secret { .. });
+        if self.bulk_has(id) {
+            return Some(self.bulk_action_rows());
+        }
         let actions = [
-            ("info", "Message Info", "info.circle", ic::INFO, message.sending == Sending::Sent && (message.outgoing || message.can_get_added_reactions)),
+            ("select", "Select", "checkmark.circle", ic::CHECK, !message.is_service()),
             ("resend", "Resend", "arrow.clockwise", ic::SEND, message.can_resend),
             ("quote", "Quote", "text.quote", ic::QUOTE, quote),
             ("reply", "Reply", "arrowshape.turn.up.left", ic::REPLY, reply),
             ("copy", if selected { "Copy Selected Text" } else { "Copy Text" }, "doc.on.doc", ic::COPY, props.copy && !message.copy_text().is_empty()),
             ("edit", "Edit", "pencil", ic::EDIT, props.edit),
             ("pin-message", if message.pinned { "Unpin" } else { "Pin" }, if message.pinned { "pin.slash" } else { "pin" }, ic::PIN, props.pin),
+            ("translate", "Translate", "character.bubble", ic::TEXT, props.translate),
+            ("copy-link", "Copy Message Link", "link", ic::LINK, props.link),
+            ("report", "Report", "exclamationmark.bubble", ic::ALERT, props.report),
+            ("report-spam", "Report Spam", "flag", ic::SHIELD, props.spam),
             ("forward", "Forward", "arrowshape.turn.up.right", ic::FORWARD, props.forward),
             ("delete", "Delete", "trash", ic::TRASH, props.delete_all || props.delete_self),
         ];
@@ -1858,21 +1945,29 @@ impl Hotline {
     }
 
     fn message_action(&mut self, id: i64, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if key == "select" {
+            if self.message_actions(id).is_some_and(|items| items.iter().any(|item| item.0 == key)) {
+                self.bulk_begin(id, cx);
+            }
+            return;
+        }
+        if self.bulk_has(id) {
+            self.bulk_dispatch(key, window, cx);
+            return;
+        }
         if !self.message_actions(id).is_some_and(|items| items.iter().any(|item| item.0 == key)) { return; }
         let Some(chat) = self.store.open.as_ref().map(|o| o.chat_id) else { return };
         match key {
-            "info" => {
-                if self.menu.take().is_some() {
-                    self.restore_popup_focus(window, cx);
-                }
-                self.open_receipts(id, cx);
-            }
             "resend" => self.resend_message(chat, id, cx),
             "quote" => self.start_quote(id, window, cx),
             "reply" => self.start_reply(id, window, cx),
             "copy" => self.copy_message(id, cx),
             "edit" => self.start_edit(id, window, cx),
             "pin-message" => self.toggle_message_pin(id, cx),
+            "translate" => self.open_translate(id, cx),
+            "copy-link" => self.copy_message_link(id, cx),
+            "report" => self.open_report(id, cx),
+            "report-spam" => self.open_spam_report(id, cx),
             "forward" => self.start_forward(id, window, cx),
             "delete" => self.delete_asking(id, cx),
             _ => {}
@@ -1908,11 +2003,26 @@ impl Hotline {
         match menu.target {
             MenuTarget::Message(id) => {
                 let chat_id = store.find_message(id)?.chat_id;
-                panel = panel.children(self.reaction_menu(chat_id, id, cx));
-                for (key, label, _, icon) in self.message_actions(id)? {
+                if !self.bulk_has(id) {
+                    panel = panel.children(self.reaction_menu(chat_id, id, cx));
+                }
+                let actions = self.message_actions(id)?;
+                let mut placed = false;
+                for (key, label, _, icon) in actions {
+                    if key == "delete" && !self.bulk_has(id) {
+                        if let Some(receipt) = self.receipt_disclosure(id, cx) {
+                            panel = panel.child(receipt);
+                            placed = true;
+                        }
+                    }
                     panel = panel.child(menu_item(key, icon, label, key == "delete").on_click(cx.listener(move |this, _, window, cx| {
                         this.message_action(id, key, window, cx);
                     })));
+                }
+                if !placed && !self.bulk_has(id) {
+                    if let Some(receipt) = self.receipt_disclosure(id, cx) {
+                        panel = panel.child(receipt);
+                    }
                 }
             }
             MenuTarget::Chat(id) => {
@@ -2178,6 +2288,25 @@ fn find_ranges_are_case_insensitive_and_utf8_safe() {
 }
 
 #[test]
+fn reply_quote_prefers_quote_then_caption() {
+    let reply = Reply {
+        message_id: 1,
+        same_chat: true,
+        quote: "just this".into(),
+        origin: SharedString::default(),
+        thumb: None,
+        summary: SharedString::default(),
+        fallback: "Photo, caption".into(),
+    };
+    assert_eq!(reply_quote_text(&reply, None, true).as_ref(), "just this");
+    let bare = Reply { quote: SharedString::default(), summary: "caption".into(), ..reply };
+    assert_eq!(reply_quote_text(&bare, None, true).as_ref(), "caption");
+    assert_eq!(reply_quote_text(&bare, None, false).as_ref(), "Photo, caption");
+    let empty = Reply { summary: SharedString::default(), fallback: SharedString::default(), ..bare };
+    assert_eq!(reply_quote_text(&empty, None, false).as_ref(), "Message");
+}
+
+#[test]
 fn find_tint_respects_selection_and_spoilers() {
     let subtle = find_tint(true, false, false, false).unwrap();
     let strong = find_tint(true, true, false, false).unwrap();
@@ -2185,6 +2314,51 @@ fn find_tint_respects_selection_and_spoilers() {
     assert_eq!(find_tint(false, true, false, false), None);
     assert_eq!(find_tint(true, true, true, false), None);
     assert_eq!(find_tint(true, true, false, true), None);
+}
+
+fn reply_quote_text(reply: &Reply, target: Option<&Message>, thumb: bool) -> SharedString {
+    if !reply.quote.is_empty() {
+        return reply.quote.clone();
+    }
+    if let Some(message) = target {
+        return reply_snippet(&message.content, thumb);
+    }
+    if thumb && !reply.summary.is_empty() {
+        return reply.summary.clone();
+    }
+    if !reply.fallback.is_empty() {
+        reply.fallback.clone()
+    } else if !reply.summary.is_empty() {
+        reply.summary.clone()
+    } else {
+        "Message".into()
+    }
+}
+
+/// Sender above the caption. A thumbnail, when there is one, is a rounded square on the left of both lines.
+fn reply_block(store: &Store, media: Option<&SidebarMedia>, kind: Option<&Content>, title: SharedString, title_color: Rgba, text: SharedString, text_color: Rgba) -> Div {
+    let column = div()
+        .min_w_0()
+        .flex_1()
+        .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(title_color).child(title))
+        .child(div().truncate().text_size(px(13.)).text_color(text_color).child(text));
+    let Some(media) = media else { return column };
+    let path = store.file_path_if_ready(media.thumbnail)
+        .or_else(|| store.file_path_if_ready(media.local_only))
+        .or_else(|| if media.mini.is_none() { store.file_path(media.thumbnail) } else { None });
+    let image = path.map(|path| img(PathBuf::from(path.as_ref()))).or_else(|| media.mini.clone().map(img));
+    let square = div().flex_none().size(px(30.)).rounded(px(6.)).overflow_hidden();
+    let square = if let Some(image) = image {
+        square.child(image.size_full().object_fit(ObjectFit::Cover))
+    } else {
+        let glyph = match kind {
+            Some(Content::Video { .. } | Content::VideoNote { .. }) => ic::VIDEO,
+            Some(Content::Document { .. }) => ic::FILE,
+            _ => ic::IMAGE,
+        };
+        square.flex().items_center().justify_center().child(icon(glyph, 16., text_color))
+    };
+    div().flex().items_center().gap(px(8.)).min_w_0().child(square).child(column)
 }
 
 /// Name to show for a message's author ("You" for our own).
