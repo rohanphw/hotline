@@ -698,6 +698,8 @@ impl Hotline {
         self.save_draft(cx);
         self.editing = None;
         self.reply_to = None;
+        self.reply_quote = None;
+        self.selection = None;
         self.store.close_chat();
         self.composer.update(cx, |input, cx| input.clear(cx));
         self.select_chat(chat_id, window, cx);

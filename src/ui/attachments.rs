@@ -27,13 +27,15 @@ pub(super) struct Preview {
     epoch: u64,
     topic: Option<i32>,
     reply: Option<i64>,
+    quote: Option<Value>,
     files: Vec<File>,
 }
 
 impl Preview {
-    pub(super) fn matches(&self, store: &Store, reply: Option<i64>) -> bool {
+    pub(super) fn matches(&self, store: &Store, reply: Option<i64>, quote: Option<&Value>) -> bool {
         store.auth == Auth::Ready
             && self.reply == reply
+            && self.quote.as_ref() == quote
             && store.open.as_ref().is_some_and(|o| {
                 !o.topic_list
                     && o.chat_id == self.chat
@@ -59,7 +61,7 @@ impl Preview {
                 if ix == 0
                     && let Some(reply) = self.reply
                 {
-                    request["reply_to"] = json!({"@type":"inputMessageReplyToMessage","message_id":reply});
+                    request["reply_to"] = reply_target(reply, self.quote.as_ref());
                 }
                 if let Some(topic) = self.topic {
                     convo::logic::decorate_thread_send(&mut request, i64::from(topic), topic);
@@ -99,6 +101,7 @@ impl Hotline {
             epoch: open.epoch,
             topic: open.thread.as_ref().map(|t| t.topic),
             reply: self.reply_to,
+            quote: self.reply_quote.clone(),
             files,
         });
         let input = self.composer.read(cx);
@@ -120,7 +123,7 @@ impl Hotline {
 
     pub(super) fn confirm_attachments(&mut self, cx: &mut Context<Self>) {
         let Some(preview) = &self.attachments else { return };
-        if !preview.matches(&self.store, self.reply_to) || !self.accepts_files() {
+        if !preview.matches(&self.store, self.reply_to, self.reply_quote.as_ref()) || !self.accepts_files() {
             self.cancel_attachments(cx);
             self.show_notice("Conversation changed. Choose the files again.", cx);
             return;
@@ -134,6 +137,7 @@ impl Hotline {
         let requests = preview.requests(emoji_text(input.text(), input.custom_emoji()));
         self.cancel_attachments(cx);
         self.reply_to = None;
+        self.reply_quote = None;
         for request in requests {
             self.request_logged(request, cx);
         }
@@ -338,6 +342,7 @@ mod tests {
                 epoch,
                 topic: Some(7),
                 reply: Some(41),
+                quote: Some(json!({"@type":"inputTextQuote","text":emoji_text("hello", &[]),"position":3})),
                 files,
             },
         )
@@ -346,17 +351,21 @@ mod tests {
     #[test]
     fn selection_is_invalid_after_changing_reply_topic_chat_or_session() {
         let (mut store, preview) = selection();
-        assert!(preview.matches(&store, Some(41)));
-        assert!(!preview.matches(&store, None));
+        assert!(preview.matches(&store, Some(41), preview.quote.as_ref()));
+        assert!(!preview.matches(&store, None, None));
+        assert!(!preview.matches(&store, Some(41), None));
+        let mut changed = preview.quote.clone().unwrap();
+        changed["position"] = json!(4);
+        assert!(!preview.matches(&store, Some(41), Some(&changed)));
         store.auth = Auth::Closed;
-        assert!(!preview.matches(&store, Some(41)));
+        assert!(!preview.matches(&store, Some(41), preview.quote.as_ref()));
         store.auth = Auth::Ready;
         store.open_thread(-100, crate::store::Thread::topic(8, 0));
-        assert!(!preview.matches(&store, Some(41)));
+        assert!(!preview.matches(&store, Some(41), preview.quote.as_ref()));
         store.open_chat(12);
-        assert!(!preview.matches(&store, Some(41)));
+        assert!(!preview.matches(&store, Some(41), preview.quote.as_ref()));
         store.open_thread(-100, crate::store::Thread::topic(7, 0));
-        assert!(!preview.matches(&store, Some(41)));
+        assert!(!preview.matches(&store, Some(41), preview.quote.as_ref()));
     }
 
     #[test]
@@ -371,6 +380,7 @@ mod tests {
         }
         assert_eq!(batch[0]["input_message_content"]["caption"], caption);
         assert_eq!(batch[0]["reply_to"]["message_id"], 41);
+        assert_eq!(batch[0]["reply_to"].get("quote"), preview.quote.as_ref());
         assert!(batch[1]["reply_to"].is_null());
         assert_eq!(batch[1]["input_message_content"]["caption"]["text"], "");
         preview.files.remove(0);

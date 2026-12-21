@@ -413,9 +413,8 @@ impl Hotline {
             .on_click(cx.listener(move |this, _, window, cx| this.open_info(info_chat, window, cx)))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.menu = Some(Menu { position: event.position, target: MenuTarget::Chat(chat_id) });
-                    cx.notify();
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.open_chat_menu(chat_id, event, window, cx);
                 }),
             )
             .child(picture)
@@ -570,8 +569,11 @@ impl Hotline {
 
         let context = self.editing.or(self.reply_to).and_then(|id| store.find_message(id)).map(|message| {
             let editing = self.editing.is_some();
+            let quote = self.reply_quote.as_ref().and_then(|q| q["text"]["text"].as_str());
             let label: SharedString = if editing {
                 "Edit message".into()
+            } else if quote.is_some() {
+                format!("Quote from {}", display_sender(store, message)).into()
             } else {
                 format!("Reply to {}", display_sender(store, message)).into()
             };
@@ -582,7 +584,7 @@ impl Hotline {
                 .pl(px(10.))
                 .pr(px(4.))
                 .pb(px(8.))
-                .child(icon(if editing { ic::EDIT } else { ic::REPLY }, 18., theme::ACCENT))
+                .child(icon(if editing { ic::EDIT } else if quote.is_some() { ic::QUOTE } else { ic::REPLY }, 18., theme::ACCENT))
                 .child(
                     div()
                         .flex_1()
@@ -592,10 +594,8 @@ impl Hotline {
                         .py(px(4.))
                         .rounded(px(theme::RADIUS_INSET))
                         .bg(theme::hexa(0x3b8bff, 0.1))
-                        .border_l_2()
-                        .border_color(theme::ACCENT)
                         .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(theme::ACCENT).child(label))
-                        .child(div().truncate().text_size(px(13.)).text_color(theme::TEXT_DIM).child(preview_text(&message.content))),
+                        .child(div().truncate().text_size(px(13.)).text_color(theme::TEXT_DIM).child(quote.map(|s| SharedString::from(s.replace('\n', " "))).unwrap_or_else(|| preview_text(&message.content)))),
                 )
                 .child(icon_button("cancel-context", ic::CLOSE, 30.).on_click(cx.listener(|this, _, _, cx| this.cancel_compose_mode(cx))));
             // Rises into place; replays when the target message or mode changes.
@@ -826,7 +826,8 @@ impl Hotline {
         let accent: Rgba = if outgoing { theme::hex(0xffffff) } else { theme::ACCENT };
         let element_id = |tag: &'static str| ElementId::NamedInteger(tag.into(), id as u64);
         // Telegram links and mentions in the text open inside the app.
-        let opener = convo::link_opener(cx.weak_entity());
+        let view = cx.weak_entity();
+        let opener = convo::link_opener(view.clone());
         let thread_root = store.open.as_ref().and_then(|o| o.thread.as_ref()).map(|t| t.thread_id);
 
         let footer = |on_media: bool| {
@@ -877,7 +878,7 @@ impl Hotline {
                 .items_end()
                 .justify_end()
                 .gap_x(px(10.))
-                .child(div().flex_1().min_w_0().child(linked_text(element_id(tag), text, outgoing, opener.clone(), emoji)))
+                .child(div().flex_1().min_w_0().child(linked_text(self, view.clone(), message, text, outgoing, emoji)))
                 .child(footer(false))
         };
 
@@ -945,7 +946,7 @@ impl Hotline {
         }
         // In a comment thread every message replies to the post: say so only
         // for replies to other comments.
-        if let Some(reply) = message.reply.as_ref().filter(|r| Some(r.message_id) != thread_root) {
+        if let Some(reply) = message.reply.as_ref().filter(|r| Some(r.message_id) != thread_root || !r.quote.is_empty()) {
             let target = reply.same_chat.then(|| store.find_message(reply.message_id)).flatten();
             let name: SharedString = if !reply.origin.is_empty() {
                 reply.origin.clone()
@@ -968,8 +969,6 @@ impl Hotline {
                     .py(px(4.))
                     .rounded(px(theme::RADIUS_INSET - 2.))
                     .bg(tint)
-                    .border_l_2()
-                    .border_color(accent)
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.85))
                     .active(|s| s.opacity(0.7))
@@ -1000,7 +999,7 @@ impl Hotline {
                     // With a link preview the card sits between the text and the time.
                     Some(preview) => {
                         let emoji = stickers::inline_emoji(store, text, (id, "text"));
-                        header.push(linked_text(element_id("text"), text, outgoing, opener.clone(), emoji));
+                        header.push(linked_text(self, view.clone(), message, text, outgoing, emoji));
                         header.push(self.link_preview(preview, outgoing, element_id("preview"), opener.clone()));
                         header.push(div().flex().justify_end().child(footer(false)).into_any_element());
                     }
@@ -1271,12 +1270,8 @@ impl Hotline {
             .children(comments)
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.menu = Some(Menu { position: event.position, target: MenuTarget::Message(id) });
-                    // Ask what this message allows; the menu refines itself.
-                    this.fetch_props(id, cx);
-                    this.load_reactions(id, cx);
-                    cx.notify();
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.open_message_menu(id, event.position, window, cx);
                 }),
             )
             .on_click(cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
@@ -1497,6 +1492,106 @@ impl Hotline {
 
     // -- overlays -----------------------------------------------------------
 
+    fn open_message_menu(&mut self, id: i64, position: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = &self.store.open else { return };
+        let (chat, epoch) = (open.chat_id, open.epoch);
+        let request = self.menu_request;
+        self.fetch_props(id, cx);
+        let choices = self.quick_reactions(chat, id);
+        cx.spawn_in(window, async move |this, cx| {
+            // Never make opening the menu depend on a network round trip.
+            let timeout = cx.background_executor().timer(std::time::Duration::from_millis(150));
+            let quick = match futures::future::select(Box::pin(choices), timeout).await {
+                futures::future::Either::Left((list, _)) => list,
+                futures::future::Either::Right(_) => None,
+            };
+            this.update_in(cx, |this, window, cx| {
+                if this.app_lock.locked || this.menu_request != request || !this.store.window_is(chat, epoch) {
+                    return;
+                }
+                let Some(actions) = this.message_actions(id) else { return };
+                let fallback = Menu { position, target: MenuTarget::Message(id) };
+                if let Some(quick) = quick {
+                    use super::native_menu::{self, Item};
+                    let mut items = Vec::new();
+                    if !quick.is_empty() {
+                        let mut palette: Vec<_> = quick.iter().map(|(key, emoji)| {
+                            Item::new(key, if emoji.as_ref() == "❤" { "❤️" } else { emoji.as_ref() }, "")
+                        }).collect();
+                        palette.push(Item::new("more", "More Reactions", "chevron.down.circle"));
+                        items.push(Item::palette(palette));
+                    }
+                    for (key, title, symbol, _) in actions {
+                        let item = Item::new(key, title, symbol);
+                        if matches!(key, "copy" | "delete") && !items.is_empty() {
+                            items.push(Item::separator());
+                        }
+                        items.push(match key {
+                            "copy" => item.shortcut("c"),
+                            "reply" => item.shortcut("r"),
+                            "delete" => item.destructive(),
+                            _ => item,
+                        });
+                    }
+                    let selected = this.selected_range(id);
+                    if native_menu::popup(window, cx, items, move |this, key, window, cx| {
+                        if !this.store.window_is(chat, epoch) || this.selected_range(id) != selected { return; }
+                        if key == "more" {
+                            this.menu = Some(fallback);
+                            this.load_reactions(id, true, cx);
+                            cx.notify();
+                        } else if let Some((_, emoji)) = quick.into_iter().find(|(k, _)| *k == key) {
+                            this.tap_reaction(chat, id, crate::store::ReactionKind::Emoji(emoji), cx);
+                        } else {
+                            this.message_action(id, key, window, cx);
+                        }
+                    }) {
+                        return;
+                    }
+                }
+                this.menu = Some(fallback);
+                this.load_reactions(id, false, cx);
+                cx.notify();
+            }).ok();
+        }).detach();
+    }
+
+    fn message_actions(&self, id: i64) -> Option<Vec<(&'static str, &'static str, &'static str, &'static str)>> {
+        let message = self.store.find_message(id)?;
+        let chat = self.store.chats.get(&message.chat_id)?;
+        let props = self.message_props(message);
+        let reply = self.bottom_bar(chat) == convo::BottomBar::Composer && props.reply;
+        let selected = self.selected_range(id).is_some();
+        let quote = selected && reply && !matches!(chat.kind, ChatKind::Secret { .. });
+        let actions = [
+            ("resend", "Resend", "arrow.clockwise", ic::SEND, message.can_resend),
+            ("quote", "Quote", "text.quote", ic::QUOTE, quote),
+            ("reply", "Reply", "arrowshape.turn.up.left", ic::REPLY, reply),
+            ("copy", if selected { "Copy Selected Text" } else { "Copy Text" }, "doc.on.doc", ic::COPY, props.copy && !message.copy_text().is_empty()),
+            ("edit", "Edit", "pencil", ic::EDIT, props.edit),
+            ("pin-message", if message.pinned { "Unpin" } else { "Pin" }, if message.pinned { "pin.slash" } else { "pin" }, ic::PIN, props.pin),
+            ("forward", "Forward", "arrowshape.turn.up.right", ic::FORWARD, props.forward),
+            ("delete", "Delete", "trash", ic::TRASH, props.delete_all || props.delete_self),
+        ];
+        Some(actions.into_iter().filter_map(|(key, title, symbol, icon, show)| show.then_some((key, title, symbol, icon))).collect())
+    }
+
+    fn message_action(&mut self, id: i64, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.message_actions(id).is_some_and(|items| items.iter().any(|item| item.0 == key)) { return; }
+        let Some(chat) = self.store.open.as_ref().map(|o| o.chat_id) else { return };
+        match key {
+            "resend" => self.resend_message(chat, id, cx),
+            "quote" => self.start_quote(id, window, cx),
+            "reply" => self.start_reply(id, window, cx),
+            "copy" => self.copy_message(id, cx),
+            "edit" => self.start_edit(id, window, cx),
+            "pin-message" => self.toggle_message_pin(id, cx),
+            "forward" => self.start_forward(id, window, cx),
+            "delete" => self.delete_asking(id, cx),
+            _ => {}
+        }
+    }
+
     pub(super) fn render_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.menu?;
         if !self.call_in_front() && self.viewer.is_none() && !self.keyboard.popup.contains_focused(window, cx) {
@@ -1525,41 +1620,20 @@ impl Hotline {
 
         match menu.target {
             MenuTarget::Message(id) => {
-                let message = store.find_message(id)?;
-                let chat = store.chats.get(&message.chat_id)?;
-                // What Telegram allows for this message (a guess until it answers).
-                let props = self.message_props(message);
-                let chat_id = message.chat_id;
-                let can_copy = props.copy && !message.copy_text().is_empty();
-                let can_edit = props.edit;
-                let can_delete = props.delete_all || props.delete_self;
-                let can_reply = self.bottom_bar(chat) == convo::BottomBar::Composer;
-                let pinned = message.pinned;
-                panel = panel
-                    .children(self.reaction_menu(chat_id, id, cx))
-                    .when(message.can_resend, |p| p.child(menu_item("resend", ic::SEND, "Resend", false).on_click(cx.listener(move |this, _, _, cx| this.resend_message(chat_id, id, cx)))))
-                    .when(can_reply, |p| p.child(menu_item("reply", ic::REPLY, "Reply", false).on_click(cx.listener(move |this, _, window, cx| this.start_reply(id, window, cx)))))
-                    .when(can_copy, |p| p.child(menu_item("copy", ic::COPY, "Copy Text", false).on_click(cx.listener(move |this, _, _, cx| this.copy_message(id, cx)))))
-                    .when(can_edit, |p| p.child(menu_item("edit", ic::EDIT, "Edit", false).on_click(cx.listener(move |this, _, window, cx| this.start_edit(id, window, cx)))))
-                    .when(props.pin, |p| p.child(menu_item("pin-message", ic::PIN, if pinned { "Unpin" } else { "Pin" }, false).on_click(cx.listener(move |this, _, _, cx| this.toggle_message_pin(id, cx)))))
-                    .when(props.forward, |p| p.child(menu_item("forward", ic::FORWARD, "Forward", false).on_click(cx.listener(move |this, _, window, cx| this.start_forward(id, window, cx)))))
-                    .when(can_delete, |p| p.child(menu_item("delete", ic::TRASH, "Delete", true).on_click(cx.listener(move |this, _, _, cx| this.delete_asking(id, cx)))));
+                let chat_id = store.find_message(id)?.chat_id;
+                panel = panel.children(self.reaction_menu(chat_id, id, cx));
+                for (key, label, _, icon) in self.message_actions(id)? {
+                    panel = panel.child(menu_item(key, icon, label, key == "delete").on_click(cx.listener(move |this, _, window, cx| {
+                        this.message_action(id, key, window, cx);
+                    })));
+                }
             }
             MenuTarget::Chat(id) => {
-                let chat = store.chats.get(&id)?;
-                let pinned = chat.is_pinned(self.list_key);
-                let muted = store.is_muted(chat);
-                let unread = chat.unread > 0 || chat.marked_unread;
-                let archived = self.list_key == crate::store::ListKey::Archive;
-                panel = panel
-                    .child(menu_item("info", ic::INFO, "View Info", false).on_click(cx.listener(move |this, _, window, cx| {
-                        this.menu = None;
-                        this.open_info(id, window, cx);
-                    })))
-                    .child(menu_item("pin", ic::PIN, if pinned { "Unpin" } else { "Pin" }, false).on_click(cx.listener(move |this, _, _, cx| this.toggle_pin(id, cx))))
-                    .child(menu_item("mute", ic::MUTE, if muted { "Unmute" } else { "Mute" }, false).on_click(cx.listener(move |this, _, _, cx| this.toggle_mute(id, cx))))
-                    .child(menu_item("read", ic::UNREAD, if unread { "Mark as Read" } else { "Mark as Unread" }, false).on_click(cx.listener(move |this, _, _, cx| this.toggle_read(id, cx))))
-                    .child(menu_item("archive", ic::ARCHIVE, if archived { "Unarchive" } else { "Archive" }, false).on_click(cx.listener(move |this, _, _, cx| this.toggle_archive(id, cx))));
+                for (key, title, _, icon) in self.chat_menu_items(id)? {
+                    panel = panel.child(menu_item(key, icon, title, false).on_click(cx.listener(move |this, _, window, cx| {
+                        this.chat_menu_action(id, key, window, cx);
+                    })));
+                }
             }
         }
 
@@ -1621,26 +1695,27 @@ fn shorten(text: &str, max: usize) -> String {
     out
 }
 
-/// Message text with formatting and links. Unlike the shared `rich_text`,
-/// link clicks go to `open` (with whether the link is an "@mention") so
-/// Telegram links and mentions can open inside the app.
+/// Flatten the selection and the formatting together so a highlight can
+/// cross links, code, and custom emoji without replacing their styles.
 fn linked_text(
-    id: ElementId,
+    this: &Hotline,
+    view: gpui::WeakEntity<Hotline>,
+    message: &Message,
     text: &RichText,
     outgoing: bool,
-    open: impl Fn(&SharedString, bool, &mut Window, &mut App) + 'static,
     emoji: Vec<stickers::InlineEmoji>,
 ) -> AnyElement {
-    // Without links there is nothing to route: the shared renderer does it.
-    if !text.entities.iter().any(|(_, entity)| matches!(entity, Entity::Link(_))) && emoji.is_empty() {
-        return rich_text(id, text, outgoing);
-    }
+    let id = message.id;
+    let selectable = this.store.chats.get(&message.chat_id).is_some_and(|chat| !chat.protected)
+        && this.message_props(message).copy;
+    let selected = this.selected_range(id);
     // Custom emoji are drawn over their placeholder, which turns invisible
     // once the picture is ready.
     let hidden = stickers::hidden_ranges(&emoji);
 
     // Entities may nest or overlap; flatten into disjoint styled segments.
     let mut cuts: Vec<usize> = text.entities.iter().flat_map(|(r, _)| [r.start, r.end]).collect();
+    cuts.extend(selected.iter().flat_map(|r| [r.start, r.end]));
     cuts.extend(hidden.iter().flat_map(|r| [r.start, r.end]));
     cuts.sort_unstable();
     cuts.dedup();
@@ -1678,7 +1753,7 @@ fn linked_text(
                     style.fade_out = Some(0.85);
                 }
                 Entity::Quote => style.font_style = Some(FontStyle::Italic),
-                Entity::Accent => style.color = Some(link_color),
+                Entity::DateTime(_) | Entity::Accent => style.color = Some(link_color),
                 Entity::Link(url) => {
                     style.color = Some(link_color);
                     // Mentions read as names, not as underlined addresses.
@@ -1697,6 +1772,10 @@ fn linked_text(
         if hidden.iter().any(|r| r.start <= segment.start && segment.end <= r.end) {
             styled = true;
             style.color = Some(stickers::transparent());
+        }
+        if selected.as_ref().is_some_and(|r| r.contains(&segment.start)) {
+            styled = true;
+            style.background_color = Some(if outgoing { theme::hexa(0xffffff, 0.32) } else { theme::SELECTION }.into());
         }
         if styled {
             if is_code {
@@ -1717,15 +1796,32 @@ fn linked_text(
         links.iter().map(|(range, url)| (url.clone(), text.text[range.clone()].starts_with('@'))).collect();
     let ranges: Vec<_> = links.into_iter().map(|(range, _)| range).collect();
     let layout = styled.layout().clone();
-    let text = InteractiveText::new(id, styled).on_click(ranges, move |ix, window, cx: &mut App| {
-        if let Some((url, mention)) = targets.get(ix) {
-            open(url, *mention, window, cx);
-        }
-    });
-    if emoji.is_empty() {
-        return text.into_any_element();
+    let child = if ranges.is_empty() {
+        styled.into_any_element()
+    } else {
+        let target_view = view.clone();
+        InteractiveText::new(ElementId::NamedInteger("message-text".into(), id as u64), styled)
+            .on_click(ranges, move |ix, _, cx| {
+                if let Some((url, mention)) = targets.get(ix) {
+                    target_view.update(cx, |this, cx| {
+                        if this.menu.is_none() && this.selected_range(id).is_none() {
+                            this.open_link(url, *mention, cx);
+                        }
+                    }).ok();
+                }
+            })
+            .into_any_element()
+    };
+    let child = if emoji.is_empty() {
+        child
+    } else {
+        div().relative().child(child).child(stickers::emoji_overlay(layout.clone(), emoji)).into_any_element()
+    };
+    if !selectable {
+        return child;
     }
-    div().relative().child(text).child(stickers::emoji_overlay(layout, emoji)).into_any_element()
+    let active = this.selection.as_ref().is_some_and(|s| s.id == id);
+    super::selection::selectable(view, id, text.text.clone(), layout, child, active)
 }
 
 /// Name to show for a message's author ("You" for our own).

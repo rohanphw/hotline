@@ -109,6 +109,7 @@ impl Hotline {
             return;
         }
         self.app_lock.locked = true;
+        self.selection = None;
         self.open_when_ready.clear();
         self.menu = None;
         self.notice = None;

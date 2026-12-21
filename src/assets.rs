@@ -45,6 +45,7 @@ fn icon(name: &str) -> Option<&'static str> {
         "play" => solid!(r#"<path d="M8 5.200v13.600a.8.8 0 0 0 1.220.680l10.900-6.800a.8.8 0 0 0 0-1.360L9.220 4.520A.8.8 0 0 0 8 5.200Z"/>"#),
         "file" => stroke!(r#"<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/>"#),
         "download" => stroke!(r#"<path d="M12 4v11"/><path d="m7 11 5 5 5-5"/><path d="M5 20h14"/>"#),
+        "quote" => stroke!(r#"<path d="M3 6h6M3 12h12M3 18h18M14 5h1v2l-1 2M19 5h1v2l-1 2"/>"#),
         "reply" => stroke!(r#"<path d="m9 7-5 5 5 5"/><path d="M4 12h9a7 7 0 0 1 7 7"/>"#),
         "close" => stroke!(r#"<path d="m6 6 12 12"/><path d="M18 6 6 18"/>"#),
         "edit" => stroke!(r#"<path d="M4 20h4L19 9l-4-4L4 16Z"/><path d="m13.500 6.500 4 4"/>"#),

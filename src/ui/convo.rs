@@ -98,6 +98,7 @@ pub(super) struct Props {
     pub pin: bool,
     pub forward: bool,
     pub copy: bool,
+    pub reply: bool,
     pub delete_self: bool,
     pub delete_all: bool,
 }
@@ -1401,6 +1402,7 @@ impl Hotline {
             pin: sent && !message.is_service() && chat.is_some_and(|c| self.can_pin_here(c)),
             forward: sent && open && !message.is_service(),
             copy: open,
+            reply: sent && !message.is_service(),
             delete_self: private || basic,
             delete_all: message.outgoing || private || admin,
         }
@@ -1420,12 +1422,15 @@ impl Hotline {
     pub(super) fn fetch_props(&mut self, message_id: i64, cx: &mut Context<Self>) {
         self.convo.props = None;
         let Some(message) = self.store.find_message(message_id).filter(|m| m.sending == Sending::Sent) else { return };
+        let Some(open) = &self.store.open else { return };
+        let (chat, epoch) = (open.chat_id, open.epoch);
         let response = self.store.td.request(json!({
             "@type": "getMessageProperties", "chat_id": message.chat_id, "message_id": message_id,
         }));
         cx.spawn(async move |this, cx| {
             let Ok(found) = response.await else { return };
             this.update(cx, |this, cx| {
+                if !this.store.window_is(chat, epoch) { return; }
                 let Some(message) = this.store.find_message(message_id) else { return };
                 let flag = |name: &str| found[name].as_bool().unwrap_or(false);
                 let props = Props {
@@ -1433,6 +1438,7 @@ impl Hotline {
                     pin: flag("can_be_pinned") && this.pins_here(),
                     forward: flag("can_be_forwarded"),
                     copy: flag("can_be_copied"),
+                    reply: flag("can_be_replied"),
                     delete_self: flag("can_be_deleted_only_for_self"),
                     delete_all: flag("can_be_deleted_for_all_users"),
                 };
@@ -1798,6 +1804,8 @@ impl Hotline {
             self.store.set_thread_root(group_id, info);
         }
         self.reply_to = None;
+        self.reply_quote = None;
+        self.selection = None;
         self.editing = None;
         self.at_bottom = true;
         self.composer.update(cx, |input, cx| {

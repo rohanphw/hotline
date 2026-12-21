@@ -359,6 +359,7 @@ pub enum Entity {
     Pre,
     Spoiler,
     Quote,
+    DateTime(Value),
     /// Clickable; the string is the URL to open.
     Link(SharedString),
     /// Highlighted but not a URL (hashtags, bot commands).
@@ -464,6 +465,7 @@ impl RichText {
             }
             let slice = &text[start..end];
             let kind = match st(&e["type"]["@type"]) {
+                "textEntityTypeDateTime" => Entity::DateTime(e["type"].clone()),
                 "textEntityTypeBold" => Entity::Bold,
                 "textEntityTypeItalic" => Entity::Italic,
                 "textEntityTypeUnderline" => Entity::Underline,
@@ -948,6 +950,7 @@ pub struct Store {
     pub auth: Auth,
     pub connection: Connection,
     pub me: i64,
+    pub quote_limit: usize,
     pub users: HashMap<i64, User>,
     pub bot_info: HashMap<i64, BotInfo>,
     pub inline_keyboards: HashMap<(i64, i64), Value>,
@@ -1010,6 +1013,7 @@ impl Store {
             auth: Auth::Starting,
             connection: Connection::Connecting,
             me: 0,
+            quote_limit: 1024,
             users: HashMap::new(),
             bot_info: HashMap::new(),
             inline_keyboards: HashMap::new(),
@@ -1597,7 +1601,12 @@ impl Store {
                     .map(int).filter(|id| *id != 0).collect();
             }
             "updateOption" => {
-                if st(&update["name"]) == "my_id" {
+                if st(&update["name"]) == "message_reply_quote_length_max" {
+                    if let Some(limit) = update["value"]["value"].as_u64().filter(|n| *n > 0) {
+                        self.quote_limit = limit as usize;
+                    }
+                    changes.repaint = false;
+                } else if st(&update["name"]) == "my_id" {
                     self.me = int(&update["value"]["value"]);
                 } else {
                     changes.repaint = false;

@@ -81,14 +81,20 @@ impl Recorded {
         }
     }
 
-    fn send_request(&self, chat_id: i64, thread: Option<(i64, i32)>, reply: Option<i64>) -> (Value, &'static str) {
+    fn send_request(
+        &self,
+        chat_id: i64,
+        thread: Option<(i64, i32)>,
+        reply: Option<i64>,
+        quote: Option<&Value>,
+    ) -> (Value, &'static str) {
         let (content, uploading) = match self {
             Recorded::Voice(note) => (voice_content(note), "chatActionUploadingVoiceNote"),
             Recorded::Video(note) => (video_content(note), "chatActionUploadingVideoNote"),
         };
         let mut request = json!({"@type": "sendMessage", "chat_id": chat_id, "input_message_content": content});
         if let Some(reply) = reply {
-            request["reply_to"] = json!({"@type": "inputMessageReplyToMessage", "message_id": reply});
+            request["reply_to"] = super::reply_target(reply, quote);
         }
         if let Some((thread_id, topic)) = thread {
             super::convo::logic::decorate_thread_send(&mut request, thread_id, topic);
@@ -683,6 +689,7 @@ impl Hotline {
         active.phase = Phase::Sending;
         let id = active.id;
         let reply = self.reply_to;
+        let quote = self.reply_quote.clone();
         cx.notify();
         // Completing the file waits for the encoder: off the main thread.
         let completing = cx.background_executor().spawn(async move {
@@ -693,12 +700,19 @@ impl Hotline {
         });
         cx.spawn(async move |this, cx| {
             let result = completing.await;
-            this.update(cx, |this, cx| this.recorder_completed(id, reply, result, cx)).ok();
+            this.update(cx, |this, cx| this.recorder_completed(id, reply, quote, result, cx)).ok();
         })
         .detach();
     }
 
-    fn recorder_completed(&mut self, id: u64, reply: Option<i64>, result: Result<Recorded, String>, cx: &mut Context<Self>) {
+    fn recorder_completed(
+        &mut self,
+        id: u64,
+        reply: Option<i64>,
+        quote: Option<Value>,
+        result: Result<Recorded, String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(active) = self.recorder.active.take_if(|active| active.id == id) else {
             // Cancelled while the file was being completed.
             if let Ok(recorded) = result {
@@ -723,9 +737,10 @@ impl Hotline {
             recorded.delete();
             return self.show_notice("That was too short to send.", cx);
         }
-        let (request, uploading) = recorded.send_request(chat_id, thread, reply);
-        if self.reply_to == reply {
+        let (request, uploading) = recorded.send_request(chat_id, thread, reply, quote.as_ref());
+        if self.reply_to == reply && self.reply_quote == quote {
             self.reply_to = None;
+            self.reply_quote = None;
         }
         self.recorder_chat_action(chat_id, thread, json!({"@type": uploading, "progress": 0}));
         let response = self.store.td.request(request);
@@ -1015,13 +1030,17 @@ mod tests {
         let voice = Recorded::Voice(VoiceNote { path: "/tmp/a.ogg".into(), millis: 7_600, waveform: vec![] });
         let video = Recorded::Video(VideoNote { path: "/tmp/a.mp4".into(), thumbnail: None, millis: 12_300 });
         for (note, kind) in [(voice, "inputMessageVoiceNote"), (video, "inputMessageVideoNote")] {
+            let quote = json!({"@type":"inputTextQuote","text":super::super::emoji_text("hi", &[]),"position":2});
+            let (quoted, _) = note.send_request(-100, Some((7, 0)), Some(42), Some(&quote));
+            assert_eq!(quoted["reply_to"]["message_id"], 42);
+            assert_eq!(quoted["reply_to"]["quote"], quote);
             for (thread, reply, expected_reply) in [
                 ((7, 7), None, None),
                 ((7, 7), Some(42), Some(42)),
                 ((7, 0), None, Some(7)),
                 ((7, 0), Some(42), Some(42)),
             ] {
-                let (request, _) = note.send_request(-100, Some(thread), reply);
+                let (request, _) = note.send_request(-100, Some(thread), reply, None);
                 assert_eq!(request["@type"], "sendMessage");
                 assert_eq!(request["chat_id"], -100);
                 assert_eq!(request["input_message_content"]["@type"], kind);

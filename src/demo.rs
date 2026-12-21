@@ -693,6 +693,11 @@ impl Demo {
                 }
                 if request["reply_to"]["message_id"].is_i64() {
                     new["reply_to"] = json!({"@type": "messageReplyToMessage", "chat_id": chat_id, "message_id": request["reply_to"]["message_id"]});
+                    if let Some(mut quote) = request["reply_to"].get("quote").cloned() {
+                        quote["@type"] = json!("textQuote");
+                        quote["is_manual"] = json!(true);
+                        new["reply_to"]["quote"] = quote;
+                    }
                 }
                 if let Some((_, messages)) = state.history.iter_mut().find(|(id, _)| *id == chat_id) {
                     messages.push(new.clone());

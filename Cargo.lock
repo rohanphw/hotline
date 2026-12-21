@@ -2083,7 +2083,7 @@ dependencies = [
 
 [[package]]
 name = "hotline"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "async-channel",

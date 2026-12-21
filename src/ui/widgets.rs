@@ -27,6 +27,7 @@ pub mod ic {
     pub const PLAY: &str = "icons/play.svg";
     pub const FILE: &str = "icons/file.svg";
     pub const DOWNLOAD: &str = "icons/download.svg";
+    pub const QUOTE: &str = "icons/quote.svg";
     pub const REPLY: &str = "icons/reply.svg";
     pub const CLOSE: &str = "icons/close.svg";
     pub const EDIT: &str = "icons/edit.svg";
@@ -268,7 +269,7 @@ pub fn rich_text(id: impl Into<ElementId>, text: &RichText, outgoing: bool) -> A
                     style.fade_out = Some(0.85);
                 }
                 Entity::Quote => style.font_style = Some(FontStyle::Italic),
-                Entity::Accent => style.color = Some(link_color),
+                Entity::DateTime(_) | Entity::Accent => style.color = Some(link_color),
                 Entity::Link(url) => {
                     style.color = Some(link_color);
                     if outgoing {

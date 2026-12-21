@@ -15,7 +15,10 @@ mod inline;
 pub mod lifecycle;
 mod manage;
 mod motion;
+mod native_menu;
 mod player;
+mod quote;
+mod selection;
 mod reactions;
 mod recorder;
 mod picker;
@@ -64,6 +67,7 @@ actions!(
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new("cmd-c", crate::input::Copy, None),
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-h", HideApp, None),
         KeyBinding::new("cmd-m", Minimize, None),
@@ -275,6 +279,14 @@ pub struct Menu {
     pub target: MenuTarget,
 }
 
+fn reply_target(id: i64, quote: Option<&Value>) -> Value {
+    let mut target = json!({"@type": "inputMessageReplyToMessage", "message_id": id});
+    if let Some(quote) = quote {
+        target["quote"] = quote.clone();
+    }
+    target
+}
+
 pub struct Hotline {
     store: Store,
     app_lock: app_lock::State,
@@ -314,6 +326,9 @@ pub struct Hotline {
     // Chat
     composer: Entity<TextInput>,
     reply_to: Option<i64>,
+    reply_quote: Option<Value>,
+    selection: Option<selection::Selection>,
+    menu_request: u64,
     editing: Option<i64>,
     at_bottom: bool,
     last_typing_sent: Option<Instant>,
@@ -525,6 +540,9 @@ impl Hotline {
             exhausted_lists: HashSet::new(),
             composer,
             reply_to: None,
+            reply_quote: None,
+            selection: None,
+            menu_request: 0,
             editing: None,
             at_bottom: true,
             last_typing_sent: None,
@@ -1167,6 +1185,8 @@ impl Hotline {
         self.recorder_chat_opened(chat_id, cx);
         self.retract_notification(chat_id, 0, cx);
         self.reply_to = None;
+        self.reply_quote = None;
+        self.selection = None;
         self.editing = None;
         self.at_bottom = true;
 
@@ -1258,6 +1278,8 @@ impl Hotline {
         self.save_draft(cx);
         self.store.close_chat();
         self.reply_to = None;
+        self.reply_quote = None;
+        self.selection = None;
         self.editing = None;
         self.composer.update(cx, |input, cx| input.clear(cx));
         cx.notify();
@@ -1402,7 +1424,7 @@ impl Hotline {
                 "@type": "sendMessage", "chat_id": chat_id, "input_message_content": content,
             });
             if let Some(reply) = self.reply_to.take() {
-                request["reply_to"] = json!({"@type": "inputMessageReplyToMessage", "message_id": reply});
+                request["reply_to"] = reply_target(reply, self.reply_quote.take().as_ref());
             }
             if let Some(id) = effect {
                 request["options"] = picker::effect_options(id);
@@ -1449,9 +1471,28 @@ impl Hotline {
 
     // -- message actions ----------------------------------------------------
 
+    fn start_quote(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let Some(range) = self.selected_range(id) else {
+            self.show_notice("Select the text again", cx);
+            return;
+        };
+        let Some(message) = self.store.find_message(id) else { return };
+        if !self.message_props(message).reply { return; }
+        match quote::build(message, range, self.store.quote_limit) {
+            Ok(quote) => {
+                self.start_reply(id, window, cx);
+                self.reply_quote = Some(quote);
+            }
+            Err(error) => self.show_notice(error, cx),
+        }
+    }
+
     fn start_reply(&mut self, message_id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         self.editing = None;
+        self.selection = None;
+        self.reply_quote = None;
         self.reply_to = Some(message_id);
         self.focus_composer(window, cx);
         cx.notify();
@@ -1462,6 +1503,8 @@ impl Hotline {
         let Some(message) = self.store.find_message(message_id) else { return };
         let text = message.markdown_source();
         self.reply_to = None;
+        self.reply_quote = None;
+        self.selection = None;
         self.editing = Some(message_id);
         self.composer.update(cx, |input, cx| input.set_draft(text, cx));
         self.focus_composer(window, cx);
@@ -1486,13 +1529,19 @@ impl Hotline {
             self.composer.update(cx, |input, cx| input.clear(cx));
         }
         self.reply_to = None;
+        self.reply_quote = None;
+        self.selection = None;
         cx.notify();
     }
 
     fn copy_message(&mut self, message_id: i64, cx: &mut Context<Self>) {
         self.menu = None;
-        if let Some(message) = self.store.find_message(message_id) {
-            cx.write_to_clipboard(ClipboardItem::new_string(message.copy_text().to_string()));
+        if let Some(message) = self.store.find_message(message_id).filter(|m| self.message_props(m).copy) {
+            let text = message.copy_text();
+            let range = self.selected_range(message_id);
+            if let Some(slice) = text.get(range.unwrap_or(0..text.len())) {
+                cx.write_to_clipboard(ClipboardItem::new_string(slice.to_string()));
+            }
         }
         cx.notify();
     }
@@ -1677,6 +1726,8 @@ impl Hotline {
             // One screen back; closes the panel from its first screen.
             self.info_back(cx);
         } else if self.dismiss_bot_menu(cx) {
+        } else if self.selection.take().is_some() {
+            cx.notify();
         } else if self.reply_to.is_some() || self.editing.is_some() {
             self.cancel_compose_mode(cx);
         } else if self.results.is_some() || !self.search.read(cx).is_empty() {
@@ -1810,7 +1861,7 @@ impl Render for Hotline {
         let frame = frame_log::begin();
         let ready = self.store.auth == Auth::Ready;
         self.track_motion();
-        if self.attachments.as_ref().is_some_and(|p| !p.matches(&self.store, self.reply_to)) {
+        if self.attachments.as_ref().is_some_and(|p| !p.matches(&self.store, self.reply_to, self.reply_quote.as_ref())) {
             self.cancel_attachments(cx);
         }
         self.sync_modal_focus(window, cx);
@@ -1833,6 +1884,21 @@ impl Render for Hotline {
                     this.lock_activity(cx);
                     if this.app_lock.locked { cx.stop_propagation(); }
                 })))
+            .capture_any_mouse_down(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                this.menu_request += 1;
+                if event.button == gpui::MouseButton::Left && this.menu.is_none() && this.selection.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &crate::input::Copy, _, cx| {
+                if !this.app_lock.locked && let Some(id) = this.selection.as_ref().map(|s| s.id)
+                    && this.selected_range(id).is_some()
+                {
+                    this.copy_message(id, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             .on_key_down(cx.listener(Self::navigate))
             .on_action(cx.listener(|this, _: &FocusChats, window, cx| this.focus_chats(window, cx)))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| this.focus_composer(window, cx)))
