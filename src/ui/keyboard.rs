@@ -48,7 +48,7 @@ fn row(ids: &[i64], cursor: Option<i64>, step: isize) -> Option<usize> {
 impl Hotline {
     pub(super) fn sync_modal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let call = self.call_in_front();
-        let dialog = self.attachments.is_some() || self.secret.sheet.is_some() || self.convo_overlay_open() || self.topics_overlay_open() || self.schedule_open() || self.chat_alerts_open();
+        let dialog = self.attachments.is_some() || self.secret.sheet.is_some() || self.convo_overlay_open() || self.topics_overlay_open() || self.polls_open() || self.schedule_open() || self.chat_alerts_open() || self.payments_open() || self.call_history_open() || self.colour_picker_open();
         let keys = &mut self.keyboard;
         for (visible, handle, saved) in [
             (call, &keys.call, &mut keys.call_return),
@@ -96,10 +96,15 @@ impl Hotline {
             || self.create.open
             || self.convo_overlay_open()
             || self.message_tools_open()
+            || self.bot_request_open()
             || self.topics_overlay_open()
+            || self.polls_open()
             || self.saved_open()
             || self.schedule_open()
             || self.chat_alerts_open()
+            || self.payments_open()
+            || self.call_history_open()
+            || self.colour_picker_open()
             || self.picker_is_open()
     }
 
@@ -246,9 +251,12 @@ impl Hotline {
             || matches!(key, "up" | "down")
                 && (self.settings.open
                     || self.chat_alerts_open()
+                    || self.call_history_open()
+                    || self.payments_open()
                     || self.menu.is_some()
                     || self.picker_is_open()
                     || self.topics_overlay_open()
+                    || self.polls_open()
                     || self.saved_open()
                     || self.convo_overlay_open()
                     || self.attachments.is_some()

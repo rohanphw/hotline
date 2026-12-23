@@ -233,7 +233,10 @@ impl Hotline {
                     })),
             )
             .child(
-                div().flex_none().pt(px(6.)).pb(px(12.)).flex().justify_center().child(
+                div().flex_none().pt(px(6.)).pb(px(12.)).flex().flex_col().items_center().gap(px(4.)).child(
+                    icon_button("open-recent-calls", ic::PHONE, 40.)
+                        .on_click(cx.listener(|this, _, _, cx| this.open_call_history(cx))),
+                ).child(
                     icon_button("open-settings", ic::SETTINGS, 40.)
                         .when(self.settings.open, |b| b.bg(theme::accent_soft()))
                         .on_click(cx.listener(|this, _, window, cx| {

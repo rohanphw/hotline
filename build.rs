@@ -161,4 +161,6 @@ fn main() {
     link_calls_engine(brew);
     println!("cargo:rustc-link-lib=dylib=z");
     println!("cargo:rustc-link-lib=dylib=c++");
+    // Mini Apps look up WKWebView at runtime; the class must be loaded.
+    println!("cargo:rustc-link-lib=framework=WebKit");
 }

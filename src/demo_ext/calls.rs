@@ -17,6 +17,8 @@ struct Created {
     joined: bool,
     muted: bool,
     camera: bool,
+    /// A running recording, and whether it includes video.
+    recording: Option<bool>,
 }
 
 struct State {
@@ -40,6 +42,7 @@ fn call_json(call: &Created) -> Value {
         "is_rtmp_stream": false, "is_joined": call.joined, "need_rejoin": false, "is_owned": true,
         "can_be_managed": true, "participant_count": call.joined as i32, "can_enable_video": true,
         "is_my_video_enabled": call.camera, "mute_new_participants": false,
+        "record_duration": call.recording.map_or(0, |_| 1), "is_video_recorded": call.recording == Some(true),
     })
 }
 
@@ -87,7 +90,7 @@ pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
             }
             let id = state.next;
             state.next += 1;
-            let call = Created { id, chat_id, title, active: true, joined: false, muted: true, camera: false };
+            let call = Created { id, chat_id, title, active: true, joined: false, muted: true, camera: false, recording: None };
             let updates = vec![call_update(&call), chat_update(chat_id, id, false)];
             state.calls.push(call);
             return Some((json!({"@type": "groupCallId", "id": id}), updates));
@@ -130,9 +133,25 @@ pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
             call.title = title;
             (ok(), vec![call_update(call)])
         }
+        "startGroupCallRecording" => {
+            if !call.active || call.recording.is_some() {
+                return Some((failure("GROUPCALL_NOT_MODIFIED"), vec![]));
+            }
+            call.recording = Some(request["record_video"].as_bool().unwrap_or(false));
+            (ok(), vec![call_update(call)])
+        }
+        "endGroupCallRecording" => {
+            if call.recording.take().is_none() {
+                return Some((failure("GROUPCALL_NOT_MODIFIED"), vec![]));
+            }
+            (ok(), vec![call_update(call)])
+        }
+        // The demo user is never muted by an admin; a raised hand changes nothing.
+        "toggleGroupCallParticipantIsHandRaised" => (ok(), vec![]),
         "endGroupCall" => {
             call.active = false;
             call.joined = false;
+            call.recording = None;
             let updates = vec![call_update(call), chat_update(call.chat_id, 0, false)];
             (ok(), updates)
         }
@@ -179,6 +198,14 @@ mod tests {
         assert_eq!(updates[0]["group_call"]["title"], "Standup");
         let long = "x".repeat(65);
         assert_eq!(ask(json!({"@type": "setVideoChatTitle", "group_call_id": id, "title": long})).0["@type"], "error");
+
+        let (_, updates) = ask(json!({"@type": "startGroupCallRecording", "group_call_id": id, "title": "", "record_video": true}));
+        assert_eq!(updates[0]["group_call"]["is_video_recorded"], true);
+        assert!(updates[0]["group_call"]["record_duration"].as_i64().unwrap() > 0);
+        assert_eq!(ask(json!({"@type": "startGroupCallRecording", "group_call_id": id, "title": ""})).0["@type"], "error");
+        let (_, updates) = ask(json!({"@type": "endGroupCallRecording", "group_call_id": id}));
+        assert_eq!(updates[0]["group_call"]["record_duration"], 0);
+        assert_eq!(ask(json!({"@type": "endGroupCallRecording", "group_call_id": id})).0["@type"], "error");
 
         let (_, updates) = ask(json!({"@type": "endGroupCall", "group_call_id": id}));
         assert_eq!(of_type(&updates, "updateGroupCall")[0]["group_call"]["is_active"], false);

@@ -52,6 +52,8 @@ fn main() {
     let app = application().with_assets(assets::Assets);
     // Clicking the Dock icon while the window is closed brings it back.
     app.on_reopen(ui::lifecycle::reopen);
+    // tg:// and t.me links from macOS wait here until the window exists.
+    app.on_open_urls(ui::links::receive);
     app.run(move |cx: &mut App| {
         if !cx.app_path().is_ok_and(|path| path.extension().is_some_and(|ext| ext == "app")) {
             ui::lifecycle::set_dock_icon();
@@ -137,11 +139,22 @@ fn main() {
                 ui::lifecycle::install(window, cx);
                 // Clicking a notification opens that chat.
                 cx.on_system_notification_response(move |response, cx| {
+                    // A typed reply only lands here if it beat quick reply's
+                    // install at launch; it is reported, and the chat opens.
+                    ui::quick_reply::missed(&response.tag, response.action_id.as_deref());
                     ui::lifecycle::show(window, cx);
                     window
                         .update(cx, |view, window, cx| view.open_notification(&response.tag, window, cx))
                         .ok();
                 });
+                // Replies typed into banners. Must follow the line above, which
+                // installs GPUI's delegate that quick reply forwards to.
+                ui::quick_reply::install(cx, move |reply, cx| {
+                    if window.update(cx, |view, _, cx| view.quick_reply(reply.clone(), cx)).is_err() {
+                        ui::quick_reply::refuse(&reply);
+                    }
+                });
+                ui::links::deliver_to(window, cx);
                 anyhow::Ok(())
             })
         })

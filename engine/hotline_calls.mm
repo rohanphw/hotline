@@ -3,10 +3,12 @@
 #include "hotline_calls.h"
 
 #import <AVFoundation/AVFoundation.h>
+#import <CoreAudio/CoreAudio.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreVideo/CoreVideo.h>
 
 #include <array>
+#include <set>
 #include <thread>
 #include "BroadcastAudioCore.h"
 #include "BroadcastVideoDecoder.h"
@@ -156,6 +158,181 @@ webrtc::scoped_refptr<webrtc::AudioDeviceModule> createAudioDevice(webrtc::TaskQ
     return webrtc::CreateAudioDeviceModule(webrtc::CreateEnvironment(factory), webrtc::AudioDeviceModule::kPlatformDefaultAudio);
 }
 
+// -- devices chosen in Settings ----------------------------------------------
+
+struct MediaSettings {
+    std::string input;
+    std::string output;
+    std::string camera;
+    bool noiseSuppression = true;
+};
+
+// Guards the settings and the registries of running calls below. Taken
+// before a call's or group's own mutex, never after.
+std::mutex &mediaMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+MediaSettings &mediaSettings() {
+    static MediaSettings settings;
+    return settings;
+}
+
+std::set<hc_call *> &liveCalls() {
+    static std::set<hc_call *> calls;
+    return calls;
+}
+
+MediaSettings currentMedia() {
+    std::lock_guard<std::mutex> lock(mediaMutex());
+    return mediaSettings();
+}
+
+struct DeviceEntry {
+    std::string id;
+    std::string name;
+    bool isDefault = false;
+};
+
+template <typename T>
+bool audioProperty(AudioObjectID object, AudioObjectPropertySelector selector, AudioObjectPropertyScope scope, T &out) {
+    AudioObjectPropertyAddress address = {selector, scope, 0};
+    UInt32 size = sizeof(T);
+    return AudioObjectGetPropertyData(object, &address, 0, nullptr, &size, &out) == noErr && size == sizeof(T);
+}
+
+std::string audioString(AudioObjectID object, AudioObjectPropertySelector selector) {
+    CFStringRef text = nullptr;
+    if (!audioProperty(object, selector, kAudioObjectPropertyScopeGlobal, text) || !text) {
+        return {};
+    }
+    const char *utf8 = [(__bridge NSString *)text UTF8String];
+    std::string result = utf8 ? utf8 : "";
+    CFRelease(text);
+    return result;
+}
+
+bool hasChannels(AudioObjectID device, bool input) {
+    AudioObjectPropertyAddress address = {
+        kAudioDevicePropertyStreamConfiguration, input ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput, 0};
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(device, &address, 0, nullptr, &size) != noErr || size < sizeof(AudioBufferList)) {
+        return false;
+    }
+    std::vector<uint8_t> storage(size);
+    auto list = reinterpret_cast<AudioBufferList *>(storage.data());
+    if (AudioObjectGetPropertyData(device, &address, 0, nullptr, &size, list) != noErr) {
+        return false;
+    }
+    for (UInt32 i = 0; i < list->mNumberBuffers; ++i) {
+        if (list->mBuffers[i].mNumberChannels > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Visible CoreAudio devices that can record (`input`) or play, by UID: the
+// same ids tgcalls matches when switching WebRTC's devices.
+std::vector<DeviceEntry> audioDevices(bool input) {
+    std::vector<DeviceEntry> result;
+    AudioObjectPropertyAddress address = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, 0};
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &address, 0, nullptr, &size) != noErr) {
+        return result;
+    }
+    std::vector<AudioObjectID> ids(size / sizeof(AudioObjectID));
+    if (ids.empty() || AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, nullptr, &size, ids.data()) != noErr) {
+        return result;
+    }
+    ids.resize(size / sizeof(AudioObjectID));
+    AudioObjectID fallback = kAudioObjectUnknown;
+    audioProperty(kAudioObjectSystemObject,
+        input ? kAudioHardwarePropertyDefaultInputDevice : kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal, fallback);
+    for (const auto device : ids) {
+        UInt32 hidden = 0;
+        if (audioProperty(device, kAudioDevicePropertyIsHidden, kAudioObjectPropertyScopeGlobal, hidden) && hidden) {
+            continue;
+        }
+        if (!hasChannels(device, input)) {
+            continue;
+        }
+        DeviceEntry entry;
+        entry.id = audioString(device, kAudioDevicePropertyDeviceUID);
+        if (entry.id.empty()) {
+            continue;
+        }
+        entry.name = audioString(device, kAudioObjectPropertyName);
+        if (entry.name.empty()) {
+            entry.name = entry.id;
+        }
+        entry.isDefault = device == fallback;
+        result.push_back(std::move(entry));
+    }
+    return result;
+}
+
+std::vector<DeviceEntry> cameras() {
+    std::vector<DeviceEntry> result;
+    @autoreleasepool {
+        AVCaptureDevice *fallback = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+        for (AVCaptureDevice *device in [AVCaptureDevice devicesWithMediaType:AVMediaTypeVideo]) {
+            const char *uid = device.uniqueID.UTF8String;
+            const char *name = device.localizedName.UTF8String;
+            if (!uid || !*uid) {
+                continue;
+            }
+            DeviceEntry entry;
+            entry.id = uid;
+            entry.name = name && *name ? name : uid;
+            entry.isDefault = fallback && [fallback.uniqueID isEqualToString:device.uniqueID];
+            result.push_back(std::move(entry));
+        }
+    }
+    return result;
+}
+
+// The chosen audio device if it is present, else "".
+std::string chosenAudio(const std::string &wanted, bool input) {
+    if (wanted.empty()) {
+        return {};
+    }
+    for (const auto &device : audioDevices(input)) {
+        if (device.id == wanted) {
+            return wanted;
+        }
+    }
+    return {};
+}
+
+// What to switch a running call to: the chosen device, or else the current
+// system default by its id (WebRTC on macOS has no "default" to go back to).
+std::string switchAudioTarget(const std::string &wanted, bool input) {
+    std::string fallback;
+    for (const auto &device : audioDevices(input)) {
+        if (!wanted.empty() && device.id == wanted) {
+            return wanted;
+        }
+        if (device.isDefault) {
+            fallback = device.id;
+        }
+    }
+    return fallback;
+}
+
+// The chosen camera if it is connected, else "" (the default camera).
+std::string chosenCamera(const std::string &wanted) {
+    if (wanted.empty()) {
+        return {};
+    }
+    @autoreleasepool {
+        NSString *uid = [NSString stringWithUTF8String:wanted.c_str()];
+        return uid && [AVCaptureDevice deviceWithUniqueID:uid] ? wanted : std::string();
+    }
+}
+
 } // namespace
 
 struct hc_call {
@@ -168,6 +345,8 @@ struct hc_call {
     // The capture is set to a screen or window (sharing, or stopped sharing
     // with the camera off), not the camera.
     bool onScreen = false;
+    // The camera chosen in Settings, "" for the default one. Under `mutex`.
+    std::string cameraId;
 
     // Create the capture for the camera, or for a screen when `screen` is given.
     void ensureCapture(const char *screen = nullptr) {
@@ -176,7 +355,7 @@ struct hc_call {
         }
         onScreen = screen != nullptr;
         capture = tgcalls::VideoCaptureInterface::Create(
-            tgcalls::StaticThreads::getThreads(), screen ? screen : "", screen != nullptr);
+            tgcalls::StaticThreads::getThreads(), screen ? std::string(screen) : cameraId, screen != nullptr);
         capture->setOutput(localSink);
         auto shared = events;
         capture->setOnFatalError([shared] {
@@ -186,6 +365,16 @@ struct hc_call {
                 }
             });
         });
+    }
+
+    // A different camera was chosen: switch now unless a screen is being sent.
+    void switchCamera(const std::string &id) {
+        std::lock_guard<std::mutex> lock(mutex);
+        cameraId = id;
+        if (capture && !onScreen) {
+            capture->switchToDevice(cameraId, false);
+            instance->sendVideoDeviceUpdated();
+        }
     }
 };
 
@@ -258,8 +447,12 @@ hc_call *hc_call_start(const hc_config *config, const hc_events *table) {
     auto events = std::make_shared<Events>();
     events->table = *table;
 
+    const MediaSettings media = currentMedia();
     auto call = new hc_call();
     call->events = events;
+    if (!config->silent) {
+        call->cameraId = chosenCamera(media.camera);
+    }
     call->remoteSink = std::make_shared<FrameSink>(events, HC_SOURCE_REMOTE);
     call->localSink = std::make_shared<FrameSink>(events, HC_SOURCE_LOCAL);
 
@@ -272,7 +465,7 @@ hc_call *hc_call_start(const hc_config *config, const hc_events *table) {
     settings.dataSaving = tgcalls::DataSaving::Never;
     settings.enableP2P = config->allow_p2p != 0;
     settings.enableAEC = true;
-    settings.enableNS = true;
+    settings.enableNS = media.noiseSuppression;
     settings.enableAGC = true;
     settings.enableVolumeControl = true;
     settings.maxApiLayer = config->max_layer;
@@ -347,6 +540,18 @@ hc_call *hc_call_start(const hc_config *config, const hc_events *table) {
     }
     call->instance->setIncomingVideoOutput(call->remoteSink);
     call->instance->setMuteMicrophone(false);
+    if (!config->silent) {
+        const std::string input = chosenAudio(media.input, true);
+        const std::string output = chosenAudio(media.output, false);
+        if (!input.empty()) {
+            call->instance->setAudioInputDevice(input);
+        }
+        if (!output.empty()) {
+            call->instance->setAudioOutputDevice(output);
+        }
+        std::lock_guard<std::mutex> lock(mediaMutex());
+        liveCalls().insert(call);
+    }
     return call;
 }
 
@@ -366,7 +571,7 @@ void hc_call_set_video(hc_call *call, int enabled) {
         if (call->onScreen) {
             // Left on a screen after sharing stopped: back to the camera.
             call->onScreen = false;
-            call->capture->switchToDevice("", false);
+            call->capture->switchToDevice(call->cameraId, false);
             call->instance->sendVideoDeviceUpdated();
         }
         call->capture->setState(tgcalls::VideoState::Active);
@@ -400,7 +605,7 @@ void hc_call_set_screen(hc_call *call, const char *source_key, int camera) {
         call->events->sharing.store(false);
         if (camera) {
             call->onScreen = false;
-            call->capture->switchToDevice("", false);
+            call->capture->switchToDevice(call->cameraId, false);
             call->capture->setState(tgcalls::VideoState::Active);
         } else {
             // Stay on the (now idle) screen rather than waking the camera;
@@ -416,6 +621,10 @@ int64_t hc_call_relay_id(hc_call *call) {
 }
 
 void hc_call_stop(hc_call *call) {
+    {
+        std::lock_guard<std::mutex> lock(mediaMutex());
+        liveCalls().erase(call);
+    }
     auto events = call->events;
     if (call->capture) {
         call->capture->setState(tgcalls::VideoState::Inactive);
@@ -570,6 +779,10 @@ struct hc_group {
     std::shared_ptr<GroupState> state;
     std::unique_ptr<tgcalls::GroupInstanceCustomImpl> instance;
     std::shared_ptr<tgcalls::VideoCaptureInterface> capture;
+    // Guards `capture` and `cameraId` against Settings switching the camera.
+    std::mutex mutex;
+    // The camera chosen in Settings, "" for the default one.
+    std::string cameraId;
     std::shared_ptr<EndpointSink> localSink;
     std::map<std::string, std::shared_ptr<EndpointSink>> sinks;
     // Screen sharing: its own connection, capture and preview.
@@ -581,6 +794,11 @@ struct hc_group {
 };
 
 namespace {
+
+std::set<hc_group *> &liveGroups() {
+    static std::set<hc_group *> groups;
+    return groups;
+}
 
 // Shut a screen-sharing connection down without waiting for it.
 void stopScreen(hc_group *group) {
@@ -607,9 +825,13 @@ hc_group *hc_group_start(const hc_group_events *table, const char *log_path, int
     auto state = std::make_shared<GroupState>();
     state->events = events;
 
+    const MediaSettings media = currentMedia();
     auto group = new hc_group();
     group->state = state;
     group->localSink = std::make_shared<EndpointSink>(events, "");
+    if (!silent) {
+        group->cameraId = chosenCamera(media.camera);
+    }
 
     tgcalls::GroupInstanceDescriptor descriptor;
     descriptor.threads = tgcalls::StaticThreads::getThreads();
@@ -645,7 +867,7 @@ hc_group *hc_group_start(const hc_group_events *table, const char *log_path, int
         return task;
     };
     descriptor.videoContentType = tgcalls::VideoContentType::Generic;
-    descriptor.initialEnableNoiseSuppression = true;
+    descriptor.initialEnableNoiseSuppression = media.noiseSuppression;
     if (silent) {
         descriptor.createAudioDeviceModule = tgcalls::FakeAudioDeviceModule::Creator(nullptr, nullptr, {});
     } else {
@@ -654,6 +876,18 @@ hc_group *hc_group_start(const hc_group_events *table, const char *log_path, int
 
     group->instance = std::make_unique<tgcalls::GroupInstanceCustomImpl>(std::move(descriptor));
     group->instance->setIsMuted(true);
+    if (!silent) {
+        const std::string input = chosenAudio(media.input, true);
+        const std::string output = chosenAudio(media.output, false);
+        if (!input.empty()) {
+            group->instance->setAudioInputDevice(input);
+        }
+        if (!output.empty()) {
+            group->instance->setAudioOutputDevice(output);
+        }
+        std::lock_guard<std::mutex> lock(mediaMutex());
+        liveGroups().insert(group);
+    }
     return group;
 }
 
@@ -701,9 +935,11 @@ void hc_group_set_muted(hc_group *group, int muted) {
 }
 
 void hc_group_set_video(hc_group *group, int enabled) {
+    std::lock_guard<std::mutex> lock(group->mutex);
     if (enabled) {
         if (!group->capture) {
-            group->capture = tgcalls::VideoCaptureInterface::Create(tgcalls::StaticThreads::getThreads());
+            group->capture =
+                tgcalls::VideoCaptureInterface::Create(tgcalls::StaticThreads::getThreads(), group->cameraId, false);
             group->capture->setOutput(group->localSink);
         }
         group->capture->setState(tgcalls::VideoState::Active);
@@ -818,6 +1054,10 @@ void hc_group_screen_stop(hc_group *group) {
 }
 
 void hc_group_stop(hc_group *group) {
+    {
+        std::lock_guard<std::mutex> lock(mediaMutex());
+        liveGroups().erase(group);
+    }
     ++group->stream->generation;
     group->stream->audio->setActive(false);
     stopScreen(group);
@@ -839,4 +1079,95 @@ void hc_group_stop(hc_group *group) {
         events->gate.close();
         events->table.stopped(events->table.ctx);
     });
+}
+
+// ---------------------------------------------------------------------------
+// Devices chosen in Settings
+// ---------------------------------------------------------------------------
+
+size_t hc_media_devices(int kind, hc_device *out, size_t capacity) {
+    std::vector<DeviceEntry> devices;
+    switch (kind) {
+    case HC_DEVICE_AUDIO_INPUT: devices = audioDevices(true); break;
+    case HC_DEVICE_AUDIO_OUTPUT: devices = audioDevices(false); break;
+    case HC_DEVICE_CAMERA: devices = cameras(); break;
+    default: return 0;
+    }
+    size_t count = 0;
+    for (const auto &device : devices) {
+        if (count >= capacity) {
+            break;
+        }
+        // An id that does not fit could never be matched again; leave it out.
+        if (device.id.size() >= sizeof(out->id)) {
+            continue;
+        }
+        hc_device &entry = out[count++];
+        memset(&entry, 0, sizeof(entry));
+        strlcpy(entry.id, device.id.c_str(), sizeof(entry.id));
+        strlcpy(entry.name, device.name.c_str(), sizeof(entry.name));
+        entry.is_default = device.isDefault ? 1 : 0;
+    }
+    return count;
+}
+
+void hc_media_set(const hc_media *media) {
+    MediaSettings next;
+    if (media) {
+        next.input = media->audio_input ? media->audio_input : "";
+        next.output = media->audio_output ? media->audio_output : "";
+        next.camera = media->camera ? media->camera : "";
+        next.noiseSuppression = media->noise_suppression != 0;
+    }
+    {
+        // Restated at every call start: nothing to look up when nothing changed.
+        std::lock_guard<std::mutex> lock(mediaMutex());
+        const MediaSettings &previous = mediaSettings();
+        if (previous.input == next.input && previous.output == next.output && previous.camera == next.camera
+            && previous.noiseSuppression == next.noiseSuppression) {
+            return;
+        }
+    }
+    // Device lookups stay outside the lock.
+    const std::string input = switchAudioTarget(next.input, true);
+    const std::string output = switchAudioTarget(next.output, false);
+    const std::string camera = chosenCamera(next.camera);
+
+    std::lock_guard<std::mutex> lock(mediaMutex());
+    const MediaSettings previous = mediaSettings();
+    mediaSettings() = next;
+    // Only what changed is touched, so restating the same choice never
+    // interrupts a running call's audio.
+    const bool inputChanged = previous.input != next.input && !input.empty();
+    const bool outputChanged = previous.output != next.output && !output.empty();
+    const bool cameraChanged = previous.camera != next.camera;
+    for (hc_call *call : liveCalls()) {
+        if (inputChanged) {
+            call->instance->setAudioInputDevice(input);
+        }
+        if (outputChanged) {
+            call->instance->setAudioOutputDevice(output);
+        }
+        if (cameraChanged) {
+            call->switchCamera(camera);
+        }
+    }
+    for (hc_group *group : liveGroups()) {
+        if (inputChanged) {
+            group->instance->setAudioInputDevice(input);
+        }
+        if (outputChanged) {
+            group->instance->setAudioOutputDevice(output);
+        }
+        if (previous.noiseSuppression != next.noiseSuppression) {
+            group->instance->setIsNoiseSuppressionEnabled(next.noiseSuppression);
+        }
+        if (cameraChanged) {
+            std::lock_guard<std::mutex> groupLock(group->mutex);
+            group->cameraId = camera;
+            if (group->capture) {
+                group->capture->switchToDevice(camera, false);
+            }
+        }
+    }
 }

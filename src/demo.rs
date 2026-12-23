@@ -12,6 +12,7 @@ mod extra;
 mod saved;
 mod organization;
 mod privacy;
+pub(crate) mod payments;
 
 const ME: i64 = 1;
 const STEP: i64 = 1_048_576;
@@ -41,6 +42,8 @@ struct State {
     /// We are in the demo video chat; (muted, camera on).
     video_chat: Option<(bool, bool)>,
     next_call: i64,
+    /// The synthetic Stars shop: pretend balance, form and receipt.
+    shop: payments::Shop,
 }
 
 /// Steps of a scripted call that play out over time.
@@ -476,6 +479,7 @@ impl Demo {
                 history: vec![
                     (10, maya), (20, group), (30, channel), (40, leo), (ME, saved), (50, family),
                     (crate::demo_ext::SECRET_CHAT, crate::demo_ext::secret_history()),
+                    (payments::CHAT, payments::history(t)),
                 ]
                 .into_iter()
                 .chain(crate::demo_ext::topics_seed())
@@ -484,6 +488,7 @@ impl Demo {
                 call: None,
                 video_chat: None,
                 next_call: 1,
+                shop: payments::Shop::default(),
                 extra: extra::new(),
                 saved: saved::new(saved::aside(t)),
             }),
@@ -567,6 +572,7 @@ impl Demo {
         out.push(json!({"@type": "updateUnreadMessageCount", "chat_list": {"@type": "chatListMain"}, "unread_count": 16, "unread_unmuted_count": 4}));
         out.extend(crate::demo_ext::secret_initial_updates(last(crate::demo_ext::SECRET_CHAT)));
         out.extend(extra::initial_updates());
+        out.extend(payments::initial_updates(&state));
         out.extend(crate::demo_ext::topics_initial_updates());
         out.extend(saved::initial_updates(&state));
         out.extend(crate::demo_ext::reactions::initial_updates(&state.history));
@@ -825,6 +831,36 @@ impl Demo {
                     messages.retain(|m| !ids.as_array().is_some_and(|ids| ids.contains(&m["id"])));
                 }
                 (ok, vec![json!({"@type": "updateDeleteMessages", "chat_id": chat_id, "message_ids": ids, "is_permanent": true, "from_cache": false})])
+            }
+            // Recent calls: every call record, newest first, in one page.
+            "searchCallMessages" => {
+                let missed_only = request["only_missed"] == true;
+                let mut calls: Vec<Value> = state
+                    .history
+                    .iter()
+                    .flat_map(|(_, messages)| messages.iter())
+                    .filter(|m| m["content"]["@type"] == "messageCall")
+                    .filter(|m| {
+                        !missed_only
+                            || (m["is_outgoing"] != true && m["content"]["discard_reason"]["@type"] == "callDiscardReasonMissed")
+                    })
+                    .cloned()
+                    .collect();
+                calls.sort_by_key(|m| std::cmp::Reverse(m["date"].as_i64().unwrap_or(0)));
+                (json!({"@type": "foundMessages", "total_count": calls.len(), "messages": calls, "next_offset": ""}), vec![])
+            }
+            "deleteAllCallMessages" => {
+                let mut updates = Vec::new();
+                for (chat, messages) in state.history.iter_mut() {
+                    let ids: Vec<Value> =
+                        messages.iter().filter(|m| m["content"]["@type"] == "messageCall").map(|m| m["id"].clone()).collect();
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    messages.retain(|m| m["content"]["@type"] != "messageCall");
+                    updates.push(json!({"@type": "updateDeleteMessages", "chat_id": *chat, "message_ids": ids, "is_permanent": true, "from_cache": false}));
+                }
+                (ok, updates)
             }
             "getChatScheduledMessages" => {
                 let messages: Vec<Value> = state
@@ -1118,6 +1154,9 @@ impl Demo {
                 (ok, vec![json!({"@type": "updateMessageContentOpened", "chat_id": chat_id, "message_id": message_id})])
             }
             _ => {
+                if let Some(answer) = payments::handle(&mut state, request) {
+                    return answer;
+                }
                 if let Some(answer) = emoji_status::handle(&mut state, request) {
                     return answer;
                 }

@@ -67,6 +67,7 @@ pub(super) fn media_sent(extra: &mut Value, content: &Value) -> Option<Value> {
                 "caption": {"@type": "formattedText", "text": "", "entities": []},
             }))
         }
+        "inputMessagePoll" => Some(crate::ui::polls::demo_poll(content)),
         _ => None,
     }
 }

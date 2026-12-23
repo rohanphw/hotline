@@ -2,10 +2,16 @@
 use std::collections::HashMap;
 
 use crate::theme::px;
-use gpui::{AnyElement, Context, Div, SharedString, Stateful, div, prelude::*};
+use gpui::{AnyElement, Context, Div, PromptLevel, SharedString, Stateful, Window, div, prelude::*};
 use serde_json::{Value, json};
 
-use super::{Hotline, convo::BottomBar, inline::https_url, widgets::*};
+use super::{
+    Hotline,
+    bot_requests::{ChatRule, UsersRule, contact_content},
+    convo::BottomBar,
+    inline::https_url,
+    widgets::*,
+};
 use crate::{
     store::{BotInfo, Chat, ChatKind},
     theme,
@@ -43,6 +49,23 @@ fn button_text(button: &Value) -> Option<&str> {
         return None;
     }
     button["text"].as_str().filter(|s| !s.trim().is_empty())
+}
+
+/// A key that asks for something (phone, location, people, a chat) and
+/// goes through its own confirmation first.
+fn request_key(button: &Value) -> bool {
+    let kind = &button["type"];
+    matches!(
+        kind["@type"].as_str(),
+        Some("keyboardButtonTypeRequestPhoneNumber" | "keyboardButtonTypeRequestLocation" | "keyboardButtonTypeRequestPoll")
+    ) || UsersRule::parse(kind).is_some()
+        || ChatRule::parse(kind).is_some()
+}
+
+fn keyboard_has(markup: &Value, button: &Value) -> bool {
+    markup["rows"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().filter_map(Value::as_array).flatten().any(|b| b == button))
 }
 
 struct BotTooltip(&'static str);
@@ -170,7 +193,7 @@ impl Hotline {
         )
     }
 
-    fn bot_can_send(&self, id: i64) -> bool {
+    pub(super) fn bot_can_send(&self, id: i64) -> bool {
         self.editing.is_none()
             && self
                 .store
@@ -182,6 +205,101 @@ impl Hotline {
                 .chats
                 .get(&id)
                 .is_some_and(|c| self.bottom_bar(c) == BottomBar::Composer)
+    }
+
+    /// The key is still on the chat's current keyboard and may be used.
+    pub(super) fn bot_key_live(&self, id: i64, mid: i64, button: &Value) -> bool {
+        self.bot_can_send(id) && self.keyboard().is_some_and(|(msg, markup)| *msg == mid && keyboard_has(markup, button))
+    }
+
+    /// A one-time keyboard hides once one of its keys did its job.
+    pub(super) fn bot_key_used(&mut self, id: i64, mid: i64, cx: &mut Context<Self>) {
+        if self
+            .store
+            .reply_keyboards
+            .get(&id)
+            .is_some_and(|(msg, markup)| *msg == mid && markup["one_time"] == true)
+        {
+            self.bots.visible.insert(id, (mid, false));
+            cx.notify();
+        }
+    }
+
+    /// Sends what a request key asked for, answering its keyboard message.
+    pub(super) fn send_bot_key(&mut self, id: i64, mid: i64, content: Value, cx: &mut Context<Self>) {
+        let Some(kind) = self.store.chats.get(&id).map(|c| c.kind) else { return };
+        let Some((_, markup)) = self.keyboard().filter(|(msg, _)| *msg == mid) else { return };
+        let request = keyboard_send(id, kind, mid, markup, content);
+        self.bot_key_used(id, mid, cx);
+        self.request_logged(request, cx);
+        self.scroll_to_bottom(cx);
+        cx.notify();
+    }
+
+    fn bot_request_key(&mut self, id: i64, mid: i64, button: &Value, window: &mut Window, cx: &mut Context<Self>) {
+        let kind = &button["type"];
+        match kind["@type"].as_str() {
+            Some("keyboardButtonTypeRequestPhoneNumber") => self.share_phone(id, mid, button.clone(), window, cx),
+            Some("keyboardButtonTypeRequestLocation") => self.request_bot_location(id, mid, button.clone(), cx),
+            // The user writes and sends the poll in the composer, which is consent enough.
+            // It answers the keyboard like any other key, as the kind the bot asked for.
+            Some("keyboardButtonTypeRequestPoll") => {
+                let Some(chat_kind) = self.store.chats.get(&id).map(|c| c.kind) else { return };
+                let Some((_, markup)) = self.keyboard().filter(|(msg, _)| *msg == mid) else { return };
+                let base = keyboard_send(id, chat_kind, mid, markup, Value::Null);
+                self.polls_open_for_bot_key(id, mid, button.clone(), base, window, cx);
+            }
+            _ => {
+                if let Some(rule) = UsersRule::parse(kind) {
+                    self.request_bot_users(id, mid, button.clone(), rule, cx);
+                } else if let Some(rule) = ChatRule::parse(kind) {
+                    self.request_bot_chat(id, mid, button.clone(), rule, cx);
+                } else {
+                    self.show_notice("This keyboard action is unavailable in Hotline.", cx);
+                }
+            }
+        }
+    }
+
+    /// Our own contact card, only after the user agrees to this one share.
+    fn share_phone(&mut self, id: i64, mid: i64, button: Value, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(epoch) = self.store.open.as_ref().filter(|o| o.chat_id == id).map(|o| o.epoch) else {
+            return;
+        };
+        if !self.bot_foreground() {
+            return;
+        }
+        let Some(phone) = self
+            .store
+            .users
+            .get(&self.store.me)
+            .map(|u| u.phone.to_string())
+            .filter(|p| !p.is_empty())
+        else {
+            self.show_notice("Your phone number isn’t available yet.", cx);
+            return;
+        };
+        let shown = if phone.starts_with('+') { phone } else { format!("+{phone}") };
+        let detail = format!("{} will receive your name and phone number {shown}.", self.bot_label(id, mid));
+        let confirm = window.prompt(PromptLevel::Info, "Share your phone number?", Some(detail.as_str()), &["Share", "Cancel"], cx);
+        let td = self.store.td.clone();
+        cx.spawn(async move |this, cx| {
+            if confirm.await != Ok(0) {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                // Consent was for this account, chat window and key, with Hotline in front.
+                if !this.bot_still(&td, id, epoch) || !this.bot_key_live(id, mid, &button) {
+                    return;
+                }
+                let Some(content) = this.store.users.get(&this.store.me).map(|me| contact_content(this.store.me, me)) else {
+                    return;
+                };
+                this.send_bot_key(id, mid, content, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn bot_commands<'a>(&'a self, cx: &'a Context<Self>) -> Option<(&'a BotInfo, &'a str)> {
@@ -308,11 +426,14 @@ impl Hotline {
         {
             let url = url.clone();
             rows.push(
-                command_row("bot-web", "Open in browser ↗", label.clone())
+                command_row("bot-web", label.clone(), "Open app")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.bot_can_send(id) {
                             this.bots.menu = None;
-                            this.bot_link(&url, window, cx);
+                            match this.mini_app_bot(id) {
+                                Some(bot) => this.open_mini_app(super::mini_app::Launch::menu(id, bot, url.clone()), window, cx),
+                                None => this.bot_link(&url, window, cx),
+                            }
                             cx.notify();
                         }
                     }))
@@ -382,7 +503,7 @@ impl Hotline {
                     .rounded(px(theme::RADIUS_INSET))
                     .bg(theme::field())
                     .cursor_pointer()
-                    .when(!web && button_text(&button).is_none(), |key| {
+                    .when(!web && button_text(&button).is_none() && !request_key(&button), |key| {
                         key.text_color(theme::text_faint())
                     })
                     .hover(|s| s.bg(theme::raised()))
@@ -398,11 +519,19 @@ impl Hotline {
                             return;
                         }
                         if web {
-                            this.bot_link(button["type"]["url"].as_str().unwrap(), window, cx);
+                            let url = button["type"]["url"].as_str().unwrap_or_default().to_owned();
+                            // Telegram offers these in private chats with the bot only.
+                            match this.mini_app_bot(id) {
+                                Some(bot) => {
+                                    let text = button["text"].as_str().unwrap_or_default().to_owned();
+                                    this.open_mini_app(super::mini_app::Launch::keyboard(id, bot, url, text), window, cx);
+                                }
+                                None => this.bot_link(&url, window, cx),
+                            }
                             return;
                         }
                         let Some(text) = button_text(&button) else {
-                            this.show_notice("This keyboard action is unavailable in Hotline.", cx);
+                            this.bot_request_key(id, mid, &button, window, cx);
                             return;
                         };
                         let request = keyboard_request(id, this.store.chats[&id].kind, mid, current, text);
@@ -429,11 +558,14 @@ impl Hotline {
 }
 
 fn keyboard_request(id: i64, kind: ChatKind, mid: i64, markup: &Value, text: &str) -> Value {
-    let mut request = json!({
-        "@type": "sendMessage", "chat_id": id, "input_message_content": {
-            "@type": "inputMessageText", "text": {"@type": "formattedText", "text": text, "entities": []}
-        }
+    let content = json!({
+        "@type": "inputMessageText", "text": {"@type": "formattedText", "text": text, "entities": []}
     });
+    keyboard_send(id, kind, mid, markup, content)
+}
+
+fn keyboard_send(id: i64, kind: ChatKind, mid: i64, markup: &Value, content: Value) -> Value {
+    let mut request = json!({"@type": "sendMessage", "chat_id": id, "input_message_content": content});
     if markup["force_reply"] == true || matches!(kind, ChatKind::BasicGroup { .. } | ChatKind::Supergroup { .. }) {
         request["reply_to"] = json!({"@type": "inputMessageReplyToMessage", "message_id": mid});
     }
@@ -493,6 +625,37 @@ mod tests {
         let group = keyboard_request(-8, ChatKind::BasicGroup { id: 8 }, 21, &json!({}), "Yes");
         assert_eq!(group["chat_id"], -8);
         assert_eq!(group["reply_to"]["message_id"], 21);
+    }
+
+    #[test]
+    fn request_keys_need_their_own_consent_and_reply_like_text() {
+        for kind in [
+            json!({"@type":"keyboardButtonTypeRequestPhoneNumber"}),
+            json!({"@type":"keyboardButtonTypeRequestLocation"}),
+            json!({"@type":"keyboardButtonTypeRequestPoll","force_regular":false,"force_quiz":false}),
+            json!({"@type":"keyboardButtonTypeRequestUsers","id":1,"max_quantity":1}),
+            json!({"@type":"keyboardButtonTypeRequestChat","id":2,"chat_is_channel":false}),
+        ] {
+            let button = json!({"text":"Share","type":kind});
+            assert!(request_key(&button));
+            assert_eq!(button_text(&button), None);
+        }
+        for kind in ["keyboardButtonTypeRequestManagedBot", "keyboardButtonTypeWebApp", "keyboardButtonTypeText"] {
+            assert!(!request_key(&json!({"text":"x","type":{"@type":kind}})));
+        }
+        let content = json!({"@type":"inputMessageLocation"});
+        let group = keyboard_send(-8, ChatKind::Supergroup { id: 8 }, 21, &json!({}), content.clone());
+        assert_eq!(group["input_message_content"], content);
+        assert_eq!(group["reply_to"]["message_id"], 21);
+        assert!(keyboard_send(7, ChatKind::Private { user_id: 7 }, 21, &json!({}), content)["reply_to"].is_null());
+    }
+
+    #[test]
+    fn keys_are_matched_on_the_current_keyboard() {
+        let button = json!({"text":"Where","type":{"@type":"keyboardButtonTypeRequestLocation"}});
+        let markup = json!({"rows":[[{"text":"a","type":{"@type":"keyboardButtonTypeText"}}],[button.clone()]]});
+        assert!(keyboard_has(&markup, &button));
+        assert!(!keyboard_has(&json!({"rows":[]}), &button));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 use serde_json::Value;
 
+mod admin;
 mod calls;
 mod convo;
 mod create;
@@ -47,6 +48,10 @@ pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
     }
     // Global message search and date jumps read every chat's history.
     if let Some(answer) = search::handle(request) {
+        return Some(answer);
+    }
+    // The admin log of the demo group and channel.
+    if let Some(answer) = admin::handle(request) {
         return Some(answer);
     }
     let kind = request["@type"].as_str().unwrap_or("");

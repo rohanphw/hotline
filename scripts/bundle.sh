@@ -34,6 +34,14 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Hotline uses the microphone for calls and to record voice and video messages.</string>
   <key>NSCameraUsageDescription</key><string>Hotline uses the camera for video calls and to record video messages.</string>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>app.hotline.mac.telegram-link</string>
+      <key>CFBundleURLSchemes</key><array><string>tg</string></array>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+    </dict>
+  </array>
 </dict>
 </plist>
 PLIST

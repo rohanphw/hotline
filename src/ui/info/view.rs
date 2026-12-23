@@ -776,6 +776,8 @@ impl Hotline {
             out.push(section(None, details, 45., None));
         }
         out.push(self.shared_media_row(chat_id, cx));
+        // Recent actions for admins, reporting for everyone but the owner.
+        out.extend(self.admin_info_section(chat_id, cx));
 
         // Members
         let Some(group) = group else { return out };

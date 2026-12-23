@@ -1,6 +1,6 @@
 [package]
 name = "hotline"
-version = "0.3.9"
+version = "0.4.0"
 edition = "2024"
 description = "A fast, native Telegram client for macOS"
 license = "MIT"

@@ -139,7 +139,10 @@ impl Hotline {
 
         let messages: AnyElement = if open.messages.is_empty() {
             let loading = !open.reached_top;
-            let label = div().text_color(theme::text_faint()).child(if loading { "Loading…" } else { "No messages here yet" });
+            // Drawn straight on the wallpaper, so it takes a color that reads on it.
+            let label = div()
+                .text_color(look.ink().unwrap_or(theme::text_faint()))
+                .child(if loading { "Loading…" } else { "No messages here yet" });
             div()
                 .flex_1()
                 .flex()
@@ -686,12 +689,12 @@ impl Hotline {
             // While the member list is showing, the arrows and Tab drive it
             // instead of the text (Enter and Escape arrive as input events).
             .capture_action(cx.listener(|this, _: &crate::input::Up, _, cx| {
-                if this.mention_move(-1, cx) {
+                if this.mention_move(-1, cx) || this.inline_bot_move(-1, cx) {
                     cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(|this, _: &crate::input::Down, _, cx| {
-                if this.mention_move(1, cx) {
+                if this.mention_move(1, cx) || this.inline_bot_move(1, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -701,6 +704,7 @@ impl Hotline {
                 }
             }))
             .children(self.render_mention_popup(cx))
+            .children(self.render_inline_bot(cx))
             .children(self.render_bot_commands(chat, cx))
             .children(context)
             .child(
@@ -731,7 +735,9 @@ impl Hotline {
                             .child(div().flex_1().min_w_0().child(self.composer.clone()))
                             // Stickers and GIFs; not while editing a message.
                             .when(self.editing.is_none(), |field| {
-                                field.child(div().flex_none().h(px(20.)).flex().items_center().mr(px(-6.)).child(self.picker_button(cx)))
+                                field
+                                    .children(self.polls_compose_button(chat, cx).map(|b| div().flex_none().h(px(20.)).flex().items_center().child(b)))
+                                    .child(div().flex_none().h(px(20.)).flex().items_center().mr(px(-6.)).child(self.picker_button(cx)))
                             }),
                     )
                     .when(self.editing.is_none() && !matches!(chat.kind, ChatKind::Secret { .. }), |row| {
@@ -1983,7 +1989,9 @@ impl Hotline {
             ("copy-link", "Copy Message Link", "link", ic::LINK, props.link),
             ("report", "Report", "exclamationmark.bubble", ic::ALERT, props.report),
             ("report-spam", "Report Spam", "flag", ic::SHIELD, props.spam),
+            ("moderate", "Ban or Restrict…", "hand.raised", ic::BAN, self.can_moderate_message(message)),
             ("forward", "Forward", "arrowshape.turn.up.right", ic::FORWARD, props.forward),
+            ("stop-poll", "Stop Poll", "stop.circle", ic::BAN, self.polls_can_stop(message)),
             ("delete", "Delete", "trash", ic::TRASH, props.delete_all || props.delete_self),
         ];
         Some(actions.into_iter().filter_map(|(key, title, symbol, icon, show)| show.then_some((key, title, symbol, icon))).collect())
@@ -2013,7 +2021,9 @@ impl Hotline {
             "copy-link" => self.copy_message_link(id, cx),
             "report" => self.open_report(id, cx),
             "report-spam" => self.open_spam_report(id, cx),
+            "moderate" => self.open_moderation(id, cx),
             "forward" => self.start_forward(id, window, cx),
+            "stop-poll" => self.polls_ask_stop(id, cx),
             "delete" => self.delete_asking(id, cx),
             _ => {}
         }

@@ -24,33 +24,23 @@ use crate::{
     theme,
 };
 
+mod tools;
+
+use tools::{MicAction, StreamChoice, mic_action, stream_window, video_channels};
+
 /// Audio above this level, judged to be speech by the engine, counts as speaking.
 const SPEAKING_LEVEL: f32 = 0.02;
 /// Most tiles shown at once; the rest are summarized.
 const MAX_TILES: usize = 12;
 const SPEAKING: gpui::Rgba = theme::hex(0x30d158);
 
-/// Fetch one complete segment behind the live edge. RTMP may put both
-/// tracks in channel zero. Listener audio can have a separate video channel.
-fn stream_window(streams: &Value) -> Option<(i64, i64, Option<i64>, Option<i64>)> {
-    let list = streams["streams"].as_array()?;
-    let audio = list.iter().find(|s| s["channel_id"] == 0);
-    let video = list.iter().find(|s| s["channel_id"].as_i64().is_some_and(|id| id > 0));
-    let first = audio.or(video)?;
-    let scale = first["scale"].as_i64().filter(|s| matches!(s, 0 | 1))?;
-    let duration = 1000 >> scale;
-    let end = first["time_offset"].as_i64()?.min(video.and_then(|s| s["time_offset"].as_i64()).unwrap_or(i64::MAX));
-    let video_id = video.and_then(|s| s["channel_id"].as_i64());
-    (end >= duration).then(|| (end / duration * duration - duration, scale, audio.map(|_| 0), video_id))
-}
-
-async fn segment(td: &crate::td::Td, call_id: i32, time: i64, scale: i64, channel: Option<i64>) -> Vec<u8> {
+async fn segment(td: &crate::td::Td, call_id: i32, time: i64, scale: i64, channel: Option<i64>, quality: Value) -> Vec<u8> {
     use base64::Engine as _;
     let Some(channel) = channel else { return Vec::new() };
     let result = td.request(json!({
         "@type": "getGroupCallStreamSegment", "group_call_id": call_id,
         "time_offset": time, "scale": scale, "channel_id": channel,
-        "video_quality": {"@type": "groupCallVideoQualityFull"}
+        "video_quality": quality
     })).await;
     result.ok().and_then(|v| base64::engine::general_purpose::STANDARD.decode(v["data"].as_str()?).ok()).unwrap_or_default()
 }
@@ -88,6 +78,16 @@ pub struct Active {
     chimed: bool,
     /// The title being edited, with the subscription to its input.
     title_edit: Option<(Entity<TextInput>, Subscription)>,
+    /// The recording or broadcast popover.
+    menu: Option<tools::Menu>,
+    /// "Stop recording" was pressed once and waits for a second press.
+    stop_record_armed: bool,
+    /// A start or stop recording request is underway.
+    record_busy: bool,
+    /// What to receive from a broadcast, read by the stream task each segment.
+    stream_choice: StreamChoice,
+    /// Separate video channels the broadcast last offered.
+    stream_channels: Vec<i64>,
 }
 
 /// How long a share may take to start before it is given up.
@@ -240,6 +240,11 @@ impl Hotline {
             end_armed: false,
             chimed: false,
             title_edit: None,
+            menu: None,
+            stop_record_armed: false,
+            record_busy: false,
+            stream_choice: StreamChoice::default(),
+            stream_channels: Vec::new(),
         };
 
         // Learn the call's details; participants follow once we have joined.
@@ -285,8 +290,24 @@ impl Hotline {
             let mut next = None;
             let mut deadline = Instant::now();
             loop {
-                let streams = td.request(json!({"@type": "getGroupCallStreams", "group_call_id": call_id})).await;
-                let Some((edge, scale, audio, video)) = streams.ok().as_ref().and_then(stream_window) else {
+                let streams = td.request(json!({"@type": "getGroupCallStreams", "group_call_id": call_id})).await.ok();
+                // The user's choice, and what the broadcast now offers.
+                let channels = streams.as_ref().map(video_channels).unwrap_or_default();
+                let Some(choice) = this
+                    .update(cx, |this, cx| {
+                        let active = this.group_call.active.as_mut().filter(|a| a.call_id == call_id)?;
+                        if streams.is_some() && active.stream_channels != channels {
+                            active.stream_channels = channels;
+                            cx.notify();
+                        }
+                        Some(active.stream_choice)
+                    })
+                    .ok()
+                    .flatten()
+                else {
+                    return;
+                };
+                let Some((edge, scale, audio, video)) = streams.as_ref().and_then(|s| stream_window(s, choice)) else {
                     cx.background_executor().timer(Duration::from_secs(1)).await;
                     continue;
                 };
@@ -297,9 +318,10 @@ impl Hotline {
                     cx.background_executor().timer(Duration::from_millis(150)).await;
                     continue;
                 }
+                let quality = choice.quality_json();
                 let (mut sound, mut picture) = futures::join!(
-                    segment(&td, call_id, time, scale, audio),
-                    segment(&td, call_id, time, scale, video),
+                    segment(&td, call_id, time, scale, audio, quality.clone()),
+                    segment(&td, call_id, time, scale, video, quality),
                 );
                 // A Telegram video part header means both tracks share the same container.
                 if sound.starts_with(&0xa12e810du32.to_le_bytes()) {
@@ -578,9 +600,11 @@ impl Hotline {
     fn toggle_group_mute(&mut self, cx: &mut Context<Self>) {
         let Some(active) = self.group_call.active.as_mut() else { return };
         let me = self.store.group_participants.get(&active.call_id).and_then(|list| list.iter().find(|p| p.is_me));
-        if active.muted && me.is_some_and(|me| me.muted && !me.can_unmute_self) {
-            self.show_notice("An admin has muted you in this call.", cx);
-            return;
+        // Muted by an admin: the button asks to speak instead.
+        match mic_action(active.muted, me) {
+            MicAction::RaiseHand => return self.toggle_group_hand(true, cx),
+            MicAction::LowerHand => return self.toggle_group_hand(false, cx),
+            MicAction::Toggle => {}
         }
         active.muted = !active.muted;
         if let Some(session) = &active.session {
@@ -735,7 +759,7 @@ impl Hotline {
     pub(super) fn minimize_group_call(&mut self, cx: &mut Context<Self>) -> bool {
         match &mut self.group_call.active {
             Some(active) if !active.minimized => {
-                if active.picker.take().is_none() {
+                if active.menu.take().is_none() && active.picker.take().is_none() {
                     active.minimized = true;
                 }
                 cx.notify();
@@ -776,6 +800,13 @@ impl Hotline {
         let camera = active.camera;
         let sharing = active.screen != Share::Off;
         let manage = call.is_some_and(|call| call.can_be_managed);
+        let mic = mic_action(muted, participants.iter().find(|p| p.is_me));
+        let (mic_glyph, mic_label, mic_tone) = match mic {
+            MicAction::RaiseHand => (ic::MIC_OFF, "Raise hand", Tone::Neutral),
+            MicAction::LowerHand => (ic::MIC_OFF, "Lower hand", Tone::On),
+            MicAction::Toggle if muted => (ic::MIC_OFF, "Unmute", Tone::Neutral),
+            MicAction::Toggle => (ic::MIC, "Mute", Tone::On),
+        };
 
         if active.minimized {
             let bar = div()
@@ -989,7 +1020,8 @@ impl Hotline {
                         ))
                         .child(div().truncate().child(name)),
                 )
-        });
+                .children(self.hand_badge(participant, manage, cx))
+        }).collect::<Vec<_>>();
 
         let tiles = screen_list.into_iter().chain(people);
         let more = participants.len().saturating_sub(person_slots);
@@ -1031,12 +1063,7 @@ impl Hotline {
             .justify_center()
             .gap(px(26.))
             .when(!live, |row| row.child(
-                call_button(
-                    "group-mute",
-                    if muted { ic::MIC_OFF } else { ic::MIC },
-                    if muted { "Unmute" } else { "Mute" },
-                    if muted { Tone::Neutral } else { Tone::On },
-                )
+                call_button("group-mute", mic_glyph, mic_label, mic_tone)
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_group_mute(cx))),
             )
             .child(
@@ -1064,6 +1091,8 @@ impl Hotline {
                     .on_click(cx.listener(|this, _, _, cx| this.leave_group_call(cx))),
             );
 
+        let stream_pill = self.render_stream_pill(cx);
+        let record_pill = self.render_record_pill(cx);
         let top = drag_strip()
             .h(px(52.))
             .pl(px(86.))
@@ -1110,6 +1139,8 @@ impl Hotline {
                 bar.child(sharing_pill("group-sharing-stop", cx.listener(|this, _, _, cx| this.stop_group_screen(cx))))
                     .child(div().w(px(8.)))
             })
+            .children(stream_pill)
+            .children(record_pill)
             .when(manage, |bar| {
                 let armed = active.end_armed;
                 bar.child(
@@ -1143,6 +1174,7 @@ impl Hotline {
             })));
 
         let body = div().flex_1().flex().flex_col().items_center().child(grid).child(controls).child(div().h(px(40.)));
+        let group_menu = self.render_group_menu(cx);
         Some(
             deferred(
                 div()
@@ -1158,6 +1190,7 @@ impl Hotline {
                     .flex_col()
                     .child(top)
                     .child(motion::appear(body.size_full(), ("group-call-body", active.call_id as u64), motion::MEDIUM, 10.))
+                    .children(group_menu)
                     .children(active.picker.as_deref().map(|sources| screen_picker(sources, true, cx))),
             )
             .with_priority(3)
@@ -1177,11 +1210,12 @@ mod tests {
             {"channel_id": 4, "scale": 0, "time_offset": 7900},
             {"channel_id": 0, "scale": 0, "time_offset": 8000}
         ]});
-        assert_eq!(stream_window(&streams), Some((6000, 0, Some(0), Some(4))));
+        let any = StreamChoice::default();
+        assert_eq!(stream_window(&streams, any), Some((6000, 0, Some(0), Some(4))));
         let unified = json!({"streams": [{"channel_id": 0, "scale": 1, "time_offset": 7500}]});
-        assert_eq!(stream_window(&unified), Some((7000, 1, Some(0), None)));
-        assert_eq!(stream_window(&json!({"streams": []})), None);
-        assert_eq!(stream_window(&json!({"streams": [{"channel_id":0, "scale":2, "time_offset":7000}]})), None);
+        assert_eq!(stream_window(&unified, any), Some((7000, 1, Some(0), None)));
+        assert_eq!(stream_window(&json!({"streams": []}), any), None);
+        assert_eq!(stream_window(&json!({"streams": [{"channel_id":0, "scale":2, "time_offset":7000}]}), any), None);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Root view: owns all state, pumps TDLib updates, and routes user intent.
 
+mod admin;
 mod calendar;
 pub mod accounts;
 mod account_notifications;
@@ -8,7 +9,9 @@ pub(crate) mod appearance;
 mod attachments;
 mod auth;
 mod bots;
+mod bot_requests;
 mod call;
+mod call_history;
 mod chat;
 mod group_call;
 mod convo;
@@ -18,11 +21,15 @@ mod frame_log;
 mod global_search;
 mod info;
 mod inline;
+mod inline_query;
 pub mod lifecycle;
+pub mod links;
 mod manage;
 mod message_tools;
+mod mini_app;
 mod motion;
 mod native_menu;
+pub mod quick_reply;
 mod player;
 mod quote;
 mod selection;
@@ -32,12 +39,14 @@ mod receipts;
 mod receipt_view;
 mod recorder;
 mod picker;
+pub(crate) mod polls;
 mod keyboard;
 mod saved;
 mod schedule;
 mod secret;
 mod region;
 mod chat_alerts;
+pub(crate) mod payments;
 mod settings;
 mod sidebar;
 mod organize;
@@ -514,6 +523,7 @@ pub struct Hotline {
     pending_focus: bool,
     focus: FocusHandle,
     bots: bots::Bots,
+    mini_app: mini_app::State,
     keyboard: keyboard::Navigation,
 
     // Login
@@ -576,13 +586,19 @@ pub struct Hotline {
     convo: convo::State,
     recorder: recorder::State,
     picker: picker::State,
+    inline_query: inline_query::State,
     secret: secret::State,
     stories: stories::State,
     topics: topics::State,
+    polls: polls::State,
     saved: saved::State,
     organize: organize::State,
     chat_selection: chat_selection::State,
     message_tools: message_tools::State,
+    /// Bot keys and buttons that ask for a location, people, a chat or a password.
+    bot_requests: bot_requests::State,
+    /// Admin log, banning and restricting, and reporting a group or channel.
+    admin: admin::State,
 
     // Preferences, settings and updates
     prefs: Prefs,
@@ -608,7 +624,11 @@ pub struct Hotline {
     caption: Entity<TextInput>,
     schedule: schedule::State,
     alerts: chat_alerts::State,
+    call_history: call_history::State,
     emoji_status: emoji_status::State,
+    payments: payments::State,
+    /// The custom chat background picker, when open.
+    colour_picker: Option<appearance::Picker>,
 
     /// The window's columns, as cached views.
     regions: region::Regions,
@@ -762,6 +782,8 @@ impl Hotline {
         let topics = topics::State::new(window, cx);
         let saved = saved::State::new(window, cx);
         let message_tools = message_tools::State::new(cx);
+        let bot_requests = bot_requests::State::new(window, cx);
+        let admin = admin::State::new(window, cx);
         subscriptions.push(cx.subscribe_in(&message_tools.note, window, |this, _, event, _, cx| match event {
             InputEvent::Submit => this.confirm_message_tool(cx),
             InputEvent::Escape => this.close_message_tools(cx),
@@ -800,6 +822,7 @@ impl Hotline {
             pending_focus: false,
             focus: cx.focus_handle(),
             bots: bots::Bots::default(),
+            mini_app: mini_app::State::default(),
             keyboard: keyboard::Navigation::new(cx),
             api_id,
             api_hash,
@@ -845,13 +868,17 @@ impl Hotline {
             convo,
             recorder,
             picker,
+            inline_query: inline_query::State::default(),
             secret: secret::State::new(account_id),
             stories,
             topics,
+            polls: polls::State::default(),
             saved,
             organize: organize::State::default(),
             chat_selection: chat_selection::State::default(),
             message_tools,
+            bot_requests,
+            admin,
             prefs,
             settings,
             updater: updater::State::default(),
@@ -870,7 +897,10 @@ impl Hotline {
             caption,
             schedule: schedule::State::default(),
             alerts: chat_alerts::State::default(),
+            call_history: call_history::State::default(),
             emoji_status: emoji_status::State::default(),
+            payments: payments::State::default(),
+            colour_picker: None,
             regions: region::Regions::default(),
             _subscriptions: subscriptions,
         }
@@ -912,12 +942,15 @@ impl Hotline {
             self.create_update(update, cx);
             self.convo_update(update, cx);
             self.topics_update(update, cx);
+            self.polls_update(update);
             self.saved_update(update, cx);
             self.recorder_update(update, cx);
             self.secret_update(update, cx);
             self.stories_update(update, cx);
             self.schedule_on_update(update, cx);
             self.privacy_rules_update(update, cx);
+            self.mini_app_update(update, cx);
+            self.quick_reply_update(update);
         }
         self.bulk_sync();
 
@@ -977,12 +1010,15 @@ impl Hotline {
             self.notified.insert((chat_id, topic), message_id);
             let redact = self.app_lock.enabled || app_lock::notifications_redacted();
             let (title, body) = account_notifications::message_banner(redact, title, body);
-            cx.show_system_notification(SystemNotification {
-                tag: account_notifications::message_tag(self.account_id, chat_id, topic).into(),
-                title: title.into(),
-                body: body.into(),
-                actions: Vec::new(),
-            });
+            // Type-in Reply when allowed; otherwise GPUI's plain banner, whose click opens the chat.
+            if !self.quick_reply_banner(chat_id, topic, message_id, redact, &title, &body) {
+                cx.show_system_notification(SystemNotification {
+                    tag: account_notifications::message_tag(self.account_id, chat_id, topic).into(),
+                    title: title.into(),
+                    body: body.into(),
+                    actions: Vec::new(),
+                });
+            }
         }
         // Retract banners for chats that were read here or on another device.
         if !self.notified.is_empty() {
@@ -1028,16 +1064,22 @@ impl Hotline {
             self.settings.open = false;
             self.settings.reset();
             self.picker.reset();
+            self.inline_query.reset();
             self.receipts = receipts::State::default();
             self.info.reset();
             self.manage.reset();
+            self.admin.reset();
             self.create.reset();
             self.convo.reset();
             self.secret.reset();
             self.stories_reset(cx);
             self.topics.reset();
+            self.polls.reset();
             self.saved.reset(cx);
             self.emoji_status.reset();
+            self.reset_mini_apps(cx);
+            // A sign-out ends this account's payments; a late answer only becomes a notice.
+            self.payments.reset();
             self.stop_playback(cx);
             self.recorder_cancel(cx);
         }
@@ -1273,7 +1315,7 @@ impl Hotline {
             if back {
                 self.dismiss(window, cx);
             }
-        } else if self.chat_alerts_open() || self.attachments.is_some() || self.create.open || self.convo_overlay_open() || self.topics_overlay_open() || self.message_tools_open() || self.schedule_open() || self.saved_open() {
+        } else if self.payments_open() || self.chat_alerts_open() || self.call_history_open() || self.colour_picker_open() || self.attachments.is_some() || self.create.open || self.convo_overlay_open() || self.topics_overlay_open() || self.polls_open() || self.message_tools_open() || self.bot_request_open() || self.admin_open() || self.schedule_open() || self.saved_open() {
             // A dialog is in front: the swipe is not for what is behind it.
         } else if self.settings.open {
             if back {
@@ -1374,6 +1416,11 @@ impl Hotline {
         }
         let Some((slot, tag)) = account_notifications::split_tag(tag) else { return };
         if slot != 0 && slot != self.account_id {
+            return;
+        }
+        // A tg:// or t.me link from macOS, delivered like a banner click.
+        if let Some(url) = links::link_url(tag) {
+            self.open_external_link(url, window, cx);
             return;
         }
         if tag.starts_with("call-") {
@@ -1752,6 +1799,7 @@ impl Hotline {
     // -- composing ----------------------------------------------------------
 
     fn composer_changed(&mut self, cx: &mut Context<Self>) {
+        self.inline_bot_refresh(cx);
         // The command list follows the input, including when the slash is erased.
         let Some(open) = &self.store.open else { return };
         if let Some(crate::store::ChatKind::Private { user_id }) = self.store.chats.get(&open.chat_id).map(|c| c.kind)
@@ -2167,6 +2215,8 @@ impl Hotline {
         self.menu = None;
         self.settings.open = false;
         self.close_chat_alerts();
+        self.close_call_history();
+        self.close_colour_picker();
         self.recorder_cancel(cx);
         self.store.close_chat();
         self.request_logged(json!({"@type": "logOut"}), cx);
@@ -2212,9 +2262,13 @@ impl Hotline {
         } else if self.stories_dismiss(cx) {
         } else if self.viewer.is_some() {
             self.close_media_viewer(window, cx);
+        } else if self.payments_escape(cx) {
         } else if self.chat_alerts_escape(cx) {
+        } else if self.call_history_escape(cx) {
+        } else if self.colour_picker_escape(cx) {
         } else if self.folders_open() {
             self.close_folders(cx);
+        } else if self.polls_dismiss(window, cx) {
         } else if self.selection_escape(cx) {
         } else if self.menu.take().is_some() {
             self.restore_popup_focus(window, cx);
@@ -2228,8 +2282,11 @@ impl Hotline {
         } else if self.saved_escape(window, cx) {
         } else if self.topics_overlay_open() {
             self.topics_dismiss(window, cx);
+        } else if self.admin_dismiss(cx) {
         } else if self.message_tools_open() {
             self.close_message_tools(cx);
+        } else if self.bot_request_open() {
+            self.close_bot_request(cx);
         } else if self.convo_overlay_open() {
             self.convo_dismiss(cx);
         } else if self.settings.open && self.emoji_status_escape(cx) {
@@ -2566,6 +2623,15 @@ impl Hotline {
             }
         } else {
             self.app_lock.suspend_background();
+            // A Mini App belongs to the account in front.
+            self.close_mini_app(cx);
+            // So are bot dialogs, which may hold a typed password.
+            self.close_bot_request(cx);
+            // Moderation dialogs and their armed confirmations too.
+            self.close_admin(cx);
+            // And the recent calls sheet, with any page or clear in flight.
+            self.close_call_history();
+            self.close_colour_picker();
             self.window_active = false;
             self.stop_playback(cx);
         }
@@ -2878,7 +2944,10 @@ impl Render for Hotline {
             })
             .children(self.render_convo_overlay(window, cx))
             .children(self.render_message_tools(window, cx))
+            .children(self.render_bot_request(window, cx))
+            .children(self.render_admin(window, cx))
             .children(self.render_topics_overlay(window, cx))
+            .children(self.render_polls(window, cx))
             .children(self.render_saved(window, cx))
             .children(self.render_create(window, cx))
             .children(self.render_secret_sheet(cx))
@@ -2888,6 +2957,9 @@ impl Render for Hotline {
             .children(self.render_root_notice(window))
             .children(self.render_menu(window, cx))
             .children(self.render_chat_alerts(cx))
+            .children(self.render_call_history(cx))
+            .children(self.render_colour_picker(window, cx))
+            .children(self.render_payments(cx))
             .children(self.render_folders(cx))
             .children(self.render_selection_confirm(cx))
             .children(self.render_bulk_confirm(cx))

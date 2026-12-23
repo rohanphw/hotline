@@ -9,6 +9,8 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVPixelBuffer;
 use serde_json::{Value, json};
 
+pub mod devices;
+
 /// Whether this build can place and receive calls.
 pub fn available() -> bool {
     cfg!(calls_engine)
@@ -290,6 +292,52 @@ mod engine {
         fn hc_screen_access(request: c_int) -> c_int;
         fn hc_capture_sources(out: *mut HcCaptureSource, capacity: usize) -> usize;
         fn hc_call_stop(call: *mut HcCall);
+        fn hc_media_devices(kind: c_int, out: *mut HcDevice, capacity: usize) -> usize;
+        fn hc_media_set(media: *const HcMedia);
+    }
+
+    #[repr(C)]
+    struct HcDevice {
+        id: [c_char; 256],
+        name: [c_char; 256],
+        is_default: c_int,
+    }
+
+    #[repr(C)]
+    struct HcMedia {
+        audio_input: *const c_char,
+        audio_output: *const c_char,
+        camera: *const c_char,
+        noise_suppression: c_int,
+    }
+
+    /// Connected devices of one kind, as CoreAudio or AVFoundation see them.
+    pub fn media_devices(kind: super::devices::Kind) -> Vec<super::devices::Device> {
+        const CAPACITY: usize = 32;
+        let mut raw: Vec<HcDevice> = Vec::with_capacity(CAPACITY);
+        let count = unsafe { hc_media_devices(kind.code(), raw.as_mut_ptr(), CAPACITY) }.min(CAPACITY);
+        unsafe { raw.set_len(count) };
+        let text = |chars: &[c_char]| unsafe { CStr::from_ptr(chars.as_ptr()) }.to_string_lossy().into_owned();
+        raw.iter()
+            .map(|device| super::devices::Device {
+                id: text(&device.id),
+                name: text(&device.name),
+                default: device.is_default != 0,
+            })
+            .collect()
+    }
+
+    /// Hand the engine the devices and processing to use, now and for later calls.
+    pub fn set_media(prefs: &super::devices::MediaPrefs) {
+        let text = |value: &str| CString::new(value).unwrap_or_default();
+        let (input, output, camera) = (text(&prefs.microphone.id), text(&prefs.speakers.id), text(&prefs.camera.id));
+        let media = HcMedia {
+            audio_input: input.as_ptr(),
+            audio_output: output.as_ptr(),
+            camera: camera.as_ptr(),
+            noise_suppression: prefs.noise_suppression as c_int,
+        };
+        unsafe { hc_media_set(&media) }
     }
 
     /// Whether the app may record the screen; `request` shows macOS's prompt
@@ -449,6 +497,7 @@ mod engine {
             if !cfg!(test) {
                 unsafe { hc_request_access(video as c_int) };
             }
+            super::devices::apply();
             let raw = unsafe { hc_call_start(&config, &table) };
             if raw.is_null() {
                 drop(unsafe { Arc::from_raw(ctx as *const Shared) });
@@ -680,6 +729,7 @@ mod engine {
             if !cfg!(test) {
                 unsafe { hc_request_access(0) };
             }
+            super::devices::apply();
             let raw = unsafe { hc_group_start(&table, log_path.as_ptr(), cfg!(test) as c_int) };
             if raw.is_null() {
                 drop(unsafe { Arc::from_raw(ctx as *const GroupShared) });
@@ -912,6 +962,12 @@ mod engine {
     pub fn capture_sources() -> Vec<CaptureSource> {
         Vec::new()
     }
+
+    pub fn media_devices(_: super::devices::Kind) -> Vec<super::devices::Device> {
+        Vec::new()
+    }
+
+    pub fn set_media(_: &super::devices::MediaPrefs) {}
 
     /// Stand-in for builds without the media engine; never constructed.
     pub struct GroupSession(());
