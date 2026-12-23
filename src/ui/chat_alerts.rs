@@ -367,14 +367,14 @@ impl Hotline {
                     .text_size(px(11.5))
                     .line_height(px(15.))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme::TEXT_FAINT)
+                    .text_color(theme::text_faint())
                     .child("EXCEPTIONS"),
             )
             .child(
                 div()
                     .w_full()
                     .rounded(px(14.))
-                    .bg(theme::FIELD)
+                    .bg(theme::field())
                     .flex()
                     .flex_col()
                     .overflow_hidden()
@@ -386,7 +386,7 @@ impl Hotline {
                     .pt(px(8.))
                     .text_size(px(12.))
                     .line_height(px(17.))
-                    .text_color(theme::TEXT_FAINT)
+                    .text_color(theme::text_faint())
                     .child("Chats that override the account defaults. Editing one setting leaves the others as they are."),
             )
             .into_any_element()
@@ -593,7 +593,7 @@ impl Hotline {
             .justify_center()
             .rounded_full()
             .cursor_pointer()
-            .hover(|s| s.bg(theme::hexa(0xffffff, 0.07)))
+            .hover(|s| s.bg(theme::overlay(0.07)))
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
                 apply(this);
@@ -628,7 +628,7 @@ impl Hotline {
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(div().w(px(72.)).text_color(theme::TEXT_DIM).child(label))
+            .child(div().w(px(72.)).text_color(theme::text_dim()).child(label))
             .child(minus)
             .child(div().min_w(px(36.)).text_center().font_weight(FontWeight::SEMIBOLD).child(value.to_string()))
             .child(plus)
@@ -678,9 +678,9 @@ impl Hotline {
         let busy = self.alerts.busy;
         let mut list = div().id("alert-sounds").flex().flex_col().gap(px(2.)).max_h(px(320.)).overflow_y_scroll();
         if let Some(error) = error {
-            list = list.child(div().px(px(10.)).py(px(8.)).text_color(theme::DANGER).child(error));
+            list = list.child(div().px(px(10.)).py(px(8.)).text_color(theme::danger()).child(error));
         } else if !ready {
-            list = list.child(div().px(px(10.)).py(px(8.)).text_color(theme::TEXT_FAINT).child("Loading sounds…"));
+            list = list.child(div().px(px(10.)).py(px(8.)).text_color(theme::text_faint()).child("Loading sounds…"));
         } else {
             list = list.child(self.sound_choice("sound-default", "Default", SoundPick::Default, sound_default, busy, cx));
             for sound in sounds {
@@ -715,7 +715,7 @@ impl Hotline {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         dialog_row(id, label, false)
-            .when(on, |row| row.bg(theme::ACCENT_SOFT))
+            .when(on, |row| row.bg(theme::accent_soft()))
             .when(!busy, |row| row.on_click(cx.listener(move |this, _, _, cx| this.commit_sound(pick, cx))))
             .into_any_element()
     }
@@ -738,8 +738,8 @@ impl Hotline {
             .flex()
             .items_center()
             .cursor_pointer()
-            .hover(|s| s.bg(theme::hexa(0xffffff, 0.06)))
-            .when(on, |row| row.bg(theme::ACCENT_SOFT))
+            .hover(|s| s.bg(theme::overlay(0.06)))
+            .when(on, |row| row.bg(theme::accent_soft()))
             .child(label)
             .when(!busy, |row| row.on_click(cx.listener(move |this, _, _, cx| this.commit_sound(pick, cx))))
             .into_any_element()
@@ -760,7 +760,7 @@ impl Hotline {
                     .px(px(16.))
                     .py(px(12.))
                     .text_size(px(13.))
-                    .text_color(theme::TEXT_FAINT)
+                    .text_color(theme::text_faint())
                     .child("Loading…")
                     .into_any_element(),
             ];
@@ -771,7 +771,7 @@ impl Hotline {
                     .px(px(16.))
                     .py(px(12.))
                     .text_size(px(13.))
-                    .text_color(theme::TEXT_DIM)
+                    .text_color(theme::text_dim())
                     .child("No chats with their own notification settings.")
                     .into_any_element(),
             ];
@@ -815,7 +815,7 @@ impl Hotline {
             .flex()
             .items_center()
             .border_b_1()
-            .border_color(theme::BORDER)
+            .border_color(theme::border())
             .child(div().flex_1().min_w_0().truncate().child(label));
         for (key, title, action) in actions {
             let element_id = SharedString::from(format!("{id}-{key}"));
@@ -830,7 +830,7 @@ impl Hotline {
                     .items_center()
                     .text_size(px(12.))
                     .cursor_pointer()
-                    .bg(theme::RAISED)
+                    .bg(theme::raised())
                     .child(title)
                     .on_click(cx.listener(move |this, _, _, cx| this.exception_action(action, cx))),
             );

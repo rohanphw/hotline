@@ -52,6 +52,7 @@ pub mod ic {
     pub const UNREAD: &str = "icons/unread.svg";
     pub const STAR: &str = "icons/star.svg";
     pub const VERIFIED: &str = "icons/verified.svg";
+    pub const VERIFIED_CHECK: &str = "icons/verified-check.svg";
     pub const TEXT: &str = "icons/text.svg";
     pub const CHATS: &str = "icons/chats.svg";
     pub const FOLDER: &str = "icons/folder.svg";
@@ -138,12 +139,22 @@ pub fn saved_avatar(size: f32) -> Div {
 /// A floating rounded panel: the building block of the app shell. Children
 /// should not paint their own background into its corners.
 pub fn panel() -> Div {
-    div().bg(theme::SURFACE).rounded(px(theme::RADIUS_PANEL))
+    div().bg(theme::surface()).rounded(px(theme::RADIUS_PANEL))
+}
+
+/// Sky-blue scalloped seal with a solid white check. Both layers share `size`.
+fn verified_seal(size: f32) -> Div {
+    div()
+        .relative()
+        .size(px(size))
+        .flex_none()
+        .child(div().absolute().top_0().left_0().child(icon(ic::VERIFIED, size, theme::hex(0x2aabee))))
+        .child(div().absolute().top_0().left_0().child(icon(ic::VERIFIED_CHECK, size, gpui::white())))
 }
 
 /// Keep verification independent of the emoji that replaces the Premium star.
 pub fn name_badges(store: &Store, badges: crate::store::NameBadges, size: f32) -> impl IntoIterator<Item = AnyElement> {
-    let verified = badges.verified.then(|| icon(ic::VERIFIED, size, theme::ACCENT).into_any_element());
+    let verified = badges.verified.then(|| verified_seal(size).into_any_element());
     let status = badges.status.active(util::now());
     let premium = (badges.premium || status.is_some()).then(|| {
         let picture = match status.and_then(|id| store.custom_emoji_path(id)) {
@@ -165,7 +176,7 @@ pub fn logo(size: f32) -> gpui::Img {
 
 /// GPUI turns Enter and Space into clicks on a focused button.
 pub fn tab_button(button: Stateful<Div>) -> Stateful<Div> {
-    button.tab_index(0).focus_visible(|s| s.border_2().border_color(theme::ACCENT))
+    button.tab_index(0).focus_visible(|s| s.border_2().border_color(theme::accent()))
 }
 
 pub fn icon_button(id: impl Into<ElementId>, path: &'static str, size: f32) -> Stateful<Div> {
@@ -179,10 +190,10 @@ pub fn icon_button(id: impl Into<ElementId>, path: &'static str, size: f32) -> S
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_color(theme::TEXT_DIM)
-        .hover(|s| s.bg(theme::hexa(0xffffff, 0.07)).text_color(theme::TEXT))
-        .active(|s| s.bg(theme::hexa(0xffffff, 0.12)).opacity(0.8))
-        .child(svg().path(path).size(px((size * 0.56).round())).text_color(theme::TEXT_DIM))
+        .text_color(theme::text_dim())
+        .hover(|s| s.bg(theme::overlay(0.07)).text_color(theme::text()))
+        .active(|s| s.bg(theme::overlay(0.12)).opacity(0.8))
+        .child(svg().path(path).size(px((size * 0.56).round())).text_color(theme::text_dim()))
 }
 
 /// Primary call-to-action button.
@@ -206,9 +217,9 @@ pub fn primary_button(id: impl Into<ElementId>, label: impl Into<SharedString>, 
 /// Unread counter pill.
 pub fn badge(count: i32, muted: bool) -> Div {
     let (bg, fg): (Rgba, Rgba) = if muted {
-        (theme::BADGE_MUTED, theme::TEXT)
+        (theme::badge_muted(), theme::text())
     } else {
-        (theme::ACCENT, theme::hex(0xffffff))
+        (theme::accent(), theme::hex(0xffffff))
     };
     div()
         .h(px(20.))
@@ -238,7 +249,7 @@ pub fn rich_text(id: impl Into<ElementId>, text: &RichText, outgoing: bool) -> A
     cuts.sort_unstable();
     cuts.dedup();
 
-    let link_color: Hsla = if outgoing { gpui::white() } else { theme::LINK.into() };
+    let link_color: Hsla = if outgoing { gpui::white() } else { theme::link().into() };
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let mut code_ranges: Vec<Range<usize>> = Vec::new();
     let mut links: Vec<(Range<usize>, SharedString)> = Vec::new();
@@ -264,10 +275,10 @@ pub fn rich_text(id: impl Into<ElementId>, text: &RichText, outgoing: bool) -> A
                 }
                 Entity::Code | Entity::Pre => {
                     is_code = true;
-                    style.background_color = Some(theme::CODE_BG.into());
+                    style.background_color = Some(theme::code_bg().into());
                 }
                 Entity::Spoiler => {
-                    style.background_color = Some(if outgoing { theme::OUT_TINT.into() } else { theme::RAISED.into() });
+                    style.background_color = Some(if outgoing { theme::out_tint().into() } else { theme::raised().into() });
                     style.fade_out = Some(0.85);
                 }
                 Entity::Quote => style.font_style = Some(FontStyle::Italic),

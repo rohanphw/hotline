@@ -592,10 +592,10 @@ impl Hotline {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .when(open, |button| button.bg(theme::ACCENT_SOFT))
-            .hover(|s| s.bg(theme::hexa(0xffffff, 0.08)))
+            .when(open, |button| button.bg(theme::accent_soft()))
+            .hover(|s| s.bg(theme::overlay(0.08)))
             .active(|s| s.opacity(0.7))
-            .child(icon("icons/sticker.svg", 19., if open { theme::ACCENT } else { theme::TEXT_DIM }))
+            .child(icon("icons/sticker.svg", 19., if open { theme::accent() } else { theme::text_dim() }))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_picker(window, cx)))
             .into_any_element()
     }
@@ -633,7 +633,7 @@ impl Hotline {
                 .items_center()
                 .text_size(px(13.))
                 .font_weight(FontWeight::MEDIUM)
-                .map(|b| if active { b.bg(theme::ACCENT).text_color(gpui::white()) } else { b.text_color(theme::TEXT_DIM).cursor_pointer().hover(|s| s.text_color(theme::TEXT)) })
+                .map(|b| if active { b.bg(theme::accent()).text_color(gpui::white()) } else { b.text_color(theme::text_dim()).cursor_pointer().hover(|s| s.text_color(theme::text())) })
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| this.select_picker_tab(target, cx)))
         };
@@ -647,7 +647,7 @@ impl Hotline {
                     .flex_none()
                     .p(px(2.))
                     .rounded_full()
-                    .bg(theme::BG)
+                    .bg(theme::bg())
                     .flex()
                     .child(tab_button("picker-stickers", "Stickers", Tab::Stickers, cx))
                     .justify_center()
@@ -663,15 +663,15 @@ impl Hotline {
                     .px(px(11.))
                     .gap(px(7.))
                     .rounded_full()
-                    .bg(theme::FIELD)
+                    .bg(theme::field())
                     .flex()
                     .items_center()
-                    .child(icon(ic::SEARCH, 14., theme::TEXT_FAINT))
+                    .child(icon(ic::SEARCH, 14., theme::text_faint()))
                     .child(div().flex_1().min_w_0().text_size(px(13.5)).child(picker.search.clone())),
             );
 
         let note = |text: &'static str| {
-            div().size_full().flex().items_center().justify_center().text_size(px(13.)).text_color(theme::TEXT_FAINT).child(text)
+            div().size_full().flex().items_center().justify_center().text_size(px(13.)).text_color(theme::text_faint()).child(text)
         };
         let mut body = div().id(("picker-body", tab as usize)).flex_1().min_h_0().overflow_y_scroll();
         let mut strip = None;
@@ -688,14 +688,14 @@ impl Hotline {
                 } else if effects.is_empty() {
                     body = body.child(note("No effects available"));
                 } else {
-                    body = body.child(div().text_size(px(13.)).text_color(theme::TEXT_DIM).child("Choose an effect to send your message"))
+                    body = body.child(div().text_size(px(13.)).text_color(theme::text_dim()).child("Choose an effect to send your message"))
                         .child(div().flex().flex_wrap().children(effects.into_iter().enumerate().map(|(ix, (id, effect))| {
                             let locked = effect.premium && !self.premium();
                             div().id(("effect", ix)).map(crate::ui::widgets::tab_button)
                                 .size(px(CELL)).rounded(px(theme::RADIUS_INSET)).flex().flex_col().items_center()
-                                .justify_center().cursor_pointer().hover(|s| s.bg(theme::ACCENT_SOFT))
+                                .justify_center().cursor_pointer().hover(|s| s.bg(theme::accent_soft()))
                                 .child(self.picture(effect.icon, 40., effect.emoji.clone()))
-                                .when(locked, |cell| cell.text_size(px(11.)).text_color(theme::TEXT_DIM).child("Premium"))
+                                .when(locked, |cell| cell.text_size(px(11.)).text_color(theme::text_dim()).child("Premium"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if locked {
                                         this.show_notice("This effect requires Telegram Premium", cx);
@@ -742,7 +742,7 @@ impl Hotline {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .hover(|s| s.bg(theme::hexa(0xffffff, 0.07)))
+                            .hover(|s| s.bg(theme::overlay(0.07)))
                             .active(|s| s.opacity(0.7))
                             .child(picture)
                             .on_click(cx.listener(move |this, _, window, cx| this.send_sticker(sticker.clone(), window, cx)))
@@ -760,12 +760,12 @@ impl Hotline {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .when(selected, |chip| chip.bg(theme::ACCENT_SOFT))
-                            .when(!selected, |chip| chip.hover(|s| s.bg(theme::hexa(0xffffff, 0.07))))
+                            .when(selected, |chip| chip.bg(theme::accent_soft()))
+                            .when(!selected, |chip| chip.hover(|s| s.bg(theme::overlay(0.07))))
                     };
                     let mut chips = vec![
                         chip(0, picker.set.is_none())
-                            .child(icon(ic::CLOCK, 18., if picker.set.is_none() { theme::ACCENT } else { theme::TEXT_DIM }))
+                            .child(icon(ic::CLOCK, 18., if picker.set.is_none() { theme::accent() } else { theme::text_dim() }))
                             .on_click(cx.listener(|this, _, _, cx| this.select_picker_set(None, cx))),
                     ];
                     for (ix, set) in picker.sets.iter().enumerate() {
@@ -805,7 +805,7 @@ impl Hotline {
                             .relative()
                             .rounded(px(theme::RADIUS_INSET))
                             .overflow_hidden()
-                            .bg(theme::FIELD)
+                            .bg(theme::field())
                             .cursor_pointer()
                             .hover(|s| s.opacity(0.88))
                             .active(|s| s.opacity(0.7));
@@ -845,9 +845,9 @@ impl Hotline {
             .p(px(12.))
             .gap(px(10.))
             .rounded(px(theme::RADIUS_PANEL))
-            .bg(theme::RAISED)
+            .bg(theme::raised())
             .border_1()
-            .border_color(theme::EDGE)
+            .border_color(theme::edge())
             .shadow_xl()
             .flex()
             .flex_col()

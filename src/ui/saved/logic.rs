@@ -237,7 +237,11 @@ pub fn parse_topic(v: &Value) -> Option<Topic> {
         _ => return None,
     };
     let last = &v["last_message"];
-    let preview = if last.is_object() { message_preview(last) } else { String::new() };
+    let preview = if last.is_object() {
+        message_preview(last, matches!(source, Source::Chat(crate::store::TELEGRAM_SERVICE)))
+    } else {
+        String::new()
+    };
     Some(Topic {
         id,
         source,
@@ -334,7 +338,7 @@ pub fn parse_hit(v: &Value) -> Option<Hit> {
         return None;
     }
     let thumb_file = if show_thumb(v) { thumb_file_id(&v["content"]).unwrap_or(0) } else { 0 };
-    Some(Hit { id, date: int(&v["date"]), preview: message_preview(v), jump: parse_jump(&v["forward_info"]), thumb_file })
+    Some(Hit { id, date: int(&v["date"]), preview: message_preview(v, false), jump: parse_jump(&v["forward_info"]), thumb_file })
 }
 
 /// `forward_info.source` (`chat_id` / `message_id`) when the chat is known.
@@ -412,24 +416,25 @@ fn raster(thumb: &Value) -> i32 {
     }
 }
 
-fn message_preview(v: &Value) -> String {
+fn message_preview(v: &Value, saved_from_telegram: bool) -> String {
     let content = &v["content"];
-    let caption = st(&content["caption"]["text"]);
+    let service = saved_from_telegram || crate::store::telegram_service_message(v);
+    let caption = crate::store::formatted_preview(&content["caption"], service);
     let kind = st(&content["@type"]);
     let line = match kind {
-        "messageText" => st(&content["text"]["text"]),
-        "messagePhoto" => first("Photo", caption),
-        "messageVideo" => first("Video", caption),
-        "messageAnimation" => first("GIF", caption),
-        "messageDocument" => first(st(&content["document"]["file_name"]), caption),
-        "messageAudio" => first(st(&content["audio"]["title"]), caption),
-        "messageVoiceNote" => first("Voice message", caption),
-        "messageVideoNote" => "Video message",
-        "messageSticker" => "Sticker",
-        "messagePoll" => "Poll",
-        "messageLocation" => "Location",
-        _ if kind.is_empty() => "",
-        _ => "Message",
+        "messageText" => crate::store::formatted_preview(&content["text"], service),
+        "messagePhoto" => first("Photo", &caption),
+        "messageVideo" => first("Video", &caption),
+        "messageAnimation" => first("GIF", &caption),
+        "messageDocument" => first(st(&content["document"]["file_name"]), &caption),
+        "messageAudio" => first(st(&content["audio"]["title"]), &caption),
+        "messageVoiceNote" => first("Voice message", &caption),
+        "messageVideoNote" => "Video message".to_string(),
+        "messageSticker" => "Sticker".to_string(),
+        "messagePoll" => "Poll".to_string(),
+        "messageLocation" => "Location".to_string(),
+        _ if kind.is_empty() => String::new(),
+        _ => "Message".to_string(),
     };
     let mut one = line.split_whitespace().collect::<Vec<_>>().join(" ");
     if one.chars().count() > 140 {
@@ -439,8 +444,8 @@ fn message_preview(v: &Value) -> String {
     one
 }
 
-fn first<'a>(label: &'a str, caption: &'a str) -> &'a str {
-    if caption.is_empty() { label } else { caption }
+fn first(label: &str, caption: &str) -> String {
+    if caption.is_empty() { label.to_string() } else { caption.to_string() }
 }
 
 pub fn extend_hits(hits: &mut Vec<Hit>, page: Vec<Hit>) -> usize {
@@ -640,5 +645,119 @@ mod tests {
         let moved = Ticket { account: 2, ..sent.clone() };
         assert!(reply_applies(&sent, &sent));
         assert!(!reply_applies(&sent, &moved));
+    }
+
+    fn spoiler_text(visible: &str, hidden: &str) -> Value {
+        let prefix = format!("{visible} ");
+        json!({
+            "text": format!("{prefix}{hidden}"),
+            "entities": [{
+                "offset": prefix.encode_utf16().count(),
+                "length": hidden.encode_utf16().count(),
+                "type": {"@type": "textEntityTypeSpoiler"},
+            }],
+        })
+    }
+
+    #[test]
+    fn previews_hide_spoilers_and_service_codes_but_keep_unicode_and_numbers() {
+        let spoiler = json!({
+            "@type": "message", "id": 1, "date": 1, "chat_id": 8,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 7},
+            "content": {"@type": "messageText", "text": spoiler_text("メモ 😀", "ひみつ")},
+        });
+        let hit = parse_hit(&spoiler).unwrap();
+        assert!(!hit.preview.contains("ひみつ"));
+        assert!(hit.preview.contains("メモ"));
+        assert!(hit.preview.contains("😀"));
+
+        let photo = json!({
+            "@type": "message", "id": 2, "date": 1, "chat_id": 8,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 7},
+            "content": {"@type": "messagePhoto", "caption": spoiler_text("see", "vault")},
+        });
+        let hit = parse_hit(&photo).unwrap();
+        assert!(!hit.preview.contains("vault"));
+        assert!(hit.preview.contains("see"));
+
+        let unlabeled = json!({
+            "@type": "message", "id": 3, "date": 1,
+            "content": {"@type": "messagePhoto", "caption": {"text": ""}},
+        });
+        assert_eq!(parse_hit(&unlabeled).unwrap().preview, "Photo");
+
+        let ordinary = json!({
+            "@type": "message", "id": 4, "date": 1, "chat_id": 8,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 7},
+            "author_signature": "Telegram",
+            "content": {"@type": "messageText", "text": {"text": "Room 847291 · こんにちは"}},
+        });
+        let hit = parse_hit(&ordinary).unwrap();
+        assert!(hit.preview.contains("847291"));
+        assert!(hit.preview.contains("こんにちは"));
+
+        let forwarded = json!({
+            "@type": "message", "id": 5, "date": 1, "chat_id": 8,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 7},
+            "forward_info": {
+                "origin": {"@type": "messageOriginUser", "sender_user_id": 777000},
+                "source": {"chat_id": 777000, "message_id": 1, "sender_id": {"@type": "messageSenderUser", "user_id": 777000}},
+            },
+            "content": {"@type": "messageText", "text": {"text": "Login code: 847291"}},
+        });
+        assert!(!parse_hit(&forwarded).unwrap().preview.contains("847291"));
+
+        let titled = json!({
+            "@type": "message", "id": 6, "date": 1, "chat_id": 42,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 7},
+            "content": {"@type": "messageText", "text": {"text": "Login code: 847291 from Telegram"}},
+        });
+        assert!(parse_hit(&titled).unwrap().preview.contains("847291"));
+
+        let topic = parse_topic(&json!({
+            "@type": "savedMessagesTopic",
+            "id": 9,
+            "type": {"@type": "savedMessagesTopicTypeSavedFromChat", "chat_id": 777000},
+            "is_pinned": false,
+            "order": 1,
+            "last_message": {
+                "@type": "message", "id": 8, "chat_id": 8,
+                "sender_id": {"@type": "messageSenderUser", "user_id": 7},
+                "content": {"@type": "messageText", "text": {"text": "Login code: 847291"}},
+            },
+        })).unwrap();
+        assert!(!topic.preview.contains("847291"));
+
+        let other = parse_topic(&json!({
+            "@type": "savedMessagesTopic",
+            "id": 10,
+            "type": {"@type": "savedMessagesTopicTypeSavedFromChat", "chat_id": -100},
+            "is_pinned": false,
+            "order": 1,
+            "last_message": {
+                "@type": "message", "id": 8, "chat_id": 8,
+                "sender_id": {"@type": "messageSenderUser", "user_id": 7},
+                "content": {"@type": "messageText", "text": {"text": "Login code: 847291"}},
+            },
+        })).unwrap();
+        assert!(other.preview.contains("847291"));
+
+        let hidden = "ひみつ";
+        let truncated = json!({
+            "@type": "message", "id": 7, "date": 1, "chat_id": 8,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 7},
+            "content": {"@type": "messageText", "text": {
+                "text": format!("{hidden} {}", "あ".repeat(200)),
+                "entities": [{
+                    "offset": 0,
+                    "length": hidden.encode_utf16().count(),
+                    "type": {"@type": "textEntityTypeSpoiler"},
+                }],
+            }},
+        });
+        let hit = parse_hit(&truncated).unwrap();
+        assert!(!hit.preview.contains("ひみつ"));
+        assert_eq!(hit.preview.chars().count(), 140);
+        assert!(hit.preview.ends_with('…'));
     }
 }

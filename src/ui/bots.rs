@@ -51,20 +51,20 @@ impl Render for BotTooltip {
     fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .rounded(px(8.))
-            .bg(theme::RAISED)
+            .bg(theme::raised())
             .border_1()
-            .border_color(theme::EDGE)
+            .border_color(theme::edge())
             .px(px(10.))
             .py(px(5.))
             .text_size(px(12.))
-            .text_color(theme::TEXT)
+            .text_color(theme::text())
             .child(self.0)
     }
 }
 
 fn control(id: &'static str, path: &'static str, label: &'static str, selected: bool) -> Stateful<Div> {
     icon_button(id, path, 40.)
-        .when(selected, |button| button.bg(theme::ACCENT_SOFT))
+        .when(selected, |button| button.bg(theme::accent_soft()))
         .tooltip(move |_, cx| cx.new(|_| BotTooltip(label)).into())
 }
 
@@ -79,9 +79,9 @@ fn command_row(id: impl Into<gpui::ElementId>, title: impl Into<SharedString>, d
         .px(px(10.))
         .rounded(px(theme::RADIUS_MENU_ITEM))
         .cursor_pointer()
-        .hover(|s| s.bg(theme::FIELD))
-        .child(div().text_color(theme::ACCENT).child(title.into()))
-        .child(div().truncate().text_color(theme::TEXT_DIM).child(detail.into()))
+        .hover(|s| s.bg(theme::field()))
+        .child(div().text_color(theme::accent()).child(title.into()))
+        .child(div().truncate().text_color(theme::text_dim()).child(detail.into()))
 }
 
 impl Hotline {
@@ -352,7 +352,7 @@ impl Hotline {
                 .mb(px(8.))
                 .text_size(px(14.))
                 .rounded(px(theme::RADIUS_MENU))
-                .bg(theme::RAISED)
+                .bg(theme::raised())
                 .children(rows)
                 .into_any_element()
         })
@@ -380,12 +380,12 @@ impl Hotline {
                     .items_center()
                     .justify_center()
                     .rounded(px(theme::RADIUS_INSET))
-                    .bg(theme::FIELD)
+                    .bg(theme::field())
                     .cursor_pointer()
                     .when(!web && button_text(&button).is_none(), |key| {
-                        key.text_color(theme::TEXT_FAINT)
+                        key.text_color(theme::text_faint())
                     })
-                    .hover(|s| s.bg(theme::RAISED))
+                    .hover(|s| s.bg(theme::raised()))
                     .child(div().truncate().child(button["text"].as_str().unwrap_or_default().to_owned()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if !this.bot_can_send(id) {

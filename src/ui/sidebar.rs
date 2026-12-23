@@ -11,6 +11,7 @@ use crate::{
     store::{ChatKind, Connection, Content, ListKey, Sending, Status},
     theme, util,
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 impl Hotline {
     pub(super) fn chat_menu_items(&mut self, id: i64) -> Option<Vec<(&'static str, &'static str, &'static str, &'static str)>> {
@@ -147,7 +148,7 @@ impl Hotline {
                     .children(tabs.into_iter().enumerate().map(|(ix, (key, name, glyph))| {
                         let selected = key == active && !searching;
                         let unread = self.store.unread_by_list.get(&key).copied().unwrap_or(0);
-                        let color: Rgba = if selected { theme::ACCENT } else { theme::TEXT_DIM };
+                        let color: Rgba = if selected { theme::accent() } else { theme::text_dim() };
                         div()
                             .id(("rail-item", ix))
                             .map(crate::ui::widgets::tab_button)
@@ -162,7 +163,7 @@ impl Hotline {
                             .gap(px(5.))
                             .cursor_pointer()
                             .when(!selected, |item| {
-                                item.hover(|s| s.bg(theme::hexa(0xffffff, 0.05))).active(|s| s.bg(theme::hexa(0xffffff, 0.09)))
+                                item.hover(|s| s.bg(theme::overlay(0.05))).active(|s| s.bg(theme::overlay(0.09)))
                             })
                             // The selected tint fades in when the folder changes:
                             // this layer only exists while the tab is selected.
@@ -174,7 +175,7 @@ impl Hotline {
                                         .left_0()
                                         .size_full()
                                         .rounded(px(theme::RADIUS_ROW))
-                                        .bg(theme::ACCENT_SOFT),
+                                        .bg(theme::accent_soft()),
                                     ("rail-selected", ix),
                                     motion::FAST,
                                 ))
@@ -190,9 +191,9 @@ impl Hotline {
                                             .min_w(px(17.))
                                             .px(px(5.))
                                             .rounded_full()
-                                            .bg(theme::ACCENT)
+                                            .bg(theme::accent())
                                             .border_2()
-                                            .border_color(theme::SIDEBAR)
+                                            .border_color(theme::sidebar())
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -234,7 +235,7 @@ impl Hotline {
             .child(
                 div().flex_none().pt(px(6.)).pb(px(12.)).flex().justify_center().child(
                     icon_button("open-settings", ic::SETTINGS, 40.)
-                        .when(self.settings.open, |b| b.bg(theme::ACCENT_SOFT))
+                        .when(self.settings.open, |b| b.bg(theme::accent_soft()))
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.settings.open {
                                 this.close_settings(cx);
@@ -316,15 +317,15 @@ impl Hotline {
                 .pr(px(9.))
                 .gap(px(8.))
                 .rounded_full()
-                .bg(theme::FIELD)
+                .bg(theme::field())
                 .border_1()
-                .border_color(if search_focused { theme::hexa(0x4c8dff, 0.6) } else { theme::FIELD })
+                .border_color(if search_focused { theme::focus_ring(0.6) } else { theme::field() })
                 .flex()
                 .items_center()
-                .child(icon(ic::SEARCH, 15., theme::TEXT_FAINT))
+                .child(icon(ic::SEARCH, 15., theme::text_faint()))
                 .child(div().flex_1().min_w_0().child(self.search.clone()))
                 .when(!has_query && !search_focused, |field| {
-                    field.child(div().flex_none().text_size(px(12.)).text_color(theme::TEXT_FAINT).child("⌘K"))
+                    field.child(div().flex_none().text_size(px(12.)).text_color(theme::text_faint()).child("⌘K"))
                 })
                 .when(has_query, |field| {
                     field.child(
@@ -338,10 +339,10 @@ impl Hotline {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .bg(theme::RAISED)
-                            .hover(|s| s.bg(theme::BADGE_MUTED))
+                            .bg(theme::raised())
+                            .hover(|s| s.bg(theme::badge_muted()))
                             .active(|s| s.opacity(0.7))
-                            .child(icon(ic::CLOSE, 11., theme::TEXT_DIM))
+                            .child(icon(ic::CLOSE, 11., theme::text_dim()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.clear_search(cx);
                                 cx.notify();
@@ -369,7 +370,7 @@ impl Hotline {
             } else {
                 "No chats here yet"
             };
-            let label = div().text_color(theme::TEXT_FAINT).child(message);
+            let label = div().text_color(theme::text_faint()).child(message);
             let pulsing = loading || (searching && self.global.loading);
             div()
                 .flex_1()
@@ -443,7 +444,7 @@ impl Hotline {
             .children(self.render_story_strip(cx))
             .child(div().id("chat-list").flex().flex_1().min_h_0().flex_col()
                 .track_focus(&self.keyboard.list)
-                .when(count == 0, |list| list.focus_visible(|s| s.border_1().border_color(theme::ACCENT)))
+                .when(count == 0, |list| list.focus_visible(|s| s.border_1().border_color(theme::accent())))
                 .child(list))
             .children(self.render_selection_bar(cx))
             .when_some(note, |column, note| {
@@ -454,10 +455,10 @@ impl Hotline {
                         .pb(px(8.))
                         .text_size(px(12.))
                         .line_height(px(16.))
-                        .text_color(theme::TEXT_FAINT)
+                        .text_color(theme::text_faint())
                         .when(retry, |line| {
                             line.cursor_pointer()
-                                .hover(|style| style.text_color(theme::TEXT))
+                                .hover(|style| style.text_color(theme::text()))
                                 .on_click(cx.listener(|this, _, _, cx| this.global_retry(cx)))
                         })
                         .child(note),
@@ -483,13 +484,11 @@ impl Hotline {
         let muted = store.is_muted(chat);
         let pinned = chat.is_pinned(self.list_key) && self.results.is_none();
         let title: SharedString = if saved { "Saved Messages".into() } else { chat.title.clone() };
-        let dim: Rgba = theme::TEXT_DIM;
+        let dim: Rgba = theme::text_dim();
 
-        let online = !saved
-            && chat
-                .user_id()
-                .and_then(|id| store.users.get(&id))
-                .is_some_and(|u| u.status == Status::Online && !u.is_bot);
+        let online = chat.user_id().is_some_and(|id| {
+            store.users.get(&id).is_some_and(|u| shows_online_pip(saved, id, u.status == Status::Online, u.is_bot))
+        });
         let picture = if saved { saved_avatar(54.) } else { avatar(store, chat.photo, chat.accent, &chat.title, 54.) };
         let picture = div().relative().flex_none().child(picture).when(online, |wrap| {
             wrap.child(
@@ -499,9 +498,9 @@ impl Hotline {
                     .bottom(px(0.))
                     .size(px(15.))
                     .rounded_full()
-                    .bg(theme::ONLINE)
+                    .bg(theme::online())
                     .border_2()
-                    .border_color(if active { theme::ROW_ACTIVE } else { theme::SIDEBAR }),
+                    .border_color(if active { theme::row_active() } else { theme::sidebar() }),
             )
         });
 
@@ -515,9 +514,9 @@ impl Hotline {
         // Delivery state of our own last message.
         let state_icon = chat.last.as_ref().filter(|m| m.outgoing && !saved && !m.is_service()).map(|m| match m.sending {
             Sending::Pending => (ic::CLOCK, dim),
-            Sending::Failed => (ic::ALERT, theme::DANGER),
-            Sending::Sent if m.id <= chat.last_read_outbox => (ic::CHECKS, theme::ACCENT),
-            Sending::Sent => (ic::CHECK, theme::ACCENT),
+            Sending::Failed => (ic::ALERT, theme::danger()),
+            Sending::Sent if m.id <= chat.last_read_outbox => (ic::CHECKS, theme::accent()),
+            Sending::Sent => (ic::CHECK, theme::accent()),
         });
         let time = chat.last.as_ref().map(|m| util::list_time(m.date)).unwrap_or_default();
 
@@ -538,8 +537,8 @@ impl Hotline {
                     .child(title),
             )
             .children(name_badges(store, store.chat_badges(chat), 14.))
-            .when_some(kind_icon, |line, path| line.child(icon(path, 13., theme::TEXT_FAINT)))
-            .when(muted, |line| line.child(icon(ic::MUTE, 13., theme::TEXT_FAINT)))
+            .when_some(kind_icon, |line, path| line.child(icon(path, 13., theme::text_faint())))
+            .when(muted, |line| line.child(icon(ic::MUTE, 13., theme::text_faint())))
             .child(div().flex_1())
             .when_some(state_icon, |line, (path, color)| line.child(icon(path, 15., color)))
             .child(div().flex_none().text_size(px(12.)).text_color(dim).child(SharedString::from(time)));
@@ -551,7 +550,7 @@ impl Hotline {
                 div().max_h(px(36.)).overflow_hidden().line_clamp(2).text_ellipsis()
             } else {
                 line()
-            }.text_color(dim).child(text);
+            }.text_color(dim).child(preview_label(text));
             let Some(media) = &chat.preview_media else { return label };
             let path = store.file_path_if_ready(media.thumbnail)
                 .or_else(|| store.file_path_if_ready(media.local_only))
@@ -580,13 +579,13 @@ impl Hotline {
                 .flex()
                 .items_center()
                 .gap(px(3.))
-                .text_color(theme::ACCENT)
+                .text_color(theme::accent())
                 .child(div().min_w_0().truncate().child(label))
-                .child(motion::dots(ElementId::NamedInteger("list-typing".into(), chat_id as u64), theme::ACCENT))
+                .child(motion::dots(ElementId::NamedInteger("list-typing".into(), chat_id as u64), theme::accent()))
         } else if !chat.draft.is_empty() && !active {
             div()
-                .child(line().text_color(theme::DANGER).child("Draft"))
-                .child(line().text_color(dim).child(chat.draft.text.clone()))
+                .child(line().text_color(theme::danger()).child("Draft"))
+                .child(line().text_color(dim).child(preview_label(crate::store::safe_preview(&chat.draft, chat_id == crate::store::TELEGRAM_SERVICE))))
         } else if let Some(topic) = self.topic_of_last_message(chat) {
             // In a forum: the topic, then who wrote what in it.
             let text: SharedString = if chat.preview_sender.is_empty() {
@@ -629,7 +628,7 @@ impl Hotline {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(theme::ACCENT)
+                        .bg(theme::accent())
                         .text_color(gpui::white())
                         .text_size(px(12.))
                         .font_weight(FontWeight::BOLD)
@@ -637,7 +636,7 @@ impl Hotline {
                 )
             })
             .when(unread, |m| m.child(badge(chat.unread, muted)))
-            .when(pinned && !unread, |m| m.child(icon(ic::PIN, 14., theme::TEXT_FAINT)));
+            .when(pinned && !unread, |m| m.child(icon(ic::PIN, 14., theme::text_faint())));
 
         let bottom = div()
             .flex()
@@ -656,7 +655,7 @@ impl Hotline {
                 .left_0()
                 .size_full()
                 .rounded(px(theme::RADIUS_ROW))
-                .bg(theme::ROW_ACTIVE)
+                .bg(theme::row_active())
         };
         let switched = motion::recent("open-chat", motion::FAST);
         let highlight: Option<AnyElement> = if active {
@@ -681,11 +680,11 @@ impl Hotline {
                 .items_center()
                 .cursor_pointer()
                 .id("chat-row-hover")
-                .when(!active, |inner| inner.hover(|s| s.bg(theme::HOVER)))
+                .when(!active, |inner| inner.hover(|s| s.bg(theme::hover())))
                 .children(highlight)
-                .when(selected, |inner| inner.child(div().absolute().inset_0().rounded(px(theme::RADIUS_ROW)).border_2().border_color(theme::ACCENT)))
-                .when(picked, |inner| inner.bg(theme::ACCENT_SOFT).child(
-                    div().absolute().top(px(8.)).left(px(8.)).size(px(18.)).rounded_full().bg(theme::ACCENT)
+                .when(selected, |inner| inner.child(div().absolute().inset_0().rounded(px(theme::RADIUS_ROW)).border_2().border_color(theme::accent())))
+                .when(picked, |inner| inner.bg(theme::accent_soft()).child(
+                    div().absolute().top(px(8.)).left(px(8.)).size(px(18.)).rounded_full().bg(theme::accent())
                         .flex().items_center().justify_center().child(icon(ic::CHECK, 11., gpui::white())),
                 ))
                 .child(picture)
@@ -765,9 +764,9 @@ impl Hotline {
                     .flex()
                     .items_center()
                     .cursor_pointer()
-                    .hover(|style| style.bg(theme::HOVER))
+                    .hover(|style| style.bg(theme::hover()))
                     .when(selected, |inner| {
-                        inner.child(div().absolute().inset_0().rounded(px(theme::RADIUS_ROW)).border_2().border_color(theme::ACCENT))
+                        inner.child(div().absolute().inset_0().rounded(px(theme::RADIUS_ROW)).border_2().border_color(theme::accent()))
                     })
                     .child(picture)
                     .child(
@@ -791,7 +790,7 @@ impl Hotline {
                                             .child(place),
                                     )
                                     .child(div().flex_1())
-                                    .child(div().flex_none().text_size(px(12.)).text_color(theme::TEXT_DIM).child(time)),
+                                    .child(div().flex_none().text_size(px(12.)).text_color(theme::text_dim()).child(time)),
                             )
                             .child(
                                 div()
@@ -799,7 +798,7 @@ impl Hotline {
                                     .truncate()
                                     .text_size(px(13.5))
                                     .line_height(px(18.))
-                                    .text_color(theme::TEXT)
+                                    .text_color(theme::text())
                                     .child(body),
                             ),
                     ),
@@ -807,6 +806,31 @@ impl Hotline {
             .on_click(cx.listener(move |this, _, window, cx| this.open_global_hit(index, window, cx)))
             .into_any_element()
     }
+}
+
+/// Telegram service notifications stay without the online pip.
+fn shows_online_pip(saved: bool, user_id: i64, online: bool, is_bot: bool) -> bool {
+    !saved && user_id != crate::store::TELEGRAM_SERVICE && online && !is_bot
+}
+
+/// Color-emoji presentation for standalone ❗❓❕❔ in chat-list previews.
+/// Grapheme clusters keep selectors, modifiers, and sequences unchanged.
+fn preview_label(text: SharedString) -> SharedString {
+    if !text.graphemes(true).any(standalone_emoji_punctuation) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for grapheme in text.graphemes(true) {
+        out.push_str(grapheme);
+        if standalone_emoji_punctuation(grapheme) {
+            out.push('\u{FE0F}');
+        }
+    }
+    out.into()
+}
+
+fn standalone_emoji_punctuation(grapheme: &str) -> bool {
+    matches!(grapheme, "\u{2757}" | "\u{2753}" | "\u{2755}" | "\u{2754}")
 }
 
 /// Face shown immediately before the last sender name on a group or
@@ -826,9 +850,18 @@ fn group_preview_face(
 
 #[cfg(test)]
 mod tests {
-    use super::group_preview_face;
+    use super::{group_preview_face, preview_label, shows_online_pip};
     use crate::store::{Changes, Store};
     use serde_json::json;
+
+    #[test]
+    fn service_notifications_hide_the_online_pip() {
+        assert!(shows_online_pip(false, 7, true, false));
+        assert!(!shows_online_pip(false, 777_000, true, false));
+        assert!(!shows_online_pip(true, 1, true, false));
+        assert!(!shows_online_pip(false, 7, true, true));
+        assert!(!shows_online_pip(false, 7, false, false));
+    }
 
     fn apply(store: &mut Store, update: serde_json::Value) {
         store.apply(&update, &mut Changes::default());
@@ -922,5 +955,16 @@ mod tests {
         assert_eq!((photo, accent, name.as_ref()), (Some(55), 4, "Desk"));
         assert!(store.file_path(55).is_none() && store.is_downloading(55));
         assert!(!store.download(55, 8));
+    }
+
+    #[test]
+    fn preview_promotes_standalone_emoji_punctuation() {
+        assert_eq!(preview_label("\u{2757}".into()).as_ref(), "\u{2757}\u{FE0F}");
+        assert_eq!(preview_label("\u{2753}\u{2755}\u{2754}".into()).as_ref(), "\u{2753}\u{FE0F}\u{2755}\u{FE0F}\u{2754}\u{FE0F}");
+        assert_eq!(preview_label("Wait \u{2757} now".into()).as_ref(), "Wait \u{2757}\u{FE0F} now");
+        assert_eq!(preview_label("hello! ©™ →".into()).as_ref(), "hello! ©™ →");
+        assert_eq!(preview_label("\u{2757}\u{FE0E}".into()).as_ref(), "\u{2757}\u{FE0E}");
+        assert_eq!(preview_label("\u{2753}\u{FE0F}".into()).as_ref(), "\u{2753}\u{FE0F}");
+        assert_eq!(preview_label("\u{1F468}\u{200D}\u{1F4BB} \u{1F1FA}\u{1F1F8} \u{1F44D}\u{1F3FD}".into()).as_ref(), "\u{1F468}\u{200D}\u{1F4BB} \u{1F1FA}\u{1F1F8} \u{1F44D}\u{1F3FD}");
     }
 }

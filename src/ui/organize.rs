@@ -415,14 +415,14 @@ impl Hotline {
                     .items_center()
                     .gap(px(10.))
                     .cursor_pointer()
-                    .hover(|style| style.bg(theme::hexa(0xffffff, 0.06)))
+                    .hover(|style| style.bg(theme::overlay(0.06)))
                     .when(ready, |row| {
                         row.on_click(cx.listener(move |this, _, _, cx| this.toggle_folder_row(id, cx)))
                     })
-                    .child(icon(ic::FOLDER, 16., theme::TEXT_DIM))
+                    .child(icon(ic::FOLDER, 16., theme::text_dim()))
                     .child(div().flex_1().min_w_0().text_size(px(14.)).child(row.name.clone()))
-                    .when(on, |row| row.child(icon(ic::CHECK, 16., theme::ACCENT)))
-                    .when(!ready, |row| row.child(div().text_size(px(12.)).text_color(theme::TEXT_FAINT).child("…")))
+                    .when(on, |row| row.child(icon(ic::CHECK, 16., theme::accent())))
+                    .when(!ready, |row| row.child(div().text_size(px(12.)).text_color(theme::text_faint()).child("…")))
                     .into_any_element()
             })
             .collect();
@@ -437,15 +437,15 @@ impl Hotline {
             .child(
                 div()
                     .text_size(px(13.))
-                    .text_color(theme::TEXT_DIM)
+                    .text_color(theme::text_dim())
                     .overflow_hidden()
                     .child(title),
             )
             .when_some(error, |card, error| {
-                card.child(div().text_size(px(12.5)).text_color(theme::DANGER).child(error))
+                card.child(div().text_size(px(12.5)).text_color(theme::danger()).child(error))
             })
             .child(if empty {
-                div().py(px(12.)).text_size(px(13.5)).text_color(theme::TEXT_DIM).child("No folders yet.").into_any_element()
+                div().py(px(12.)).text_size(px(13.5)).text_color(theme::text_dim()).child("No folders yet.").into_any_element()
             } else {
                 div()
                     .id("folder-members")
@@ -469,8 +469,8 @@ impl Hotline {
                     .justify_center()
                     .cursor_pointer()
                     .text_size(px(14.))
-                    .bg(theme::hexa(0xffffff, 0.05))
-                    .hover(|style| style.bg(theme::hexa(0xffffff, 0.09)))
+                    .bg(theme::overlay(0.05))
+                    .hover(|style| style.bg(theme::overlay(0.09)))
                     .child("Done")
                     .on_click(cx.listener(|this, _, _, cx| this.close_folders(cx))),
             );

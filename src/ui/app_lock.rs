@@ -346,8 +346,8 @@ impl Hotline {
         let busy = self.app_lock.busy;
         div()
             .size_full()
-            .bg(theme::BG)
-            .text_color(theme::TEXT)
+            .bg(theme::bg())
+            .text_color(theme::text())
             .font_family(".SystemUIFont")
             .track_focus(&self.focus)
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
@@ -376,7 +376,7 @@ impl Hotline {
                         .absolute()
                         .top(px(46.))
                         .text_size(px(13.))
-                        .text_color(theme::ACCENT)
+                        .text_color(theme::accent())
                         .child("Unlock to access call controls"),
                 )
             })
@@ -386,7 +386,7 @@ impl Hotline {
                 div()
                     .mt(px(10.))
                     .text_size(px(14.))
-                    .text_color(theme::TEXT_DIM)
+                    .text_color(theme::text_dim())
                     .child("Use Touch ID or your Mac password to continue."),
             )
             .child(
@@ -396,7 +396,7 @@ impl Hotline {
                 ),
             )
             .children(
-                self.app_lock.error.map(|error| div().mt(px(14.)).text_size(px(13.)).text_color(theme::TEXT_DIM).child(error)),
+                self.app_lock.error.map(|error| div().mt(px(14.)).text_size(px(13.)).text_color(theme::text_dim()).child(error)),
             )
             .into_any_element()
     }

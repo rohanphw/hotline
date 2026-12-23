@@ -747,8 +747,8 @@ impl Hotline {
         };
         let id = message.id;
         let (duration, file) = (*duration, *file);
-        let accent: Rgba = if outgoing { theme::hex(0xffffff) } else { theme::ACCENT };
-        let dim: Rgba = if outgoing { theme::OUT_DIM } else { theme::TEXT_DIM };
+        let accent: Rgba = if outgoing { theme::hex(0xffffff) } else { theme::accent() };
+        let dim: Rgba = if outgoing { theme::out_dim() } else { theme::text_dim() };
         let rest: Rgba = if outgoing { theme::hexa(0xffffff, 0.38) } else { theme::hexa(0xffffff, 0.22) };
 
         let current = self.player.voice.as_ref().is_some_and(|v| v.message_id == id);
@@ -771,13 +771,15 @@ impl Hotline {
             util::duration(duration).into()
         };
 
+        // On the white button of an outgoing bubble, glyphs take the bubble's (themed) color.
+        let on_button: Rgba = if outgoing { super::appearance::current().out() } else { theme::hex(0xffffff) };
         let glyph: AnyElement = if playing {
-            pause_glyph(if outgoing { theme::BUBBLE_OUT } else { theme::hex(0xffffff) }, 14.).into_any_element()
+            pause_glyph(on_button, 14.).into_any_element()
         } else if !ready && file != 0 {
-            icon(ic::DOWNLOAD, 20., if outgoing { theme::BUBBLE_OUT } else { theme::hex(0xffffff) }).into_any_element()
+            icon(ic::DOWNLOAD, 20., on_button).into_any_element()
         } else {
             // The triangle looks centred a touch right of centre.
-            div().pl(px(2.)).child(icon(ic::PLAY, 20., if outgoing { theme::BUBBLE_OUT } else { theme::hex(0xffffff) })).into_any_element()
+            div().pl(px(2.)).child(icon(ic::PLAY, 20., on_button)).into_any_element()
         };
         // Play and pause swap with a quick fade, only right after a click.
         let glyph = if current && motion::recent("voice-playing", motion::FAST).is_some() {
@@ -795,14 +797,13 @@ impl Hotline {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .bg(if outgoing { theme::hex(0xffffff) } else { theme::ACCENT })
+            .bg(if outgoing { theme::hex(0xffffff) } else { theme::accent() })
             .hover(|s| s.opacity(0.9))
             .active(|s| s.opacity(0.75))
             .child(glyph)
             .when(waiting || progress.is_some(), |button| {
                 // Download progress runs around the inside of the button.
-                let color: Rgba = if outgoing { theme::BUBBLE_OUT } else { theme::hex(0xffffff) };
-                button.child(ring(progress.unwrap_or(0.).max(0.04), 2., color, 3.).absolute().top_0().left_0().size_full())
+                button.child(ring(progress.unwrap_or(0.).max(0.04), 2., on_button, 3.).absolute().top_0().left_0().size_full())
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
@@ -820,7 +821,7 @@ impl Hotline {
                 .rounded_full()
                 .flex()
                 .items_center()
-                .bg(if outgoing { theme::OUT_TINT } else { theme::IN_TINT })
+                .bg(if outgoing { theme::out_tint() } else { theme::in_tint() })
                 .text_size(px(11.))
                 .line_height(px(18.))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -984,7 +985,7 @@ impl Hotline {
             .flex_none()
             .relative()
             .rounded_full()
-            .bg(theme::RAISED)
+            .bg(theme::raised())
             .cursor_pointer()
             .hover(|s| s.opacity(0.96))
             .active(|s| s.opacity(0.85))
@@ -1057,7 +1058,7 @@ impl Hotline {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .bg(theme::ACCENT)
+            .bg(theme::accent())
             .hover(|s| s.opacity(0.9))
             .active(|s| s.opacity(0.75))
             .child(if playing {
@@ -1079,12 +1080,12 @@ impl Hotline {
             .flex()
             .items_center()
             .justify_center()
-            .bg(theme::FIELD)
+            .bg(theme::field())
             .text_size(px(12.))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(if (self.player.audio.speed() - 1.).abs() < 0.01 { theme::TEXT_DIM } else { theme::ACCENT })
+            .text_color(if (self.player.audio.speed() - 1.).abs() < 0.01 { theme::text_dim() } else { theme::accent() })
             .cursor_pointer()
-            .hover(|s| s.bg(theme::RAISED))
+            .hover(|s| s.bg(theme::raised()))
             .active(|s| s.opacity(0.7))
             .child(speed_label(self.player.audio.speed()))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -1103,9 +1104,9 @@ impl Hotline {
             .flex()
             .items_center()
             .border_b_1()
-            .border_color(theme::HAIRLINE)
+            .border_color(theme::hairline())
             .cursor_pointer()
-            .hover(|s| s.bg(theme::hexa(0xffffff, 0.025)))
+            .hover(|s| s.bg(theme::overlay(0.025)))
             .child(toggle)
             .child(
                 div()
@@ -1115,9 +1116,9 @@ impl Hotline {
                     .items_baseline()
                     .gap(px(8.))
                     .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(voice.title.clone()))
-                    .child(div().flex_none().text_size(px(12.5)).text_color(theme::TEXT_DIM).child("Voice message")),
+                    .child(div().flex_none().text_size(px(12.5)).text_color(theme::text_dim()).child("Voice message")),
             )
-            .child(div().flex_none().text_size(px(12.)).text_color(theme::TEXT_FAINT).child(time))
+            .child(div().flex_none().text_size(px(12.)).text_color(theme::text_faint()).child(time))
             .child(speed)
             .child(icon_button("now-playing-close", ic::CLOSE, 28.).on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
@@ -1126,7 +1127,7 @@ impl Hotline {
             // Progress along the bottom edge.
             .child(
                 div().absolute().left_0().bottom(px(-1.)).w_full().h(px(2.)).child(
-                    div().h_full().bg(theme::ACCENT).w(gpui::relative(fraction.clamp(0., 1.))),
+                    div().h_full().bg(theme::accent()).w(gpui::relative(fraction.clamp(0., 1.))),
                 ),
             )
             // The bar leads back to the message.

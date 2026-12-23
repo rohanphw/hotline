@@ -393,7 +393,7 @@ impl Hotline {
         let (allowed, _) = self.recorder_allowed(chat);
         let (mode, enabled) = logic::offered(self.recorder.button.mode, allowed);
         let pressed = self.recorder.button.pressed();
-        let color: Rgba = if enabled { theme::TEXT_DIM } else { theme::TEXT_FAINT };
+        let color: Rgba = if enabled { theme::text_dim() } else { theme::text_faint() };
 
         // Switching modes: the old glyph shrinks away as the new one grows in.
         let morphing = self.recorder.switched.is_some_and(|at| at.elapsed() < Duration::from_millis(300));
@@ -423,11 +423,11 @@ impl Hotline {
             .justify_center()
             .border_1()
             // A ring while the button is held, on its way to a long press.
-            .border_color(if pressed { theme::hexa(0x3b8bff, 0.6) } else { theme::hexa(0x3b8bff, 0.) })
-            .bg(if pressed { theme::RAISED } else { theme::FIELD })
+            .border_color(if pressed { theme::accent_alpha(0.6) } else { theme::accent_alpha(0.) })
+            .bg(if pressed { theme::raised() } else { theme::field() })
             .map(|button| {
                 if enabled {
-                    button.cursor_pointer().hover(|s| s.bg(theme::RAISED))
+                    button.cursor_pointer().hover(|s| s.bg(theme::raised()))
                 } else {
                     button.opacity(0.6)
                 }
@@ -823,7 +823,7 @@ impl Hotline {
         let recording = active.phase == Phase::Recording;
         let live = recording && !active.paused;
 
-        let dot = div().size(px(10.)).flex_none().rounded_full().bg(theme::DANGER);
+        let dot = div().size(px(10.)).flex_none().rounded_full().bg(theme::danger());
         let dot = if live { motion::pulse(dot, "record-dot") } else { dot.opacity(0.45).into_any_element() };
         let status: Option<&'static str> = match active.phase {
             Phase::Starting if video => Some("Starting the camera…"),
@@ -836,7 +836,7 @@ impl Hotline {
 
         // Loudness of the last few seconds, newest at the right edge.
         let waveform = (!video && recording).then(|| {
-            let color: Rgba = if active.paused { theme::TEXT_FAINT } else { theme::ACCENT };
+            let color: Rgba = if active.paused { theme::text_faint() } else { theme::accent() };
             div().flex_1().min_w_0().h(px(24.)).flex().items_center().justify_end().gap(px(2.)).overflow_hidden().children(
                 active.levels.iter().map(move |level| {
                     div().w(px(3.)).h(px(3. + 21. * level.clamp(0., 1.))).flex_none().rounded_full().bg(color)
@@ -852,7 +852,7 @@ impl Hotline {
             .pr(px(14.))
             .gap(px(10.))
             .rounded_full()
-            .bg(theme::FIELD)
+            .bg(theme::field())
             .flex()
             .items_center()
             .child(dot)
@@ -865,7 +865,7 @@ impl Hotline {
                     .child(SharedString::from(logic::clock(active.millis))),
             )
             .children(status.map(|status| {
-                let label = div().min_w_0().truncate().text_color(theme::TEXT_DIM).child(status);
+                let label = div().min_w_0().truncate().text_color(theme::text_dim()).child(status);
                 if recording { label.into_any_element() } else { motion::pulse(label, "record-status") }
             }))
             .children(waveform)
@@ -875,7 +875,7 @@ impl Hotline {
                     div()
                         .flex_none()
                         .text_size(px(12.5))
-                        .text_color(theme::TEXT_FAINT)
+                        .text_color(theme::text_faint())
                         .child(SharedString::from(format!("up to {}", logic::clock_whole(capture::VIDEO_LIMIT_MS)))),
                 )
             });
@@ -890,10 +890,10 @@ impl Hotline {
             .flex()
             .items_center()
             .font_weight(FontWeight::MEDIUM)
-            .text_color(theme::TEXT_DIM)
+            .text_color(theme::text_dim())
             .cursor_pointer()
-            .hover(|s| s.bg(theme::hexa(0xffffff, 0.07)).text_color(theme::TEXT))
-            .active(|s| s.bg(theme::hexa(0xffffff, 0.12)).opacity(0.8))
+            .hover(|s| s.bg(theme::overlay(0.07)).text_color(theme::text()))
+            .active(|s| s.bg(theme::overlay(0.12)).opacity(0.8))
             .child("Cancel")
             .on_click(cx.listener(|this, _, _, cx| this.recorder_cancel(cx)));
 
@@ -950,7 +950,7 @@ impl Hotline {
         let progress = logic::progress(active.millis, capture::VIDEO_LIMIT_MS);
         // The last ten seconds turn the ring red.
         let near_end = capture::VIDEO_LIMIT_MS.saturating_sub(active.millis) <= 10_000;
-        let ring_color: Rgba = if near_end { theme::DANGER } else { theme::ACCENT };
+        let ring_color: Rgba = if near_end { theme::danger() } else { theme::accent() };
 
         let ring = canvas(
             |_, _, _| (),
@@ -970,7 +970,7 @@ impl Hotline {
                         window.paint_path(path, color);
                     }
                 };
-                arc(1., theme::hexa(0xffffff, 0.12));
+                arc(1., theme::overlay(0.12));
                 if progress > 0. {
                     arc(progress, ring_color);
                 }
@@ -988,11 +988,11 @@ impl Hotline {
                 div()
                     .size(px(LENS))
                     .rounded_full()
-                    .bg(theme::FIELD)
+                    .bg(theme::field())
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon(ic::VIDEO, 44., theme::TEXT_FAINT)),
+                    .child(icon(ic::VIDEO, 44., theme::text_faint())),
                 "record-lens",
             ),
         };
@@ -1002,14 +1002,14 @@ impl Hotline {
             .px(px(13.))
             .gap(px(8.))
             .rounded_full()
-            .bg(theme::RAISED)
+            .bg(theme::raised())
             .border_1()
-            .border_color(theme::EDGE)
+            .border_color(theme::edge())
             .flex()
             .items_center()
             .text_size(px(13.))
             .font_weight(FontWeight::MEDIUM)
-            .child(div().size(px(8.)).rounded_full().bg(theme::DANGER))
+            .child(div().size(px(8.)).rounded_full().bg(theme::danger()))
             .child(SharedString::from(format!(
                 "{} / {}",
                 logic::clock_whole(active.millis),
@@ -1043,7 +1043,7 @@ impl Hotline {
                     .child(lens),
             )
             .child(time)
-            .child(div().text_size(px(12.5)).text_color(theme::TEXT_FAINT).child("Enter to send · Esc to cancel"));
+            .child(div().text_size(px(12.5)).text_color(theme::text_faint()).child("Enter to send · Esc to cancel"));
         Some(motion::fade(overlay, ElementId::NamedInteger("record-overlay-in".into(), active.id), motion::MEDIUM))
     }
 }

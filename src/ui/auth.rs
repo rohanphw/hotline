@@ -169,9 +169,9 @@ impl Hotline {
             .w_full()
             .px(px(16.))
             .rounded(px(theme::RADIUS_FIELD))
-            .bg(theme::FIELD)
+            .bg(theme::field())
             .border_1()
-            .border_color(if focused { theme::hexa(0x4c8dff, 0.7) } else { theme::BORDER })
+            .border_color(if focused { theme::focus_ring(0.7) } else { theme::border() })
             .flex()
             .items_center()
             .text_size(px(15.))
@@ -343,13 +343,13 @@ impl Hotline {
                     .py(px(10.))
                     .rounded(px(theme::RADIUS_FIELD))
                     .bg(theme::hexa(0xff6b6b, 0.12))
-                    .text_color(theme::DANGER)
+                    .text_color(theme::danger())
                     .text_size(px(13.))
                     .child(error.clone()),
             );
         } else if let Some(note) = &self.auth_note {
             card = card.child(
-                div().w_full().text_center().text_color(theme::TEXT_DIM).text_size(px(13.)).child(note.clone()),
+                div().w_full().text_center().text_color(theme::text_dim()).text_size(px(13.)).child(note.clone()),
             );
         }
 
@@ -410,7 +410,7 @@ fn heading(title: &'static str, subtitle: impl Into<SharedString>) -> Div {
         .child(
             div()
                 .w_full()
-                .text_color(theme::TEXT_DIM)
+                .text_color(theme::text_dim())
                 .text_center()
                 .line_height(px(21.))
                 .child(subtitle.into()),
@@ -422,7 +422,7 @@ fn link(id: &'static str, label: &'static str) -> Stateful<Div> {
         .id(id)
         .map(crate::ui::widgets::tab_button)
         .mt(px(4.))
-        .text_color(theme::ACCENT)
+        .text_color(theme::accent())
         .cursor_pointer()
         .hover(|s| s.opacity(0.8))
         .active(|s| s.opacity(0.6))
@@ -447,7 +447,7 @@ pub(super) fn drag_strip() -> Stateful<Div> {
 
 fn qr_code(link: &str) -> AnyElement {
     let Ok(code) = qrcode::QrCode::new(link.as_bytes()) else {
-        return div().text_color(theme::DANGER).child("Couldn't draw the QR code. Use your phone number instead.").into_any_element();
+        return div().text_color(theme::danger()).child("Couldn't draw the QR code. Use your phone number instead.").into_any_element();
     };
     let width = code.width();
     let modules: Vec<bool> = code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect();

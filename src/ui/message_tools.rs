@@ -664,9 +664,9 @@ impl Hotline {
             .flex_col()
             .gap(px(10.))
             .rounded(px(theme::RADIUS_PANEL))
-            .bg(theme::SURFACE)
+            .bg(theme::surface())
             .border_1()
-            .border_color(theme::EDGE)
+            .border_color(theme::edge())
             .shadow_2xl()
             .track_focus(&self.message_tools.focus)
             .on_click(|_, _, cx| cx.stop_propagation())
@@ -731,7 +731,7 @@ impl Hotline {
                     column = column.child(div().text_size(px(13.)).child(text.clone()));
                 }
                 if let Some(text) = error {
-                    column = column.child(div().text_size(px(12.)).text_color(theme::DANGER).child(text.clone()));
+                    column = column.child(div().text_size(px(12.)).text_color(theme::danger()).child(text.clone()));
                 }
                 column = column.child(
                     tool_row("message-tools-translate", if busy { "Translating…" } else { "Translate" }, false)
@@ -801,9 +801,9 @@ fn tool_row(id: impl Into<ElementId>, label: impl Into<SharedString>, danger: bo
         .justify_center()
         .cursor_pointer()
         .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(if danger { theme::DANGER } else { theme::TEXT })
-        .bg(theme::hexa(0xffffff, 0.05))
-        .hover(|style| style.bg(theme::hexa(0xffffff, 0.09)))
+        .text_color(if danger { theme::danger() } else { theme::text() })
+        .bg(theme::overlay(0.05))
+        .hover(|style| style.bg(theme::overlay(0.09)))
         .child(label.into())
 }
 

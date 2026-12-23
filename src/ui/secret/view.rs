@@ -46,7 +46,7 @@ fn quiet(glyph: &'static str, text: impl Into<SharedString>) -> Div {
         .items_center()
         .gap(px(8.))
         .text_size(px(13.5))
-        .text_color(theme::TEXT_DIM)
+        .text_color(theme::text_dim())
         .child(icon(glyph, 15., GREEN))
         .child(text.into())
 }
@@ -63,7 +63,7 @@ fn titled(title: impl Into<SharedString>, subtitle: Option<SharedString>) -> Div
         .flex()
         .flex_col()
         .child(div().truncate().child(title.into()))
-        .children(subtitle.map(|text| div().text_size(px(12.)).line_height(px(16.)).text_color(theme::TEXT_DIM).truncate().child(text)))
+        .children(subtitle.map(|text| div().text_size(px(12.)).line_height(px(16.)).text_color(theme::text_dim()).truncate().child(text)))
 }
 
 fn switch(on: bool) -> Div {
@@ -73,7 +73,7 @@ fn switch(on: bool) -> Div {
         .flex_none()
         .relative()
         .rounded_full()
-        .bg(if on { theme::ACCENT } else { theme::BADGE_MUTED })
+        .bg(if on { theme::accent() } else { theme::badge_muted() })
         .child(div().absolute().top(px(2.)).left(px(if on { 18. } else { 2. })).size(px(20.)).rounded_full().bg(gpui::white()))
 }
 
@@ -89,10 +89,10 @@ fn sheet_row(id: impl Into<ElementId>, label: impl Into<SharedString>, chosen: b
         .items_center()
         .gap(px(10.))
         .cursor_pointer()
-        .hover(|s| s.bg(theme::hexa(0xffffff, 0.06)))
-        .active(|s| s.bg(theme::hexa(0xffffff, 0.1)))
+        .hover(|s| s.bg(theme::overlay(0.06)))
+        .active(|s| s.bg(theme::overlay(0.1)))
         .child(div().flex_1().child(label.into()))
-        .when(chosen, |row| row.child(icon(ic::CHECK, 16., theme::ACCENT)))
+        .when(chosen, |row| row.child(icon(ic::CHECK, 16., theme::accent())))
 }
 
 impl Hotline {
@@ -116,7 +116,7 @@ impl Hotline {
                     .items_center()
                     .gap(px(14.))
                     .child(quiet(ic::LOCK, "Secret chat ended"))
-                    .child(bar_button("secret-delete", label, theme::DANGER).on_click(cx.listener(move |this, _, _, cx| this.secret_delete_clicked(chat_id, cx))))
+                    .child(bar_button("secret-delete", label, theme::danger()).on_click(cx.listener(move |this, _, _, cx| this.secret_delete_clicked(chat_id, cx))))
                     .into_any_element()
             }
         }
@@ -172,12 +172,12 @@ impl Hotline {
                 .id(id)
                 .map(crate::ui::widgets::tab_button)
                 .cursor_pointer()
-                .hover(|s| s.bg(theme::RAISED))
-                .active(|s| s.bg(theme::ROW_ACTIVE))
-                .child(icon(glyph, 18., theme::TEXT_DIM))
+                .hover(|s| s.bg(theme::raised()))
+                .active(|s| s.bg(theme::row_active()))
+                .child(icon(glyph, 18., theme::text_dim()))
                 .child(titled(title, None))
-                .children(value.map(|value| div().flex_none().text_size(px(13.)).text_color(theme::TEXT_DIM).child(value)))
-                .child(icon(ic::CHEVRON_RIGHT, 14., theme::TEXT_FAINT))
+                .children(value.map(|value| div().flex_none().text_size(px(13.)).text_color(theme::text_dim()).child(value)))
+                .child(icon(ic::CHEVRON_RIGHT, 14., theme::text_faint()))
         };
         if secret.is_some_and(|c| c.phase != Phase::Closed && logic::identicon(&c.key_hash).0 > 0) {
             rows.push(
@@ -198,7 +198,7 @@ impl Hotline {
                 .id("secret-previews")
                 .map(crate::ui::widgets::tab_button)
                 .cursor_pointer()
-                .child(icon(ic::LINK, 18., theme::TEXT_DIM))
+                .child(icon(ic::LINK, 18., theme::text_dim()))
                 .child(titled(
                     "Link Previews",
                     Some("In all secret chats. Previews are made by Telegram's servers.".into()),
@@ -226,9 +226,9 @@ impl Hotline {
             .flex_col()
             .gap(px(8.))
             .rounded(px(theme::RADIUS_PANEL))
-            .bg(theme::FIELD)
+            .bg(theme::field())
             .border_1()
-            .border_color(theme::EDGE)
+            .border_color(theme::edge())
             .shadow_xl()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         let seq = self.secret.sheet_seq;
@@ -275,7 +275,7 @@ impl Hotline {
             .font_family("Menlo")
             .text_size(px(12.))
             .line_height(px(18.))
-            .text_color(theme::TEXT_DIM)
+            .text_color(theme::text_dim())
             .children(logic::fingerprint(&secret.key_hash).into_iter().map(|line| div().child(line)));
         let explanation =
             format!("If this image and these characters look the same on {whose} device, your chat is end-to-end encrypted.");
@@ -284,7 +284,7 @@ impl Hotline {
                 .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Encryption Key"))
                 .child(div().py(px(8.)).flex().justify_center().child(grid))
                 .child(hex)
-                .child(div().pt(px(8.)).text_size(px(13.)).line_height(px(18.)).text_color(theme::TEXT_DIM).child(explanation)),
+                .child(div().pt(px(8.)).text_size(px(13.)).line_height(px(18.)).text_color(theme::text_dim()).child(explanation)),
         )
     }
 
@@ -297,7 +297,7 @@ impl Hotline {
                     .pb(px(4.))
                     .text_size(px(13.))
                     .line_height(px(18.))
-                    .text_color(theme::TEXT_DIM)
+                    .text_color(theme::text_dim())
                     .child("Messages sent in this chat disappear on both devices this long after they have been read."),
             )
             .child(div().flex().flex_col().children(logic::TIMER_CHOICES.iter().enumerate().map(|(ix, seconds)| {

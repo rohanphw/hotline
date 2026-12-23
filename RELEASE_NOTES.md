@@ -1,27 +1,26 @@
-# Hotline 0.3.8
+# Hotline 0.3.9
 
-Find a saved photo by the chat it came from, set a reminder for later, or tidy up several chats at once.
+Follow your Mac’s appearance, give individual chats their own wallpaper, and jump straight to messages with new reactions.
 
-## Saved Messages and reminders
+## Make Hotline yours
 
-- Open **Saved Messages** and click the folder in the header to browse by source. Search within a chat, filter by media type and jump back to the original message when Telegram provides a link.
-- Telegram Premium users can filter saved messages by reaction tag and edit tag labels.
-- Right-click **Send** in Saved Messages and choose **Set a reminder**. Use the clock beside the composer to review, reschedule or cancel reminders.
+- Open **Settings → General** to choose Light, Dark or System and pick one of seven accent colours.
+- Under **Chat Style**, adjust text size, bubble shape and wallpaper. To give one conversation a different look, choose **Chat Theme** from its header menu. These choices stay on this Mac.
+- Telegram Premium users can set an emoji status in **Settings → Account**, choose when it expires or clear it at any time.
 
-## Organize your chat list
+## Reactions
 
-- Right-click a pinned chat to move it up or down. Use **Add to Folder** to change folder membership.
-- Choose **Select Chats** or ⌘-click a chat to start a selection. Shift-click to select a range, then archive, mute or mark the chats as read.
-- **Clear History** keeps the chat in your list. **Delete Chat** removes it. Review the affected chats before confirming.
+- Choose your quick reaction in **Settings → General**. Double-click still replies by default. Turn on **Double-click to react** to use your chosen reaction instead.
+- Use the unread reactions button to jump to the message that received a reaction, including inside forum topics.
 
-## Notifications and previews
+## Privacy and previews
 
-- Right-click a chat and choose **Notifications** to mute it for a preset or custom duration, pick an end time or change its notification sound. Review exceptions in Settings.
-- Group previews now show a small avatar beside the last sender’s name.
-- Reactions show up to two avatars when Telegram identifies the people who reacted. Larger groups and reactions with incomplete identities show a count, with improved spacing and alignment.
+- Edit **Always Allow** and **Never Allow** exceptions for people and groups. Adjust read-time privacy where Telegram supports it. Changes from other clients refresh in Settings.
+- Chat previews now hide spoiler text and login codes from Telegram’s service account. The original message stays intact.
+- Verified badges have a clearer checkmark.
 
-## Install 0.3.8
+## Install 0.3.9
 
-Requires macOS 12 or later on Apple silicon. Choose **Update** when prompted or go to **Settings → General → Check for updates**. To install manually, quit Hotline with **⌘Q**, open **Hotline-0.3.8.dmg** and drag Hotline into Applications.
+Requires macOS 12 or later on Apple silicon. Choose **Update** when prompted or go to **Settings → General → Check for updates**. To install manually, quit Hotline with **⌘Q**, open **Hotline-0.3.9.dmg** and drag Hotline into Applications.
 
-[Full changelog from 0.3.7](https://github.com/rohanphw/hotline/compare/v0.3.7...v0.3.8)
+[Full changelog from 0.3.8](https://github.com/rohanphw/hotline/compare/v0.3.8...v0.3.9)

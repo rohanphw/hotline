@@ -20,7 +20,7 @@ use logic::{GENERAL, Last, Next, Rights, Role, Topic};
 use super::Hotline;
 use crate::{
     input::{InputEvent, TextInput},
-    store::{Chat, ChatKind, Sender, Thread, preview_text},
+    store::{Chat, ChatKind, Sender, Thread},
     util,
 };
 
@@ -252,7 +252,7 @@ impl Hotline {
             Sender::Chat(id) => self.store.chats.get(&id).map(|c| c.title.clone()).unwrap_or_default(),
         };
         let sender = if message.is_service() { SharedString::default() } else { sender };
-        Last { id: message.id, date: message.date, outgoing: message.outgoing, sender, preview: preview_text(&message.content) }
+        Last { id: message.id, date: message.date, outgoing: message.outgoing, sender, preview: crate::store::message_snippet(&message, false) }
     }
 
     /// Read a `forumTopic`, last message included.
@@ -1105,5 +1105,29 @@ impl Hotline {
         })
         .detach();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::store::Store;
+    use serde_json::json;
+
+    #[test]
+    fn topic_last_preview_uses_message_snippet_without_thumbnail() {
+        let mut store = Store::new(crate::td::Td::start_demo().0);
+        let photo = store.parse_message(&json!({
+            "id": 1, "chat_id": 1, "content": {"@type": "messagePhoto", "caption": {"text": "see secret ✨", "entities": [
+                {"offset": 4, "length": 6, "type": {"@type": "textEntityTypeSpoiler"}},
+            ]}},
+        }));
+        assert_eq!(crate::store::message_snippet(&photo, false).as_ref(), "Photo, see ······ ✨");
+        let code = store.parse_message(&json!({
+            "id": 2, "chat_id": 777000,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 777000},
+            "content": {"@type": "messageText", "text": {"text": "Login code: 12345.", "entities": []}},
+        }));
+        assert_eq!(crate::store::message_snippet(&code, false).as_ref(), "Login code: ·····.");
+        assert_eq!(code.copy_text().as_ref(), "Login code: 12345.");
     }
 }

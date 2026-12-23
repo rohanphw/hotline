@@ -413,7 +413,7 @@ impl Hotline {
         let changing = self.settings.folders.changing;
         let count = self.store.folders.len();
         let rows: Vec<AnyElement> = if count == 0 {
-            vec![row().text_color(theme::TEXT_DIM).child("You have no folders yet.").into_any_element()]
+            vec![row().text_color(theme::text_dim()).child("You have no folders yet.").into_any_element()]
         } else {
             self.store
                 .folders
@@ -429,7 +429,7 @@ impl Hotline {
                     };
                     row()
                         .py(px(9.))
-                        .child(icon_tile(ic::FOLDER, theme::ACCENT, 30.))
+                        .child(icon_tile(ic::FOLDER, theme::accent(), 30.))
                         .child(titled(folder.name.clone(), None))
                         .child(arrow("folder-up", "icons/chevron-up.svg", -1, ix > 0 && !changing, cx))
                         .child(arrow("folder-down", ic::CHEVRON_DOWN, 1, ix + 1 < count && !changing, cx))
@@ -514,7 +514,7 @@ impl Hotline {
                         div()
                             .flex_none()
                             .text_size(px(12.))
-                            .text_color(if left < 0 { theme::DANGER } else { theme::TEXT_FAINT })
+                            .text_color(if left < 0 { theme::danger() } else { theme::text_faint() })
                             .child(left.to_string()),
                     )
                     .into_any_element(),
@@ -567,7 +567,7 @@ impl Hotline {
             let picking = folders.picking == Some(side);
             rows.push(
                 row()
-                    .child(titled(add_label, None).text_color(theme::ACCENT))
+                    .child(titled(add_label, None).text_color(theme::accent()))
                     .child(pill(
                         ("folder-pick", side_ix),
                         if picking { "Done" } else { "Add" },
@@ -580,7 +580,7 @@ impl Hotline {
             if picking {
                 rows.push(
                     row()
-                        .child(icon(ic::SEARCH, 15., theme::TEXT_FAINT))
+                        .child(icon(ic::SEARCH, 15., theme::text_faint()))
                         .child(div().flex_1().min_w_0().child(folders.search.clone()))
                         .into_any_element(),
                 );
@@ -593,7 +593,7 @@ impl Hotline {
                     .take(12)
                     .collect();
                 if candidates.is_empty() {
-                    rows.push(row().text_size(px(13.)).text_color(theme::TEXT_FAINT).child("No chats to add").into_any_element());
+                    rows.push(row().text_size(px(13.)).text_color(theme::text_faint()).child("No chats to add").into_any_element());
                 }
                 for (ix, chat_id) in candidates.into_iter().enumerate() {
                     let add = pill(
@@ -634,7 +634,7 @@ impl Hotline {
                         .pl(px(16.))
                         .text_size(px(13.))
                         .line_height(px(18.))
-                        .text_color(theme::DANGER)
+                        .text_color(theme::danger())
                         .children(folders.error.clone()),
                 )
                 .child(pill("folder-cancel", "Cancel", Pill::Neutral, !busy, cx.listener(|this, _, _, cx| {

@@ -14,7 +14,6 @@ use super::{Hotline, Menu, MenuTarget, auth::drag_strip, convo, motion, stickers
 use crate::{
     store::{
         Chat, ChatKind, Content, Entity, LinkPreview, Message, Origin, Picture, Reply, RichText, Sender, Sending, SidebarMedia, Store,
-        preview_text, reply_snippet,
     },
     theme, util,
 };
@@ -92,12 +91,12 @@ impl Hotline {
                     .pr(px(11.))
                     .gap(px(7.))
                     .rounded_full()
-                    .bg(theme::FIELD)
+                    .bg(theme::field())
                     .flex()
                     .items_center()
                     .text_size(px(12.))
-                    .child(div().text_color(theme::TEXT_DIM).font_weight(FontWeight::MEDIUM).child(keys))
-                    .child(div().text_color(theme::TEXT_FAINT).child(label))
+                    .child(div().text_color(theme::text_dim()).font_weight(FontWeight::MEDIUM).child(keys))
+                    .child(div().text_color(theme::text_faint()).child(label))
             };
             let empty = pane.child(drag_strip()).children(self.render_now_playing(cx)).child(
                 div()
@@ -118,7 +117,7 @@ impl Hotline {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("No chat selected"),
                     )
-                    .child(div().mt(px(4.)).text_color(theme::TEXT_DIM).child("Select a chat to start messaging"))
+                    .child(div().mt(px(4.)).text_color(theme::text_dim()).child("Select a chat to start messaging"))
                     .child(
                         div()
                             .mt(px(18.))
@@ -134,10 +133,13 @@ impl Hotline {
         let Some(chat) = self.store.chats.get(&chat_id) else {
             return pane.child(drag_strip()).into_any_element();
         };
+        // This chat's wallpaper, bubbles and text size. A new text size remeasures the rows.
+        let look = self.chat_look(chat_id);
+        super::appearance::track(chat_id, look, &open.list);
 
         let messages: AnyElement = if open.messages.is_empty() {
             let loading = !open.reached_top;
-            let label = div().text_color(theme::TEXT_FAINT).child(if loading { "Loading…" } else { "No messages here yet" });
+            let label = div().text_color(theme::text_faint()).child(if loading { "Loading…" } else { "No messages here yet" });
             div()
                 .flex_1()
                 .flex()
@@ -164,12 +166,15 @@ impl Hotline {
                 pill(util::day_label(message.date)).absolute().top(px(6.)).left_0()
             })
         });
+        // Message text inherits the chosen size, so selection and links hit-test the laid-out glyphs.
         let messages = div()
             .relative()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
+            .text_size(px(look.text_size()))
+            .line_height(px(look.line_height()))
             .child(messages)
             .children(floating_date);
 
@@ -184,17 +189,17 @@ impl Hotline {
                         .map(crate::ui::widgets::tab_button)
                         .size(px(40.))
                         .rounded_full()
-                        .bg(theme::RAISED)
+                        .bg(theme::raised())
                         .border_1()
-                        .border_color(theme::EDGE)
+                        .border_color(theme::edge())
                         .shadow_lg()
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme::BADGE_MUTED))
+                        .hover(|s| s.bg(theme::badge_muted()))
                         .active(|s| s.opacity(0.75))
-                        .child(icon(ic::CHEVRON_DOWN, 20., theme::TEXT))
+                        .child(icon(ic::CHEVRON_DOWN, 20., theme::text()))
                         .on_click(cx.listener(|this, _, _, cx| this.jump_to_latest(cx))),
                 )
                 .when(chat.unread > 0 && open.thread.is_none(), |wrap| {
@@ -202,9 +207,10 @@ impl Hotline {
                 });
             motion::appear(button, "jump-in", motion::FAST, 10.)
         });
-        // Above it, a way to the next unread mention.
+        // Above it, ways to the next unread mention and the next unseen reaction.
         let mention_jump = self.render_mention_button(chat, cx);
-        let floating = (jump.is_some() || mention_jump.is_some()).then(|| {
+        let reaction_jump = self.render_reaction_button(cx);
+        let floating = (jump.is_some() || mention_jump.is_some() || reaction_jump.is_some()).then(|| {
             div()
                 .absolute()
                 .right(px(18.))
@@ -212,6 +218,7 @@ impl Hotline {
                 .flex()
                 .flex_col()
                 .gap(px(12.))
+                .children(reaction_jump)
                 .children(mention_jump)
                 .children(jump)
         });
@@ -231,11 +238,11 @@ impl Hotline {
                     .rounded_full()
                     .flex()
                     .items_center()
-                    .text_color(theme::ACCENT)
+                    .text_color(theme::accent())
                     .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
-                    .bg(theme::hexa(0x3b8bff, 0.12))
-                    .hover(|s| s.bg(theme::ACCENT_SOFT))
+                    .bg(theme::accent_alpha(0.12))
+                    .hover(|s| s.bg(theme::accent_soft()))
                     .active(|s| s.opacity(0.75))
                     .child("Open")
                     .on_click(cx.listener(|this, _, window, cx| this.open_notice_chat(window, cx)))
@@ -249,9 +256,9 @@ impl Hotline {
                 .flex()
                 .items_center()
                 .rounded(px(theme::RADIUS_TOAST))
-                .bg(theme::RAISED)
+                .bg(theme::raised())
                 .border_1()
-                .border_color(theme::EDGE)
+                .border_color(theme::edge())
                 .shadow_lg()
                 .text_size(px(13.))
                 .child(div().min_w_0().child(text))
@@ -281,7 +288,7 @@ impl Hotline {
                         .rounded(px(theme::RADIUS_PANEL - 6.))
                         .bg(theme::hexa(0x0c0c0e, 0.88))
                         .border_2()
-                        .border_color(theme::hexa(0x3b8bff, 0.55))
+                        .border_color(theme::accent_alpha(0.55))
                         .flex()
                         .flex_col()
                         .items_center()
@@ -291,14 +298,14 @@ impl Hotline {
                             div()
                                 .size(px(64.))
                                 .rounded_full()
-                                .bg(theme::ACCENT_SOFT)
+                                .bg(theme::accent_soft())
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(icon(ic::ATTACH, 28., theme::ACCENT)),
+                                .child(icon(ic::ATTACH, 28., theme::accent())),
                         )
                         .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child("Drop to preview"))
-                        .child(div().text_size(px(13.)).text_color(theme::TEXT_DIM).child(target)),
+                        .child(div().text_size(px(13.)).text_color(theme::text_dim()).child(target)),
                 ),
                 "drop-in",
                 motion::FAST,
@@ -315,7 +322,10 @@ impl Hotline {
             return motion::appear(pane, ElementId::NamedInteger("conversation".into(), chat_id as u64), motion::MEDIUM, 8.);
         }
 
+        // The wallpaper lies under everything, rounded like the panel it fills.
+        let wallpaper_id = ElementId::NamedInteger(look.wallpaper.key().into(), chat_id as u64);
         let pane = pane
+            .children(super::appearance::backdrop(look.wallpaper, theme::RADIUS_PANEL, wallpaper_id))
             .child(self.render_header(chat, window, cx))
             .children(self.render_find_bar(cx))
             .children(self.render_now_playing(cx))
@@ -426,7 +436,7 @@ impl Hotline {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.open_chat_menu(chat_id, event, window, cx);
+                    this.open_chat_header_menu(chat_id, event, window, cx);
                 }),
             )
             .child(picture)
@@ -452,7 +462,7 @@ impl Hotline {
                                 .gap(px(6.))
                                 .text_size(px(12.5))
                                 .line_height(px(16.))
-                                .text_color(if highlight { theme::ACCENT } else { theme::TEXT_DIM })
+                                .text_color(if highlight { theme::accent() } else { theme::text_dim() })
                                 .child(div().min_w_0().truncate().child(if is_typing {
                                     // The rippling dots stand in for the trailing ellipsis.
                                     SharedString::from(subtitle.trim_end_matches(['…', '.']).trim_end())
@@ -462,7 +472,7 @@ impl Hotline {
                                 .when(is_typing, |line| {
                                     line.gap(px(3.)).child(motion::dots(
                                         ElementId::NamedInteger("typing-dots".into(), chat_id as u64),
-                                        theme::ACCENT,
+                                        theme::accent(),
                                     ))
                                 }),
                         )
@@ -483,13 +493,13 @@ impl Hotline {
                 .items_center()
                 .text_size(px(13.))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::ACCENT)
+                .text_color(theme::accent())
                 .cursor_pointer()
-                .bg(theme::hexa(0x3b8bff, 0.1))
-                .hover(|s| s.bg(theme::ACCENT_SOFT))
+                .bg(theme::accent_alpha(0.1))
+                .hover(|s| s.bg(theme::accent_soft()))
                 .active(|s| s.opacity(0.75))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(icon(ic::CHEVRON_LEFT, 16., theme::ACCENT))
+                .child(icon(ic::CHEVRON_LEFT, 16., theme::accent()))
                 .child(if topic.is_some() { "Topics" } else { "Back to channel" })
                 .on_click(cx.listener(|this, _, window, cx| this.close_thread(window, cx)))
         });
@@ -503,7 +513,7 @@ impl Hotline {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .children(back)
             .child(identity)
-            .when(store.is_muted(chat) && thread.is_none(), |capsule| capsule.child(icon(ic::MUTE, 16., theme::TEXT_FAINT)));
+            .when(store.is_muted(chat) && thread.is_none(), |capsule| capsule.child(icon(ic::MUTE, 16., theme::text_faint())));
         // A header too narrow for it leaves the pinned preview to the bar below.
         let pinned = if self.pin_inline(window) { self.render_pinned_capsule(chat, cx) } else { None };
         // More actions: the topic's menu in a topic, else the chat's.
@@ -514,7 +524,7 @@ impl Hotline {
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
-                        this.open_chat_menu(chat_id, event, window, cx);
+                        this.open_chat_header_menu(chat_id, event, window, cx);
                     }),
                 )
                 .into_any_element(),
@@ -547,11 +557,11 @@ impl Hotline {
                             if live {
                                 pill.bg(theme::hexa(0x30d158, 0.16)).text_color(theme::hex(0x30d158))
                             } else {
-                                pill.bg(theme::FIELD).text_color(theme::TEXT_DIM)
+                                pill.bg(theme::field()).text_color(theme::text_dim())
                             }
                         })
                         .hover(|s| s.opacity(0.85))
-                        .child(icon(ic::VIDEO, 15., if live { theme::hex(0x30d158) } else { theme::TEXT_DIM }))
+                        .child(icon(ic::VIDEO, 15., if live { theme::hex(0x30d158) } else { theme::text_dim() }))
                         .child(if here { "In call" } else if live { "Join" } else if call_id == 0 { "Start video chat" } else { "Video chat" })
                         .on_click(cx.listener(move |this, _, _, cx| this.join_group_call(chat_id, cx))),
                 ))
@@ -642,7 +652,7 @@ impl Hotline {
             let media = show_thumb.then(|| message.thumb.clone()).flatten();
             let line = quote
                 .map(|s| SharedString::from(s.replace('\n', " ")))
-                .unwrap_or_else(|| reply_snippet(&message.content, media.is_some()));
+                .unwrap_or_else(|| crate::store::message_snippet(message, media.is_some()));
             let bar = div()
                 .flex()
                 .items_center()
@@ -650,7 +660,7 @@ impl Hotline {
                 .pl(px(10.))
                 .pr(px(4.))
                 .pb(px(8.))
-                .child(icon(if editing { ic::EDIT } else if quote.is_some() { ic::QUOTE } else { ic::REPLY }, 18., theme::ACCENT))
+                .child(icon(if editing { ic::EDIT } else if quote.is_some() { ic::QUOTE } else { ic::REPLY }, 18., theme::accent()))
                 .child(
                     div()
                         .flex_1()
@@ -659,8 +669,8 @@ impl Hotline {
                         .pr(px(10.))
                         .py(px(4.))
                         .rounded(px(theme::RADIUS_INSET))
-                        .bg(theme::hexa(0x3b8bff, 0.1))
-                        .child(reply_block(store, media.as_ref(), Some(&message.content), label, theme::ACCENT, line, theme::TEXT_DIM)),
+                        .bg(theme::accent_alpha(0.1))
+                        .child(reply_block(store, media.as_ref(), Some(&message.content), label, theme::accent(), line, theme::text_dim())),
                 )
                 .child(icon_button("cancel-context", ic::CLOSE, 30.).on_click(cx.listener(|this, _, _, cx| this.cancel_compose_mode(cx))));
             // Rises into place; replays when the target message or mode changes.
@@ -710,9 +720,9 @@ impl Hotline {
                             .px(px(14.))
                             .py(px(9.))
                             .rounded(px(20.))
-                            .bg(theme::FIELD)
+                            .bg(theme::field())
                             .border_1()
-                            .border_color(if focused { theme::hexa(0x4c8dff, 0.55) } else { theme::FIELD })
+                            .border_color(if focused { theme::focus_ring(0.55) } else { theme::field() })
                             .text_size(px(14.5))
                             .line_height(px(20.))
                             .flex()
@@ -745,7 +755,7 @@ impl Hotline {
                             .justify_center()
                             .map(|button| {
                                 if empty {
-                                    button.bg(theme::FIELD).child(icon(ic::SEND, 18., theme::TEXT_FAINT))
+                                    button.bg(theme::field()).child(icon(ic::SEND, 18., theme::text_faint()))
                                 } else {
                                     button
                                         .bg(theme::accent_gradient())
@@ -820,7 +830,7 @@ impl Hotline {
         }
         // The message a jump landed on flashes briefly.
         if self.convo.highlight.is_some_and(|id| album.iter().any(|m| m.id == id)) {
-            let glow = div().absolute().top_0().left_0().size_full().bg(theme::hexa(0x3b8bff, 0.18));
+            let glow = div().absolute().top_0().left_0().size_full().bg(theme::accent_alpha(0.18));
             // Holds for a moment, then fades (stays lit with reduced motion
             // until the highlight is cleared).
             column = column.relative().child(if motion::reduced() {
@@ -840,7 +850,7 @@ impl Hotline {
             if message.pin_target != 0 {
                 let target = message.pin_target;
                 let who = if chat.is_channel() { SharedString::default() } else { display_sender(store, message) };
-                let what = store.find_message(target).map(|m| shorten(&preview_text(&m.content), 48));
+                let what = store.find_message(target).map(|m| shorten(&crate::store::message_snippet(m, false), 48));
                 let line: SharedString = match (who.is_empty(), what) {
                     (true, Some(what)) => format!("Pinned “{what}”").into(),
                     (true, None) => "A message was pinned".into(),
@@ -873,7 +883,7 @@ impl Hotline {
         let picking = self.bulk_live();
         let picked = picking && album.iter().any(|m| self.bulk_has(m.id));
         let mut row = div().flex().items_end().gap(px(8.)).when(outgoing, |r| r.justify_end()).when(picked, |r| {
-            r.rounded(px(12.)).bg(theme::ACCENT_SOFT)
+            r.rounded(px(12.)).bg(theme::accent_soft())
         });
         if picking {
             let mark_id = message.id;
@@ -886,8 +896,8 @@ impl Hotline {
                     .flex_none()
                     .rounded_full()
                     .border_1()
-                    .border_color(if on { theme::ACCENT } else { theme::TEXT_FAINT })
-                    .when(on, |mark| mark.bg(theme::ACCENT))
+                    .border_color(if on { theme::accent() } else { theme::text_faint() })
+                    .when(on, |mark| mark.bg(theme::accent()))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -990,11 +1000,12 @@ impl Hotline {
     ) -> AnyElement {
         let store = &self.store;
         let id = message.id;
+        let look = self.chat_look(chat.id);
         // One tick for an album: an item still on its way speaks for all.
         let sent = album.iter().find(|m| m.sending != Sending::Sent).or(album.last()).unwrap_or(message);
-        let dim: Rgba = if outgoing { theme::OUT_DIM } else { theme::TEXT_DIM };
-        let tint: Rgba = if outgoing { theme::OUT_TINT } else { theme::IN_TINT };
-        let accent: Rgba = if outgoing { theme::hex(0xffffff) } else { theme::ACCENT };
+        let dim: Rgba = if outgoing { theme::out_dim() } else { theme::text_dim() };
+        let tint: Rgba = if outgoing { theme::out_tint() } else { theme::in_tint() };
+        let accent: Rgba = if outgoing { theme::hex(0xffffff) } else { theme::accent() };
         let element_id = |tag: &'static str| ElementId::NamedInteger(tag.into(), id as u64);
         // Telegram links and mentions in the text open inside the app.
         let view = cx.weak_entity();
@@ -1002,10 +1013,10 @@ impl Hotline {
         let thread_root = store.open.as_ref().and_then(|o| o.thread.as_ref()).map(|t| t.thread_id);
 
         let footer = |on_media: bool| {
-            let color: Rgba = if on_media { theme::hex(0xffffff) } else if outgoing { theme::OUT_DIM } else { theme::TEXT_FAINT };
+            let color: Rgba = if on_media { theme::hex(0xffffff) } else if outgoing { theme::out_dim() } else { theme::text_faint() };
             let state = (message.outgoing && !chat.is_channel() && chat.id != store.me).then(|| match sent.sending {
                 Sending::Pending => (ic::CLOCK, color),
-                Sending::Failed => (ic::ALERT, theme::DANGER),
+                Sending::Failed => (ic::ALERT, theme::danger()),
                 Sending::Sent if self.outbox_read(chat, sent) => (ic::CHECKS, color),
                 Sending::Sent => (ic::CHECK, color),
             });
@@ -1084,7 +1095,7 @@ impl Hotline {
                     .children(name_badges(store, badges, 13.))
                     .when_some(tag, |row, tag| {
                         row.child(div().flex_1().min_w(px(10.)))
-                            .child(div().flex_none().text_size(px(11.5)).text_color(theme::TEXT_FAINT).child(tag))
+                            .child(div().flex_none().text_size(px(11.5)).text_color(theme::text_faint()).child(tag))
                     })
                     .into_any_element(),
             );
@@ -1254,7 +1265,7 @@ impl Hotline {
                         .max_w(px(300.))
                         .pt(px(2.))
                         .text_size(px(13.5))
-                        .text_color(if *transcribing { dim } else if outgoing { theme::hex(0xffffff) } else { theme::TEXT })
+                        .text_color(if *transcribing { dim } else if outgoing { theme::hex(0xffffff) } else { theme::text() })
                         .child(text);
                     // Breathes while the transcript is still being produced.
                     header.push(if *transcribing { motion::pulse(line, element_id("transcribing")) } else { line.into_any_element() });
@@ -1431,9 +1442,9 @@ impl Hotline {
                         .line_height(px(18.))
                         .when(interactive, |chip| chip.cursor_pointer().hover(|s| s.opacity(0.85)).active(|s| s.opacity(0.65)))
                         .map(|chip| match (reaction.chosen, outgoing || bare) {
-                            (true, true) => chip.bg(theme::hex(0xffffff)).text_color(theme::BUBBLE_OUT),
-                            (true, false) => chip.bg(theme::ACCENT).text_color(theme::hex(0xffffff)),
-                            (false, _) => chip.bg(if bare { theme::BUBBLE_IN } else { tint }),
+                            (true, true) => chip.bg(theme::hex(0xffffff)).text_color(look.out()),
+                            (true, false) => chip.bg(theme::accent()).text_color(theme::hex(0xffffff)),
+                            (false, _) => chip.bg(if bare { theme::bubble_in() } else { tint }),
                         })
                         .child(
                             div()
@@ -1450,9 +1461,9 @@ impl Hotline {
                         .child(self.reaction_pill_tail(chat, reaction, if reaction.chosen && (outgoing || bare) {
                             theme::hex(0xffffff)
                         } else if reaction.chosen {
-                            theme::ACCENT
+                            theme::accent()
                         } else if bare {
-                            theme::BUBBLE_IN
+                            theme::bubble_in()
                         } else {
                             tint
                         }))
@@ -1478,7 +1489,7 @@ impl Hotline {
                 .pl(px(10.))
                 .pr(px(8.))
                 .gap(px(8.))
-                .rounded(px(theme::RADIUS_MEDIA))
+                .rounded(px(look.media_radius()))
                 .bg(tint)
                 .flex()
                 .items_center()
@@ -1495,7 +1506,8 @@ impl Hotline {
                 .on_click(cx.listener(move |this, _, _, cx| this.open_comments(chat_id, id, cx)))
         });
 
-        let (big, small) = (px(theme::RADIUS_BUBBLE), px(theme::RADIUS_BUBBLE_TAIL));
+        let (big, small) = look.shape.radii();
+        let (big, small) = (px(big), px(small));
         let bubble = div()
             .id(element_id("bubble"))
             .max_w(px(BUBBLE_MAX))
@@ -1504,7 +1516,9 @@ impl Hotline {
             .flex_col()
             .overflow_hidden()
             .when(!bare, |b| {
-                b.bg(if outgoing { theme::BUBBLE_OUT } else { theme::BUBBLE_IN })
+                let (fill, ink) = bubble_colors(outgoing, &look);
+                b.bg(fill)
+                    .text_color(ink)
                     .rounded(big)
                     .when(tail && outgoing, |b| b.rounded_br(small))
                     .when(tail && !outgoing, |b| b.rounded_bl(small))
@@ -1525,7 +1539,7 @@ impl Hotline {
                     return;
                 }
                 if event.click_count() == 2 {
-                    this.start_reply(id, window, cx);
+                    this.message_double_clicked(id, window, cx);
                 }
             }))
             .into_any_element();
@@ -1542,13 +1556,13 @@ impl Hotline {
         id: ElementId,
         open: impl Fn(&SharedString, bool, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
-        let accent: gpui::Hsla = if outgoing { gpui::white() } else { theme::ACCENT.into() };
-        let soft: gpui::Hsla = if outgoing { theme::OUT_DIM.into() } else { theme::TEXT_DIM.into() };
+        let accent: gpui::Hsla = if outgoing { gpui::white() } else { theme::accent().into() };
+        let soft: gpui::Hsla = if outgoing { theme::out_dim().into() } else { theme::text_dim().into() };
 
         // `w` of None fills the card's width.
         let image = |picture: &Picture, w: Option<f32>, h: f32| -> AnyElement {
             // Asking for the path also starts the download.
-            let frame = div().h(px(h)).flex_none().rounded(px(8.)).overflow_hidden().bg(theme::CODE_BG);
+            let frame = div().h(px(h)).flex_none().rounded(px(8.)).overflow_hidden().bg(theme::code_bg());
             let frame = match w {
                 Some(w) => frame.w(px(w)),
                 None => frame.w_full(),
@@ -1615,7 +1629,7 @@ impl Hotline {
             .flex()
             .rounded(px(theme::RADIUS_INSET))
             .overflow_hidden()
-            .bg(if outgoing { theme::OUT_TINT } else { theme::IN_TINT })
+            .bg(if outgoing { theme::out_tint() } else { theme::in_tint() })
             .cursor_pointer()
             .hover(|s| s.opacity(0.92))
             .active(|s| s.opacity(0.8))
@@ -1637,16 +1651,18 @@ impl Hotline {
         let store = &self.store;
         let path = picture.and_then(|p| store.file_path(p.file));
         let (w, h) = photo_size(picture, path.as_deref());
+        // Corners follow the chat's bubble shape.
+        let radius = px(super::appearance::current().media_radius());
         let image: Option<AnyElement> = match (&path, picture.and_then(|p| p.mini.clone())) {
             (Some(path), _) => Some(
                 img(PathBuf::from(path.as_ref()))
                     .size_full()
-                    .rounded(px(theme::RADIUS_MEDIA))
+                    .rounded(radius)
                     .object_fit(ObjectFit::Contain)
                     .into_any_element(),
             ),
             (None, Some(mini)) => {
-                Some(img(mini).size_full().rounded(px(theme::RADIUS_MEDIA)).object_fit(ObjectFit::Contain).into_any_element())
+                Some(img(mini).size_full().rounded(radius).object_fit(ObjectFit::Contain).into_any_element())
             }
             (None, None) => None,
         };
@@ -1657,9 +1673,9 @@ impl Hotline {
             .w(px(w))
             .h(px(h))
             .relative()
-            .rounded(px(theme::RADIUS_MEDIA))
+            .rounded(radius)
             .overflow_hidden()
-            .bg(theme::RAISED)
+            .bg(theme::raised())
             .cursor_pointer()
             .hover(|s| s.opacity(0.94))
             .active(|s| s.opacity(0.8))
@@ -1740,7 +1756,8 @@ impl Hotline {
         let ready = duration.is_some() || path.is_some();
         // Only the grid's own corners are round.
         let (left, top, right, bottom) = (x < 0.5, y < 0.5, x + w > grid.0 - 0.5, y + h > grid.1 - 0.5);
-        let radius = |on: bool| px(if on { theme::RADIUS_MEDIA } else { 0. });
+        let corner = super::appearance::current().media_radius();
+        let radius = |on: bool| px(if on { corner } else { 0. });
         let corners = [radius(left && top), radius(top && right), radius(right && bottom), radius(bottom && left)];
         let image = match (&path, picture.and_then(|p| p.mini.clone())) {
             (Some(path), _) => Some(img(PathBuf::from(path.as_ref()))),
@@ -1756,7 +1773,7 @@ impl Hotline {
             .h(px(h))
             .map(|tile| round_corners(tile, corners))
             .overflow_hidden()
-            .bg(theme::RAISED)
+            .bg(theme::raised())
             .cursor_pointer()
             .hover(|s| s.opacity(0.94))
             .active(|s| s.opacity(0.8))
@@ -1837,7 +1854,7 @@ impl Hotline {
                     .flex()
                     .flex_col()
                     .child(div().truncate().font_weight(FontWeight::MEDIUM).child(title))
-                    .child(div().text_size(px(12.5)).text_color(if outgoing { theme::OUT_DIM } else { theme::TEXT_DIM }).child(detail)),
+                    .child(div().text_size(px(12.5)).text_color(if outgoing { theme::out_dim() } else { theme::text_dim() }).child(detail)),
             )
             .on_click(cx.listener(move |this, _, _, cx| this.open_file(file, cx)))
             .into_any_element()
@@ -2017,9 +2034,9 @@ impl Hotline {
             .w(px(232.))
             .p(px(6.))
             .rounded(px(theme::RADIUS_MENU))
-            .bg(theme::RAISED)
+            .bg(theme::raised())
             .border_1()
-            .border_color(theme::EDGE)
+            .border_color(theme::edge())
             .shadow_xl()
             .flex()
             .flex_col()
@@ -2092,7 +2109,7 @@ impl Hotline {
             .left_0()
             .size_full()
             .p(px(48.))
-            .bg(theme::SCRIM)
+            .bg(theme::scrim())
             .cursor_pointer()
             .child(img(PathBuf::from(path.as_ref())).size_full().rounded(px(theme::RADIUS_ROW)).object_fit(ObjectFit::Contain))
             .on_click(cx.listener(|this, _, window, cx| this.close_media_viewer(window, cx)));
@@ -2148,7 +2165,7 @@ fn linked_text(
     cuts.sort_unstable();
     cuts.dedup();
 
-    let link_color: Hsla = if outgoing { gpui::white() } else { theme::LINK.into() };
+    let link_color: Hsla = if outgoing { gpui::white() } else { theme::link().into() };
     let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
     let mut code_ranges: Vec<std::ops::Range<usize>> = Vec::new();
     let mut links: Vec<(std::ops::Range<usize>, SharedString)> = Vec::new();
@@ -2175,11 +2192,11 @@ fn linked_text(
                 }
                 Entity::Code | Entity::Pre => {
                     is_code = true;
-                    style.background_color = Some(theme::CODE_BG.into());
+                    style.background_color = Some(theme::code_bg().into());
                 }
                 Entity::Spoiler => {
                     is_spoiler = true;
-                    style.background_color = Some(if outgoing { theme::OUT_TINT.into() } else { theme::RAISED.into() });
+                    style.background_color = Some(if outgoing { theme::out_tint().into() } else { theme::raised().into() });
                     style.fade_out = Some(0.85);
                 }
                 Entity::Quote => style.font_style = Some(FontStyle::Italic),
@@ -2213,7 +2230,7 @@ fn linked_text(
         }
         if is_selected {
             styled = true;
-            style.background_color = Some(if outgoing { theme::hexa(0xffffff, 0.32) } else { theme::SELECTION }.into());
+            style.background_color = Some(if outgoing { theme::hexa(0xffffff, 0.32) } else { theme::selection() }.into());
         }
         if styled {
             if is_code {
@@ -2335,6 +2352,39 @@ fn reply_quote_prefers_quote_then_caption() {
 }
 
 #[test]
+fn loaded_reply_and_pin_previews_use_message_snippet() {
+    use serde_json::json;
+    let mut store = Store::new(crate::td::Td::start_demo().0);
+    let photo = store.parse_message(&json!({
+        "id": 1, "chat_id": 1, "content": {"@type": "messagePhoto", "caption": {"text": "see secret ✨", "entities": [
+            {"offset": 4, "length": 6, "type": {"@type": "textEntityTypeSpoiler"}},
+        ]}},
+    }));
+    let reply = Reply {
+        message_id: 1,
+        same_chat: true,
+        quote: SharedString::default(),
+        origin: SharedString::default(),
+        thumb: None,
+        summary: SharedString::default(),
+        fallback: SharedString::default(),
+    };
+    assert_eq!(reply_quote_text(&reply, Some(&photo), true).as_ref(), "see ······ ✨");
+    assert_eq!(reply_quote_text(&reply, Some(&photo), false).as_ref(), "Photo, see ······ ✨");
+    assert_eq!(shorten(&crate::store::message_snippet(&photo, false), 48), "Photo, see ······ ✨");
+    let Content::Photo { caption, .. } = &photo.content else { panic!("photo") };
+    assert_eq!(caption.text.as_ref(), "see secret ✨");
+
+    let code = store.parse_message(&json!({
+        "id": 2, "chat_id": 777000,
+        "sender_id": {"@type": "messageSenderUser", "user_id": 777000},
+        "content": {"@type": "messageText", "text": {"text": "Login code: 12345.", "entities": []}},
+    }));
+    assert_eq!(reply_quote_text(&reply, Some(&code), false).as_ref(), "Login code: ·····.");
+    assert_eq!(code.copy_text().as_ref(), "Login code: 12345.");
+}
+
+#[test]
 fn find_tint_respects_selection_and_spoilers() {
     let subtle = find_tint(true, false, false, false).unwrap();
     let strong = find_tint(true, true, false, false).unwrap();
@@ -2349,7 +2399,7 @@ fn reply_quote_text(reply: &Reply, target: Option<&Message>, thumb: bool) -> Sha
         return reply.quote.clone();
     }
     if let Some(message) = target {
-        return reply_snippet(&message.content, thumb);
+        return crate::store::message_snippet(message, thumb);
     }
     if thumb && !reply.summary.is_empty() {
         return reply.summary.clone();
@@ -2365,9 +2415,11 @@ fn reply_quote_text(reply: &Reply, target: Option<&Message>, thumb: bool) -> Sha
 
 /// Sender above the caption. A thumbnail, when there is one, is a rounded square on the left of both lines.
 fn reply_block(store: &Store, media: Option<&SidebarMedia>, kind: Option<&Content>, title: SharedString, title_color: Rgba, text: SharedString, text_color: Rgba) -> Div {
+    // Fixed lines: the chat's text size scales message bodies, not quotes of them.
     let column = div()
         .min_w_0()
         .flex_1()
+        .line_height(px(20.))
         .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(title_color).child(title))
         .child(div().truncate().text_size(px(13.)).text_color(text_color).child(text));
     let Some(media) = media else { return column };
@@ -2465,13 +2517,13 @@ impl Render for SendHint {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .rounded(px(8.))
-            .bg(theme::RAISED)
+            .bg(theme::raised())
             .border_1()
-            .border_color(theme::EDGE)
+            .border_color(theme::edge())
             .px(px(10.))
             .py(px(5.))
             .text_size(px(12.))
-            .text_color(theme::TEXT)
+            .text_color(theme::text())
             .child(self.0)
     }
 }
@@ -2482,13 +2534,13 @@ impl Render for Timestamp {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .rounded(px(8.))
-            .bg(theme::RAISED)
+            .bg(theme::raised())
             .border_1()
-            .border_color(theme::EDGE)
+            .border_color(theme::edge())
             .px(px(10.))
             .py(px(5.))
             .text_size(px(12.))
-            .text_color(theme::TEXT)
+            .text_color(theme::text())
             .child(util::full_timestamp(self.0))
     }
 }
@@ -2509,9 +2561,9 @@ pub(super) fn header_capsule() -> Div {
     div()
         .h(px(46.))
         .rounded_full()
-        .bg(theme::hexa(0xffffff, 0.055))
+        .bg(theme::overlay(0.055))
         .border_1()
-        .border_color(theme::EDGE)
+        .border_color(theme::edge())
         .shadow_md()
         .flex()
         .items_center()
@@ -2525,10 +2577,10 @@ fn pill(text: impl Into<SharedString>) -> Div {
             .px(px(11.))
             .py(px(3.))
             .rounded_full()
-            .bg(theme::PILL)
+            .bg(theme::pill())
             .text_size(px(12.5))
             .line_height(px(18.))
-            .text_color(theme::TEXT_DIM)
+            .text_color(theme::text_dim())
             .font_weight(FontWeight::MEDIUM)
             .text_center()
             .child(text.into()),
@@ -2543,8 +2595,8 @@ fn circle_icon(glyph: &'static str, outgoing: bool) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .map(|c| if outgoing { c.bg(theme::hex(0xffffff)) } else { c.bg(theme::ACCENT) })
-        .child(icon(glyph, 20., if outgoing { theme::BUBBLE_OUT } else { theme::hex(0xffffff) }))
+        .map(|c| if outgoing { c.bg(theme::hex(0xffffff)) } else { c.bg(theme::accent()) })
+        .child(icon(glyph, 20., if outgoing { super::appearance::current().out() } else { theme::hex(0xffffff) }))
 }
 
 /// Non-interactive attachment-style row (contact, location, call).
@@ -2561,16 +2613,40 @@ fn info_row(glyph: &'static str, title: SharedString, detail: SharedString, outg
                 .flex()
                 .flex_col()
                 .child(div().truncate().font_weight(FontWeight::MEDIUM).child(title))
-                .child(div().text_size(px(12.5)).text_color(if outgoing { theme::OUT_DIM } else { theme::TEXT_DIM }).child(detail)),
+                .child(div().text_size(px(12.5)).text_color(if outgoing { theme::out_dim() } else { theme::text_dim() }).child(detail)),
         )
         .into_any_element()
+}
+
+/// Fill and text color of a bubble: white on the outgoing color in either
+/// palette, the palette's own text on incoming.
+fn bubble_colors(outgoing: bool, look: &super::appearance::Look) -> (Rgba, Rgba) {
+    if outgoing { (look.out(), theme::hex(0xffffff)) } else { (theme::bubble_in(), theme::text()) }
+}
+
+#[test]
+fn bubble_text_stays_readable_in_both_palettes() {
+    let look = super::appearance::Look::default();
+    for light in [false, true] {
+        for accent in theme::Accent::ALL {
+            theme::set_palette(light, accent);
+            for outgoing in [true, false] {
+                let (fill, ink) = bubble_colors(outgoing, &look);
+                assert_eq!(ink == theme::hex(0xffffff), outgoing);
+                assert!(theme::contrast(ink, fill) >= 4.2, "{accent:?} light={light} outgoing={outgoing}");
+            }
+        }
+    }
+    theme::set_palette(false, theme::Accent::Blue);
 }
 
 /// Layout for media: the picture stands by itself, with no bubble around it;
 /// what comes with it (reply, caption) sits in rounded blocks above and below.
 fn media_bubble(header: Vec<AnyElement>, media: Stateful<Div>, overlay: Option<Div>, caption: Option<Div>, outgoing: bool) -> Div {
     let has_header = !header.is_empty();
-    let block = || div().rounded(px(theme::RADIUS_MEDIA)).bg(if outgoing { theme::BUBBLE_OUT } else { theme::BUBBLE_IN }).px(px(13.));
+    let look = super::appearance::current();
+    let (fill, ink) = bubble_colors(outgoing, &look);
+    let block = || div().rounded(px(look.media_radius())).bg(fill).text_color(ink).px(px(13.));
     div()
         .flex()
         .flex_col()
@@ -2694,7 +2770,7 @@ fn album_layout_fills_rows_in_order() {
 }
 
 pub(super) fn menu_item(id: &'static str, glyph: &'static str, label: &'static str, danger: bool) -> Stateful<Div> {
-    let color: Rgba = if danger { theme::DANGER } else { theme::TEXT };
+    let color: Rgba = if danger { theme::danger() } else { theme::text() };
     div()
         .id(id)
         .map(tab_button)
@@ -2706,8 +2782,8 @@ pub(super) fn menu_item(id: &'static str, glyph: &'static str, label: &'static s
         .items_center()
         .cursor_pointer()
         .text_color(color)
-        .hover(|s| s.bg(theme::hexa(0xffffff, 0.08)))
-        .active(|s| s.bg(theme::hexa(0xffffff, 0.13)))
-        .child(icon(glyph, 16., if danger { theme::DANGER } else { theme::TEXT_DIM }))
+        .hover(|s| s.bg(theme::overlay(0.08)))
+        .active(|s| s.bg(theme::overlay(0.13)))
+        .child(icon(glyph, 16., if danger { theme::danger() } else { theme::text_dim() }))
         .child(label)
 }

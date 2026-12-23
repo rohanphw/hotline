@@ -82,7 +82,7 @@ impl Calendar {
                 .items_center()
                 .justify_center()
                 .text_size(px(10.))
-                .text_color(theme::TEXT_FAINT)
+                .text_color(theme::text_faint())
                 .child(SharedString::from(*label))
         }));
 
@@ -129,7 +129,7 @@ impl Calendar {
                 .items_center()
                 .justify_center()
                 .text_size(px(14.))
-                .text_color(theme::TEXT_FAINT)
+                .text_color(theme::text_faint())
                 .opacity(0.35)
                 .child(label)
                 .into_any_element();
@@ -145,9 +145,9 @@ impl Calendar {
             .justify_center()
             .cursor_pointer()
             .text_size(px(14.))
-            .text_color(theme::TEXT_DIM)
-            .hover(|s| s.bg(theme::hexa(0xffffff, 0.07)).text_color(theme::TEXT))
-            .active(|s| s.bg(theme::hexa(0xffffff, 0.12)))
+            .text_color(theme::text_dim())
+            .hover(|s| s.bg(theme::overlay(0.07)).text_color(theme::text()))
+            .active(|s| s.bg(theme::overlay(0.12)))
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| on_change(this, next.clone(), cx)))
             .into_any_element()
@@ -178,14 +178,14 @@ fn day_cell(
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(selected, |s| s.bg(theme::ACCENT).text_color(gpui::white()).font_weight(FontWeight::SEMIBOLD))
-                .when(!selected && today, |s| s.text_color(theme::ACCENT).font_weight(FontWeight::SEMIBOLD))
-                .when(!selected && !today && range.is_some(), |s| s.text_color(theme::TEXT))
-                .when(range.is_none(), |s| s.text_color(theme::TEXT_FAINT))
+                .when(selected, |s| s.bg(theme::accent()).text_color(gpui::white()).font_weight(FontWeight::SEMIBOLD))
+                .when(!selected && today, |s| s.text_color(theme::accent()).font_weight(FontWeight::SEMIBOLD))
+                .when(!selected && !today && range.is_some(), |s| s.text_color(theme::text()))
+                .when(range.is_none(), |s| s.text_color(theme::text_faint()))
                 .child(label),
         );
     if let Some((start, end)) = range {
-        cell = cell.cursor_pointer().rounded_full().hover(|s| s.bg(theme::hexa(0xffffff, 0.07))).on_click(
+        cell = cell.cursor_pointer().rounded_full().hover(|s| s.bg(theme::overlay(0.07))).on_click(
             cx.listener(move |this, _, _, cx| on_select(this, start, end, cx)),
         );
     }

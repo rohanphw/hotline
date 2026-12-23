@@ -586,7 +586,7 @@ impl Hotline {
     fn scope_block(slot: u64, action: &str, ids: &[i64], title: &impl Fn(i64) -> Option<String>) -> gpui::Div {
         let heading: SharedString = scope_heading(action, ids.len()).into();
         let mut lines = div().min_w_0().flex().flex_col().gap(px(2.));
-        lines = lines.child(div().font_weight(gpui::FontWeight::MEDIUM).text_color(theme::TEXT).child(heading));
+        lines = lines.child(div().font_weight(gpui::FontWeight::MEDIUM).text_color(theme::text()).child(heading));
         for (ix, id) in ids.iter().copied().enumerate() {
             let name: SharedString = chat_label(title(id).as_deref()).into();
             lines = lines.child(
@@ -679,8 +679,8 @@ impl Hotline {
                 .cursor_pointer()
                 .text_size(px(12.))
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .bg(theme::hexa(0xffffff, 0.06))
-                .hover(|s| s.bg(theme::HOVER))
+                .bg(theme::overlay(0.06))
+                .hover(|s| s.bg(theme::hover()))
                 .child(text)
         };
         Some(
@@ -693,14 +693,14 @@ impl Hotline {
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.))
-                .child(div().flex_none().text_size(px(12.)).text_color(theme::TEXT_DIM).child(label))
+                .child(div().flex_none().text_size(px(12.)).text_color(theme::text_dim()).child(label))
                 .child(tool("sel-archive", archive).on_click(cx.listener(|this, _, _, cx| this.selection_archive(cx))))
                 .child(tool("sel-mute", "Mute".into()).on_click(cx.listener(|this, _, _, cx| this.selection_mute(cx))))
                 .child(tool("sel-read", "Mark Read".into()).on_click(cx.listener(|this, _, _, cx| this.selection_mark_read(cx))))
                 .child(tool("sel-clear", "Clear History".into()).on_click(cx.listener(|this, _, _, cx| this.selection_prepare(Plane::Clear, cx))))
                 .child(
                     tool("sel-delete", "Delete".into())
-                        .text_color(theme::DANGER)
+                        .text_color(theme::danger())
                         .on_click(cx.listener(|this, _, _, cx| this.selection_prepare(Plane::Delete, cx))),
                 )
                 .child(tool("sel-done", "Done".into()).on_click(cx.listener(|this, _, _, cx| {
@@ -749,7 +749,7 @@ impl Hotline {
             .flex_col()
             .gap(px(8.))
             .text_size(px(13.))
-            .text_color(theme::TEXT_DIM);
+            .text_color(theme::text_dim());
         if !confirm.self_ids.is_empty() {
             body = body.child(Self::scope_block(0, mine_action, &confirm.self_ids, &title_of));
         }
@@ -784,10 +784,10 @@ impl Hotline {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .text_color(theme::DANGER)
+                    .text_color(theme::danger())
                     .border_1()
-                    .border_color(theme::EDGE)
-                    .hover(|s| s.bg(theme::hexa(0xffffff, 0.06)))
+                    .border_color(theme::edge())
+                    .hover(|s| s.bg(theme::overlay(0.06)))
                     .child(label)
                     .on_click(cx.listener(|this, _, _, cx| this.selection_commit(Scope::Everyone, cx))),
             );
@@ -801,8 +801,8 @@ impl Hotline {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .text_color(theme::TEXT_DIM)
-                .hover(|s| s.bg(theme::hexa(0xffffff, 0.06)))
+                .text_color(theme::text_dim())
+                .hover(|s| s.bg(theme::overlay(0.06)))
                 .child("Cancel")
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.chat_selection.confirm = None;
@@ -813,9 +813,9 @@ impl Hotline {
             .w(px(340.))
             .p(px(20.))
             .rounded(px(theme::RADIUS_MENU))
-            .bg(theme::RAISED)
+            .bg(theme::raised())
             .border_1()
-            .border_color(theme::EDGE)
+            .border_color(theme::edge())
             .shadow_xl()
             .flex()
             .flex_col()

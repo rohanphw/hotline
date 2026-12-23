@@ -26,7 +26,7 @@ pub(super) fn find_bar_height(filtered: bool) -> f32 {
 use super::Hotline;
 use crate::{
     input::{InputEvent, TextInput},
-    store::{Chat, ChatKind, ListKey, Membership, Message, Origin, Sender, Sending, Thread, preview_text},
+    store::{Chat, ChatKind, ListKey, Membership, Message, Origin, Sender, Sending, Thread},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -840,7 +840,7 @@ impl Hotline {
         for message in found["messages"].as_array().into_iter().flatten().filter(|m| m.is_object()) {
             let message = self.store.parse_message(message);
             let sender = if message.sender == me { "You".into() } else { self.store.sender_name(message.sender) };
-            page.push(Pin { id: message.id, text: preview_text(&message.content), sender, date: message.date });
+            page.push(Pin { id: message.id, text: crate::store::message_snippet(&message, false), sender, date: message.date });
         }
         page
     }
@@ -2406,15 +2406,18 @@ impl Hotline {
     }
 
     fn forward_item(store: &crate::store::Store, message: &Message) -> logic::ForwardItem {
-        use crate::store::Content;
+        use crate::store::{Content, safe_preview};
+        let chat_user = store.chats.get(&message.chat_id).and_then(|chat| chat.user_id());
+        let service = crate::store::message_telegram_service(message, chat_user);
+        let shown = |caption: &crate::store::RichText| safe_preview(caption, service).to_string();
         let (label, caption) = match &message.content {
-            Content::Photo { caption, .. } => ("Photo".into(), caption.text.to_string()),
-            Content::Video { gif: true, caption, .. } => ("GIF".into(), caption.text.to_string()),
-            Content::Video { caption, .. } => ("Video".into(), caption.text.to_string()),
-            Content::Document { name, caption, .. } => (name.to_string(), caption.text.to_string()),
-            Content::Audio { title, caption, .. } => (title.to_string(), caption.text.to_string()),
-            Content::Voice { caption, .. } => ("Voice message".into(), caption.text.to_string()),
-            other => (preview_text(other).to_string(), String::new()),
+            Content::Photo { caption, .. } => ("Photo".into(), shown(caption)),
+            Content::Video { gif: true, caption, .. } => ("GIF".into(), shown(caption)),
+            Content::Video { caption, .. } => ("Video".into(), shown(caption)),
+            Content::Document { name, caption, .. } => (name.to_string(), shown(caption)),
+            Content::Audio { title, caption, .. } => (title.to_string(), shown(caption)),
+            Content::Voice { caption, .. } => ("Voice message".into(), shown(caption)),
+            _ => (crate::store::message_snippet(message, false).to_string(), String::new()),
         };
         logic::ForwardItem { sender: store.sender_name(message.sender).to_string(), label, caption }
     }
@@ -2986,7 +2989,9 @@ fn join_error(message: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::account_in_front;
+    use super::{Hotline, account_in_front};
+    use crate::store::{Content, Store};
+    use serde_json::json;
 
     #[test]
     fn hidden_or_locked_account_does_not_mark_read_or_take_the_window() {
@@ -2994,5 +2999,42 @@ mod tests {
         assert!(!account_in_front(false, false));
         assert!(!account_in_front(true, true));
         assert!(!account_in_front(false, true));
+    }
+
+    #[test]
+    fn pin_list_and_forward_review_mask_previews_without_changing_the_message() {
+        let mut store = Store::new(crate::td::Td::start_demo().0);
+        let photo = store.parse_message(&json!({
+            "id": 1, "chat_id": 1, "sender_id": {"@type": "messageSenderUser", "user_id": 1},
+            "content": {"@type": "messagePhoto", "caption": {"text": "see secret ✨", "entities": [
+                {"offset": 4, "length": 6, "type": {"@type": "textEntityTypeSpoiler"}},
+            ]}},
+        }));
+        assert_eq!(crate::store::message_snippet(&photo, false).as_ref(), "Photo, see ······ ✨");
+        let item = Hotline::forward_item(&store, &photo);
+        assert_eq!(item.label, "Photo");
+        assert_eq!(item.caption, "see ······ ✨");
+        let Content::Photo { caption, .. } = &photo.content else { panic!("photo") };
+        assert_eq!(caption.text.as_ref(), "see secret ✨");
+
+        let code = store.parse_message(&json!({
+            "id": 2, "chat_id": 9, "sender_id": {"@type": "messageSenderUser", "user_id": 9},
+            "forward_info": {"origin": {"@type": "messageOriginUser", "sender_user_id": 777000}},
+            "content": {"@type": "messageText", "text": {"text": "Login code: 13579.", "entities": []}},
+        }));
+        assert_eq!(crate::store::message_snippet(&code, false).as_ref(), "Login code: ·····.");
+        let item = Hotline::forward_item(&store, &code);
+        assert_eq!(item.label, "Login code: ·····.");
+        assert!(item.caption.is_empty());
+        assert_eq!(code.copy_text().as_ref(), "Login code: 13579.");
+
+        let service_photo = store.parse_message(&json!({
+            "id": 3, "chat_id": 777000, "sender_id": {"@type": "messageSenderUser", "user_id": 777000},
+            "content": {"@type": "messagePhoto", "caption": {"text": "Login code: 12345.", "entities": []}},
+        }));
+        let item = Hotline::forward_item(&store, &service_photo);
+        assert_eq!(item.caption, "Login code: ·····.");
+        let Content::Photo { caption, .. } = &service_photo.content else { panic!("photo") };
+        assert_eq!(caption.text.as_ref(), "Login code: 12345.");
     }
 }

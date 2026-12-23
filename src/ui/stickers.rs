@@ -526,7 +526,7 @@ impl Hotline {
             .relative()
             .rounded(px(theme::RADIUS_MEDIA))
             .overflow_hidden()
-            .bg(theme::RAISED)
+            .bg(theme::raised())
             .cursor_pointer()
             .hover(|s| s.opacity(0.94))
             .active(|s| s.opacity(0.8))

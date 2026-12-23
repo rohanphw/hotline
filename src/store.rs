@@ -154,6 +154,11 @@ impl EmojiStatus {
     pub fn active(self, now: i64) -> Option<i64> {
         (self.id != 0 && (self.expires == 0 || now < self.expires)).then_some(self.id)
     }
+
+    /// Unix time a temporary status ends; 0 while it lasts until changed.
+    pub fn expires(self) -> i64 {
+        self.expires
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -302,6 +307,8 @@ pub struct Chat {
     positions: Vec<Position>,
     pub unread: i32,
     pub mentions: i32,
+    /// Our messages with reactions we haven't seen yet.
+    pub unread_reactions: i32,
     pub marked_unread: bool,
     /// Unix time when this chat's own mute ends. `0` is unmuted. Ignored while
     /// `use_default_mute` is set; the scope expiry applies instead.
@@ -1097,6 +1104,10 @@ pub struct Store {
     /// Message effects by id, once fetched.
     pub effects: HashMap<i64, Effect>,
     pub available_effects: Vec<i64>,
+    /// The account's quick reaction (`updateDefaultReactionType`).
+    pub default_reaction: Option<ReactionKind>,
+    /// Emoji usable as reactions at all (`updateActiveEmojiReactions`).
+    pub active_reactions: Vec<SharedString>,
     wanted_effects: Vec<i64>,
     requested_effects: HashSet<i64>,
     wanted_custom_emoji: Vec<i64>,
@@ -1162,6 +1173,8 @@ impl Store {
             custom_emoji_animated: HashMap::new(),
             effects: HashMap::new(),
             available_effects: Vec::new(),
+            default_reaction: None,
+            active_reactions: Vec::new(),
             wanted_effects: Vec::new(),
             requested_effects: HashSet::new(),
             wanted_custom_emoji: Vec::new(),
@@ -1977,6 +1990,21 @@ impl Store {
                     chat.mentions = int(&update["unread_mention_count"]) as i32;
                 }
             }
+            "updateChatUnreadReactionCount" | "updateMessageUnreadReactions" => {
+                if let Some(chat) = self.chats.get_mut(&int(&update["chat_id"])) {
+                    chat.unread_reactions = int(&update["unread_reaction_count"]) as i32;
+                }
+            }
+            "updateDefaultReactionType" => {
+                self.default_reaction = ReactionKind::parse(&update["reaction_type"]);
+                if let Some(ReactionKind::Custom(id)) = self.default_reaction {
+                    self.want_emoji_id(id);
+                }
+            }
+            "updateActiveEmojiReactions" => {
+                self.active_reactions = update["emojis"].as_array().into_iter().flatten()
+                    .map(st).filter(|e| !e.is_empty()).map(|e| e.to_owned().into()).collect();
+            }
             "updateChatIsMarkedAsUnread" => {
                 if let Some(chat) = self.chats.get_mut(&int(&update["chat_id"])) {
                     chat.marked_unread = boolean(&update["is_marked_as_unread"]);
@@ -2355,7 +2383,8 @@ impl Store {
         if chat.id == self.me {
             return;
         }
-        let body = notification_body(chat.kind, &self.short_name(message.sender), &preview_text(&message.content));
+        let service = message_telegram_service(message, chat.user_id());
+        let body = notification_body(chat.kind, &self.short_name(message.sender), &preview_line(&message.content, service));
         changes.notify.push((chat.id, message.topic, message.id, message.mention, body.into()));
     }
 
@@ -2420,7 +2449,8 @@ impl Store {
                 continue;
             }
             let preview = if boolean(&kind_of["show_preview"]) {
-                preview_text(&message.content)
+                let chat_user = self.chats.get(&message.chat_id).and_then(|c| c.user_id());
+                preview_line(&message.content, message_telegram_service(&message, chat_user))
             } else {
                 "New message".into()
             };
@@ -2543,6 +2573,7 @@ impl Store {
             positions: Vec::new(),
             unread: int(&v["unread_count"]) as i32,
             mentions: int(&v["unread_mention_count"]) as i32,
+            unread_reactions: int(&v["unread_reaction_count"]) as i32,
             marked_unread: boolean(&v["is_marked_as_unread"]),
             mute_for: mute_expiry(int(&settings["mute_for"]), crate::util::now()),
             use_default_mute: boolean(&settings["use_default_mute_for"]),
@@ -2631,15 +2662,17 @@ impl Store {
         let secret = matches!(chat.kind, ChatKind::Secret { .. });
         let group = chat.is_group();
         let channel = chat.is_channel();
+        let chat_user_id = chat.user_id();
         let media = last.as_ref().filter(|_| !secret).and_then(|m| self.sidebar_media(raw, &m.content));
         let (preview, sender) = match &last {
             Some(message) => {
                 let show_sender = !message.is_service() && (group || (message.outgoing && media.is_none())) && !channel && chat_id != self.me;
                 let sender = if show_sender { self.short_name(message.sender) } else { "".into() };
+                let service = message_telegram_service(message, chat_user_id);
                 let preview = match &message.content {
                     Content::Photo { caption, .. } | Content::Video { caption, .. } | Content::Document { caption, .. }
-                        if media.is_some() && !caption.is_empty() => one_line(&caption.text),
-                    _ => preview_text(&message.content),
+                        if media.is_some() && !caption.is_empty() => safe_preview(caption, service),
+                    _ => preview_line(&message.content, service),
                 };
                 (preview, sender)
             }
@@ -2762,12 +2795,16 @@ impl Store {
         self.want_custom_emoji(&reactions);
         let reply = (st(&v["reply_to"]["@type"]) == "messageReplyToMessage").then(|| {
             let r = &v["reply_to"];
-            let quote = if present(&r["quote"]) { one_line(st(&r["quote"]["text"]["text"])) } else { SharedString::default() };
+            let reply_chat = int(&r["chat_id"]);
+            let origin_user = (st(&r["origin"]["@type"]) == "messageOriginUser").then(|| int(&r["origin"]["sender_user_id"]));
+            let service = origin_user == Some(TELEGRAM_SERVICE)
+                || telegram_service(reply_chat, Sender::User(0), self.chats.get(&reply_chat).and_then(|c| c.user_id()));
+            let quote = if present(&r["quote"]) { safe_preview(&RichText::parse(&r["quote"]["text"]), service) } else { SharedString::default() };
             let (thumb, summary, fallback) = if present(&r["content"]) {
                 let content = self.parse_content(&r["content"]);
                 let thumb = self.sidebar_media(&r["content"], &content);
-                let summary = if quote.is_empty() { reply_snippet(&content, thumb.is_some()) } else { SharedString::default() };
-                (thumb, summary, preview_text(&content))
+                let summary = if quote.is_empty() { snippet_line(&content, thumb.is_some(), service) } else { SharedString::default() };
+                (thumb, summary, preview_line(&content, service))
             } else {
                 (None, SharedString::default(), SharedString::default())
             };
@@ -3351,25 +3388,184 @@ fn one_line(text: &str) -> SharedString {
     out.into()
 }
 
-/// One-line summary of a message for the chat list, replies and notifications.
-pub fn preview_text(content: &Content) -> SharedString {
-    fn with_caption(label: &str, caption: &RichText) -> SharedString {
+/// Telegram's official service account. Login codes arrive from this user id.
+pub(crate) const TELEGRAM_SERVICE: i64 = 777000;
+const PREVIEW_DOT: char = '·';
+
+fn telegram_service(chat_id: i64, sender: Sender, chat_user_id: Option<i64>) -> bool {
+    chat_id == TELEGRAM_SERVICE
+        || chat_user_id == Some(TELEGRAM_SERVICE)
+        || sender == Sender::User(TELEGRAM_SERVICE)
+        || sender == Sender::Chat(TELEGRAM_SERVICE)
+}
+
+fn telegram_origin(origin: Origin) -> bool {
+    matches!(origin, Origin::User(TELEGRAM_SERVICE) | Origin::Chat(TELEGRAM_SERVICE, _))
+}
+
+pub(crate) fn message_telegram_service(message: &Message, chat_user_id: Option<i64>) -> bool {
+    telegram_service(message.chat_id, message.sender, chat_user_id) || telegram_origin(message.forward_origin)
+}
+
+fn spoiler_ranges(text: &str, entities: &[(Range<usize>, Entity)]) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = entities
+        .iter()
+        .filter(|(_, entity)| matches!(entity, Entity::Spoiler))
+        .map(|(range, _)| range.clone())
+        .filter(|range| {
+            range.start < range.end
+                && range.end <= text.len()
+                && text.is_char_boundary(range.start)
+                && text.is_char_boundary(range.end)
+        })
+        .collect();
+    ranges.sort_by_key(|range| range.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
+}
+
+fn login_sep(ch: char) -> bool {
+    matches!(ch, ' ' | '-' | '\u{00a0}' | '–')
+}
+
+/// Prefix long enough for a 160-char preview, plus any login-code run that crosses it.
+fn preview_limit(text: &str, telegram_service: bool) -> usize {
+    let Some((mut limit, next)) = text.char_indices().nth(160) else {
+        return text.len();
+    };
+    if !telegram_service {
+        return limit;
+    }
+    let prev = text[..limit].chars().next_back();
+    let crosses = prev.is_some_and(char::is_numeric) || (prev.is_some_and(login_sep) && next.is_numeric());
+    if !crosses {
+        return limit;
+    }
+    for (_, ch) in text[limit..].char_indices() {
+        if ch.is_numeric() || login_sep(ch) {
+            limit += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    limit
+}
+
+/// Byte spans of contiguous or separated runs with five or more numeric digits.
+fn login_code_spans(text: &str) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        if !ch.is_numeric() {
+            continue;
+        }
+        let mut digits = 1usize;
+        let mut end = start + ch.len_utf8();
+        while let Some(&(at, next)) = chars.peek() {
+            if next.is_numeric() {
+                digits += 1;
+                end = at + next.len_utf8();
+                chars.next();
+            } else if login_sep(next) {
+                let mut look = chars.clone();
+                look.next();
+                if look.peek().is_some_and(|(_, after)| after.is_numeric()) {
+                    chars.next();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if digits >= 5 {
+            spans.push(start..end);
+        }
+    }
+    spans
+}
+
+fn in_span(spans: &[Range<usize>], byte: usize) -> bool {
+    spans.iter().any(|span| span.contains(&byte))
+}
+
+/// One-line preview that hides spoiler spans and, for Telegram's service
+/// account, login-code digits. Does not change the stored message.
+pub fn safe_preview(text: &RichText, telegram_service: bool) -> SharedString {
+    let limit = preview_limit(&text.text, telegram_service);
+    let slice = &text.text[..limit];
+    let spoilers = spoiler_ranges(&text.text, &text.entities);
+    let codes = if telegram_service { login_code_spans(slice) } else { Vec::new() };
+    if spoilers.is_empty() && codes.is_empty() {
+        return one_line(slice);
+    }
+    let mut masked = String::with_capacity(slice.len().min(160 * 3));
+    for (byte, ch) in slice.char_indices() {
+        let hide = in_span(&spoilers, byte) || (in_span(&codes, byte) && ch.is_numeric());
+        masked.push(if hide { PREVIEW_DOT } else { ch });
+    }
+    one_line(&masked)
+}
+
+/// Telegram service notifications use user/chat id `TELEGRAM_SERVICE`. Titles are ignored.
+pub(crate) fn telegram_service_message(message: &Value) -> bool {
+    int(&message["chat_id"]) == TELEGRAM_SERVICE
+        || sender_is_telegram(&message["sender_id"])
+        || forward_is_telegram(&message["forward_info"])
+}
+
+fn sender_is_telegram(sender: &Value) -> bool {
+    match st(&sender["@type"]) {
+        "messageSenderChat" => int(&sender["chat_id"]) == TELEGRAM_SERVICE,
+        _ => int(&sender["user_id"]) == TELEGRAM_SERVICE,
+    }
+}
+
+fn forward_is_telegram(info: &Value) -> bool {
+    let source = &info["source"];
+    if int(&source["chat_id"]) == TELEGRAM_SERVICE || sender_is_telegram(&source["sender_id"]) {
+        return true;
+    }
+    let origin = &info["origin"];
+    match st(&origin["@type"]) {
+        "messageOriginUser" => int(&origin["sender_user_id"]) == TELEGRAM_SERVICE,
+        "messageOriginChat" => int(&origin["sender_chat_id"]) == TELEGRAM_SERVICE,
+        "messageOriginChannel" => int(&origin["chat_id"]) == TELEGRAM_SERVICE,
+        _ => false,
+    }
+}
+
+pub(crate) fn formatted_preview(formatted: &Value, telegram_service: bool) -> String {
+    safe_preview(&RichText::parse(formatted), telegram_service).to_string()
+}
+
+fn preview_line(content: &Content, telegram_service: bool) -> SharedString {
+    fn with_caption(label: &str, caption: &RichText, telegram_service: bool) -> SharedString {
         if caption.is_empty() {
             label.to_string().into()
         } else {
-            one_line(&format!("{label}, {}", caption.text))
+            one_line(&format!("{label}, {}", safe_preview(caption, telegram_service)))
         }
     }
     match content {
-        Content::Text(text) => one_line(&text.text),
-        Content::Photo { caption, .. } => with_caption("Photo", caption),
-        Content::Video { gif: true, caption, .. } => with_caption("GIF", caption),
-        Content::Video { caption, .. } => with_caption("Video", caption),
+        Content::Text(text) => safe_preview(text, telegram_service),
+        Content::Photo { caption, .. } => with_caption("Photo", caption, telegram_service),
+        Content::Video { gif: true, caption, .. } => with_caption("GIF", caption, telegram_service),
+        Content::Video { caption, .. } => with_caption("Video", caption, telegram_service),
         Content::VideoNote { .. } => "Video message".into(),
         Content::Sticker { emoji, .. } => format!("{emoji} Sticker").trim().to_string().into(),
-        Content::Document { name, caption, .. } => with_caption(name, caption),
-        Content::Audio { title, caption, .. } => with_caption(title, caption),
-        Content::Voice { caption, .. } => with_caption("Voice message", caption),
+        Content::Document { name, caption, .. } => with_caption(name, caption, telegram_service),
+        Content::Audio { title, caption, .. } => with_caption(title, caption, telegram_service),
+        Content::Voice { caption, .. } => with_caption("Voice message", caption, telegram_service),
         Content::Location => "Location".into(),
         Content::Contact { name, .. } => format!("Contact: {name}").into(),
         Content::Poll { question, .. } => format!("Poll: {question}").into(),
@@ -3379,17 +3575,33 @@ pub fn preview_text(content: &Content) -> SharedString {
     }
 }
 
-/// Reply and chat-list line: a visible thumbnail keeps the caption (or the
-/// type label when there is none) and drops the "Photo, " prefix.
-pub fn reply_snippet(content: &Content, thumb: bool) -> SharedString {
+fn snippet_line(content: &Content, thumb: bool, telegram_service: bool) -> SharedString {
     match content {
         Content::Photo { caption, .. } | Content::Video { caption, .. } | Content::Document { caption, .. }
             if thumb && !caption.is_empty() =>
         {
-            one_line(&caption.text)
+            safe_preview(caption, telegram_service)
         }
-        _ => preview_text(content),
+        _ => preview_line(content, telegram_service),
     }
+}
+
+/// One-line summary of a message for the chat list, replies and notifications.
+#[cfg(test)]
+pub fn preview_text(content: &Content) -> SharedString {
+    preview_line(content, false)
+}
+
+/// Reply and chat-list line: a visible thumbnail keeps the caption (or the
+/// type label when there is none) and drops the "Photo, " prefix.
+#[cfg(test)]
+pub fn reply_snippet(content: &Content, thumb: bool) -> SharedString {
+    snippet_line(content, thumb, false)
+}
+
+/// Loaded-message preview for replies and pins, including Telegram service forwards.
+pub fn message_snippet(message: &Message, thumb: bool) -> SharedString {
+    snippet_line(&message.content, thumb, message_telegram_service(message, None))
 }
 
 #[cfg(test)]
@@ -3523,6 +3735,29 @@ mod tests {
 
     fn apply(store: &mut Store, update: Value) {
         store.apply(&update, &mut Changes::default());
+    }
+
+    #[test]
+    fn unread_reactions_and_the_default_reaction_follow_tdlib() {
+        let mut store = store();
+        apply(&mut store, json!({"@type": "updateNewChat", "chat": {
+            "id": 7, "title": "Ada", "type": {"@type": "chatTypePrivate", "user_id": 7}, "unread_reaction_count": 2,
+        }}));
+        assert_eq!(store.chats[&7].unread_reactions, 2);
+        apply(&mut store, json!({"@type": "updateMessageUnreadReactions", "chat_id": 7, "message_id": 4,
+            "unread_reactions": [], "unread_reaction_count": 1}));
+        assert_eq!(store.chats[&7].unread_reactions, 1);
+        apply(&mut store, json!({"@type": "updateChatUnreadReactionCount", "chat_id": 7, "unread_reaction_count": 0}));
+        assert_eq!(store.chats[&7].unread_reactions, 0);
+
+        apply(&mut store, json!({"@type": "updateDefaultReactionType",
+            "reaction_type": {"@type": "reactionTypeCustomEmoji", "custom_emoji_id": "5368324170671202286"}}));
+        assert_eq!(store.default_reaction, Some(ReactionKind::Custom(5368324170671202286)));
+        assert!(store.take_wanted_custom_emoji().contains(&5368324170671202286));
+        apply(&mut store, json!({"@type": "updateDefaultReactionType", "reaction_type": {"@type": "reactionTypeEmoji", "emoji": "👍"}}));
+        assert_eq!(store.default_reaction, Some(ReactionKind::Emoji("👍".into())));
+        apply(&mut store, json!({"@type": "updateActiveEmojiReactions", "emojis": ["👍", "", "❤"]}));
+        assert_eq!(store.active_reactions, ["👍", "❤"].map(SharedString::from));
     }
 
     #[test]
@@ -4731,5 +4966,161 @@ mod tests {
             &mut changes,
         );
         assert_eq!(changes.notify.len(), 1);
+    }
+
+    #[test]
+    fn safe_preview_masks_spoilers_before_truncation() {
+        let text = rich("😀 keep секрет ✨ tail", json!([entity(8, 6, "textEntityTypeSpoiler")]));
+        assert_eq!(&text.text[text.entities[0].0.clone()], "секрет");
+        assert_eq!(safe_preview(&text, false).as_ref(), "😀 keep ······ ✨ tail");
+        assert_eq!(text.text.as_ref(), "😀 keep секрет ✨ tail");
+
+        let long = format!("{}hidden{}", "a".repeat(158), "z".repeat(8));
+        let spoiler = RichText {
+            text: long.clone().into(),
+            entities: vec![(158..164, Entity::Spoiler)],
+            custom_emoji: Vec::new(),
+        };
+        let preview = safe_preview(&spoiler, false);
+        assert_eq!(preview.chars().count(), 160);
+        assert!(!preview.contains("hidden"));
+        assert!(preview.starts_with(&"a".repeat(158)));
+        assert_eq!(spoiler.text.as_ref(), long);
+
+        let broken = RichText { text: "hello".into(), entities: vec![(1..99, Entity::Spoiler)], custom_emoji: Vec::new() };
+        assert_eq!(safe_preview(&broken, false).as_ref(), "hello");
+    }
+
+    #[test]
+    fn login_codes_mask_only_for_telegram_service_ids() {
+        let english = RichText::plain("Login code: 12345. Do not give this code to anyone.");
+        assert_eq!(safe_preview(&english, true).as_ref(), "Login code: ·····. Do not give this code to anyone.");
+        assert_eq!(safe_preview(&english, false).as_ref(), "Login code: 12345. Do not give this code to anyone.");
+
+        let localized = RichText::plain("Код для входа: 12-345. Никому не сообщайте.");
+        assert_eq!(safe_preview(&localized, true).as_ref(), "Код для входа: ··-···. Никому не сообщайте.");
+
+        let spaced = RichText::plain("Your code is 1 2 3 4 5 thanks");
+        assert_eq!(safe_preview(&spaced, true).as_ref(), "Your code is · · · · · thanks");
+        let six = RichText::plain("Login code: 1 2 3 4 5 6");
+        assert_eq!(safe_preview(&six, true).as_ref(), "Login code: · · · · · ·");
+
+        let year = RichText::plain("Meet at 18:30, room 12, year 2024");
+        assert_eq!(safe_preview(&year, true).as_ref(), "Meet at 18:30, room 12, year 2024");
+        assert_eq!(english.text.as_ref(), "Login code: 12345. Do not give this code to anyone.");
+
+        let long = RichText::plain("Login code: 1234567.");
+        assert_eq!(safe_preview(&long, true).as_ref(), "Login code: ·······.");
+        let long_spaced = RichText::plain("Login code: 1 2 3 4 5 6 7");
+        assert_eq!(safe_preview(&long_spaced, true).as_ref(), "Login code: · · · · · · ·");
+
+        let arabic = RichText::plain("رمز الدخول: ١٢٣٤٥");
+        assert_eq!(safe_preview(&arabic, true).as_ref(), "رمز الدخول: ·····");
+        let wide = RichText::plain("Login code: １２３４５");
+        assert_eq!(safe_preview(&wide, true).as_ref(), "Login code: ·····");
+
+        // Spoiler covers only the tail of the code; remaining digits stay hidden.
+        let mixed = rich("Login code: 12345.", json!([entity(14, 3, "textEntityTypeSpoiler")]));
+        assert_eq!(&mixed.text[mixed.entities[0].0.clone()], "345");
+        let hidden = safe_preview(&mixed, true);
+        assert_eq!(hidden.as_ref(), "Login code: ·····.");
+        assert!(!hidden.contains('1') && !hidden.contains('2'));
+        assert_eq!(safe_preview(&mixed, false).as_ref(), "Login code: 12···.");
+        assert_eq!(mixed.text.as_ref(), "Login code: 12345.");
+    }
+
+    #[test]
+    fn chat_list_edits_and_notifications_hide_spoilers_and_service_codes() {
+        let mut store = store();
+        let mut changes = Changes::default();
+        store.apply(&json!({"@type": "updateConnectionState", "state": {"@type": "connectionStateReady"}}), &mut changes);
+        store.me = 1;
+
+        store.apply(&json!({"@type": "updateNewChat", "chat": {
+            "id": 5, "title": "Telegram", "type": {"@type": "chatTypePrivate", "user_id": 5},
+            "last_message": {"id": 10, "chat_id": 5, "is_outgoing": false, "date": crate::util::now(),
+                "sender_id": {"@type": "messageSenderUser", "user_id": 5},
+                "content": {"@type": "messageText", "text": {"text": "room 12345", "entities": []}}},
+        }}), &mut changes);
+        assert_eq!(store.chats[&5].preview.as_ref(), "room 12345");
+
+        store.apply(&json!({"@type": "updateNewChat", "chat": {
+            "id": 777000, "title": "Служба", "type": {"@type": "chatTypePrivate", "user_id": 777000},
+            "last_message": {"id": 11, "chat_id": 777000, "is_outgoing": false, "date": crate::util::now(),
+                "sender_id": {"@type": "messageSenderUser", "user_id": 777000},
+                "content": {"@type": "messageText", "text": {"text": "Login code: 54321. Keep it private.", "entities": []}}},
+        }}), &mut changes);
+        assert_eq!(store.chats[&777000].preview.as_ref(), "Login code: ·····. Keep it private.");
+        let Content::Text(raw) = &store.chats[&777000].last.as_ref().unwrap().content else { panic!("text") };
+        assert_eq!(raw.text.as_ref(), "Login code: 54321. Keep it private.");
+
+        changes.notify.clear();
+        store.apply(&json!({"@type": "updateNewMessage", "message": {
+            "id": 12, "chat_id": 777000, "is_outgoing": false, "date": crate::util::now(),
+            "sender_id": {"@type": "messageSenderUser", "user_id": 777000},
+            "content": {"@type": "messageText", "text": {"text": "Код для входа: 1 2 3 4 5", "entities": []}},
+        }}), &mut changes);
+        assert_eq!(changes.notify.len(), 1);
+        assert_eq!(changes.notify[0].4.as_ref(), "Код для входа: · · · · ·");
+
+        store.apply(&json!({"@type": "updateMessageContent", "chat_id": 777000, "message_id": 12, "new_content": {
+            "@type": "messageText", "text": {"text": "Login code: 12-345.", "entities": []},
+        }}), &mut changes);
+        store.apply(&json!({"@type": "updateChatLastMessage", "chat_id": 777000, "last_message": {
+            "id": 12, "chat_id": 777000, "is_outgoing": false, "date": crate::util::now(),
+            "sender_id": {"@type": "messageSenderUser", "user_id": 777000},
+            "content": {"@type": "messageText", "text": {"text": "Login code: 12-345.", "entities": []}},
+        }, "positions": []}), &mut changes);
+        assert_eq!(store.chats[&777000].preview.as_ref(), "Login code: ··-···.");
+
+        let photo = json!({"@type": "messagePhoto", "caption": {"text": "see secret ✨", "entities": [
+            {"offset": 4, "length": 6, "type": {"@type": "textEntityTypeSpoiler"}},
+        ]}, "photo": {"sizes": [
+            {"width": 80, "height": 60, "photo": {"id": 11}},
+            {"width": 800, "height": 600, "photo": {"id": 12}},
+        ]}});
+        store.apply_new_chat(&json!({"id": 8, "type": {"@type": "chatTypePrivate", "user_id": 8},
+            "last_message": {"chat_id": 8, "id": 20, "is_outgoing": true, "content": photo}}));
+        assert_eq!(store.chats[&8].preview.as_ref(), "see ······ ✨");
+        assert_eq!(preview_text(&store.chats[&8].last.as_ref().unwrap().content).as_ref(), "Photo, see ······ ✨");
+        assert_eq!(reply_snippet(&store.chats[&8].last.as_ref().unwrap().content, true).as_ref(), "see ······ ✨");
+        let Content::Photo { caption, .. } = &store.chats[&8].last.as_ref().unwrap().content else { panic!("photo") };
+        assert_eq!(caption.text.as_ref(), "see secret ✨");
+
+        let reply = store.parse_message(&json!({
+            "id": 30, "chat_id": 777000, "content": {"@type": "messageText", "text": {"text": "ok"}},
+            "reply_to": {"@type": "messageReplyToMessage", "chat_id": 777000, "message_id": 11,
+                "origin": {"@type": "messageOriginUser", "sender_user_id": 777000},
+                "content": {"@type": "messageText", "text": {"text": "Login code: 54321.", "entities": []}}},
+        }));
+        let reply = reply.reply.unwrap();
+        assert_eq!(reply.summary.as_ref(), "Login code: ·····.");
+        assert_eq!(reply.fallback.as_ref(), "Login code: ·····.");
+
+        store.apply(&json!({"@type": "updateNewChat", "chat": {
+            "id": 9, "title": "Ada", "type": {"@type": "chatTypePrivate", "user_id": 9},
+        }}), &mut changes);
+        let forwarded = json!({
+            "id": 40, "chat_id": 9, "is_outgoing": false, "date": crate::util::now(),
+            "sender_id": {"@type": "messageSenderUser", "user_id": 9},
+            "forward_info": {"origin": {"@type": "messageOriginUser", "sender_user_id": 777000}},
+            "content": {"@type": "messageText", "text": {"text": "Login code: 13579.", "entities": []}},
+        });
+        store.apply(&json!({"@type": "updateChatLastMessage", "chat_id": 9, "last_message": forwarded, "positions": []}), &mut changes);
+        assert_eq!(store.chats[&9].preview.as_ref(), "Login code: ·····.");
+        let loaded = store.parse_message(&forwarded);
+        assert_eq!(loaded.forward_origin, Origin::User(777000));
+        assert_eq!(message_snippet(&loaded, false).as_ref(), "Login code: ·····.");
+        assert_eq!(loaded.copy_text().as_ref(), "Login code: 13579.");
+
+        changes.notify.clear();
+        store.apply(&json!({"@type": "updateNewMessage", "message": {
+            "id": 41, "chat_id": 9, "is_outgoing": false, "date": crate::util::now(),
+            "sender_id": {"@type": "messageSenderUser", "user_id": 9},
+            "forward_info": {"origin": {"@type": "messageOriginChat", "sender_chat_id": 777000}},
+            "content": {"@type": "messageText", "text": {"text": "Login code: 24680.", "entities": []}},
+        }}), &mut changes);
+        assert_eq!(changes.notify.len(), 1);
+        assert_eq!(changes.notify[0].4.as_ref(), "Login code: ·····.");
     }
 }

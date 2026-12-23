@@ -273,11 +273,11 @@ fn option_row(id: &'static str, label: &'static str, on: bool) -> gpui::Stateful
                 .size(px(18.))
                 .rounded(px(5.))
                 .border_1()
-                .border_color(if on { theme::ACCENT } else { theme::TEXT_DIM })
+                .border_color(if on { theme::accent() } else { theme::text_dim() })
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(on, |mark| mark.bg(theme::ACCENT).child(icon(ic::CHECK, 12., theme::hex(0xffffff)))),
+                .when(on, |mark| mark.bg(theme::accent()).child(icon(ic::CHECK, 12., theme::hex(0xffffff)))),
         )
         .child(div().text_size(px(13.)).child(label))
 }
@@ -529,7 +529,7 @@ impl Hotline {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(icon(ic::FILE, 24., theme::TEXT_DIM))
+                            .child(icon(ic::FILE, 24., theme::text_dim()))
                             .into_any_element()
                     })
                     .rounded(px(theme::RADIUS_INSET))
@@ -541,7 +541,7 @@ impl Hotline {
                         .w_full()
                         .h(px(height - 60.))
                         .rounded(px(theme::RADIUS_MEDIA))
-                        .bg(theme::BG)
+                        .bg(theme::bg())
                         .child(picture().size_full()),
                 );
             }
@@ -556,14 +556,14 @@ impl Hotline {
                         .flex_none()
                         .size(px(44.))
                         .rounded(px(theme::RADIUS_INSET))
-                        .bg(theme::RAISED)
+                        .bg(theme::raised())
                         .flex()
                         .items_center()
                         .justify_center();
                     row.child(if photo {
                         thumb.child(picture().size_full())
                     } else {
-                        thumb.child(icon(ic::FILE, 24., theme::ACCENT))
+                        thumb.child(icon(ic::FILE, 24., theme::accent()))
                     })
                 })
                 .child(
@@ -574,7 +574,7 @@ impl Hotline {
                         .child(
                             div()
                                 .text_size(px(12.))
-                                .text_color(theme::TEXT_DIM)
+                                .text_color(theme::text_dim())
                                 .child(util::file_size(file.bytes as i64)),
                         ),
                 )
@@ -616,7 +616,7 @@ impl Hotline {
                                 div()
                                     .truncate()
                                     .text_size(px(13.))
-                                    .text_color(theme::TEXT_DIM)
+                                    .text_color(theme::text_dim())
                                     .child(destination),
                             ),
                     )
@@ -656,7 +656,7 @@ impl Hotline {
                     .rounded(px(theme::RADIUS_FIELD))
                     .px(px(14.))
                     .py(px(10.))
-                    .bg(theme::BG)
+                    .bg(theme::bg())
                     .child(self.caption.clone()),
             )
             .child(
@@ -668,7 +668,7 @@ impl Hotline {
                     .gap(px(16.))
                     .children(schedule::attachment_schedule_label(
                         self.store.chats.get(&preview.chat).is_some_and(|chat| schedule::saved_messages(self.store.me, chat.kind)),
-                    ).map(|label| div().flex_1().text_size(px(12.)).text_color(theme::TEXT_DIM).child(label)))
+                    ).map(|label| div().flex_1().text_size(px(12.)).text_color(theme::text_dim()).child(label)))
                     .child(
                         div()
                             .id("cancel-files")
@@ -676,7 +676,7 @@ impl Hotline {
                             .cursor_pointer()
                             .px(px(8.))
                             .py(px(10.))
-                            .hover(|s| s.text_color(theme::ACCENT))
+                            .hover(|s| s.text_color(theme::accent()))
                             .child("Cancel")
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_attachments(cx))),
                     )
