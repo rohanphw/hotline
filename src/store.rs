@@ -982,6 +982,10 @@ pub struct GroupCall {
     pub rtmp: bool,
     /// We may end the call and rename it.
     pub can_be_managed: bool,
+    /// Seconds the ongoing recording has run when TDLib last reported; 0 when not recording.
+    pub record_duration: i32,
+    /// The ongoing recording includes video.
+    pub video_recorded: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1004,6 +1008,10 @@ pub struct Participant {
     pub muted: bool,
     /// Whether we may unmute ourselves (false when an admin muted us).
     pub can_unmute_self: bool,
+    /// Asked to speak while muted by an admin.
+    pub hand_raised: bool,
+    /// We, as an admin, may let them speak.
+    pub can_be_unmuted_for_all: bool,
     /// TDLib's sort key; larger comes first.
     order: String,
 }
@@ -2223,6 +2231,8 @@ impl Store {
             can_enable_video: boolean(&v["can_enable_video"]),
             rtmp: boolean(&v["is_rtmp_stream"]),
             can_be_managed: boolean(&v["can_be_managed"]),
+            record_duration: int(&v["record_duration"]).max(0) as i32,
+            video_recorded: boolean(&v["is_video_recorded"]),
         };
         if !call.active {
             self.group_participants.remove(&id);
@@ -2266,6 +2276,8 @@ impl Store {
             speaking: boolean(&v["is_speaking"]),
             muted: boolean(&v["is_muted_for_all_users"]) || boolean(&v["is_muted_for_current_user"]),
             can_unmute_self: boolean(&v["can_unmute_self"]),
+            hand_raised: boolean(&v["is_hand_raised"]),
+            can_be_unmuted_for_all: boolean(&v["can_be_unmuted_for_all_users"]),
             order,
         };
         // Orders are decimal strings of varying length: longer is larger.
@@ -3107,6 +3119,15 @@ impl Store {
                 }
             }
             "messageLocation" | "messageVenue" => Content::Location,
+            // Title, description and price; the product photo when there is one.
+            "messageInvoice" => {
+                let text = crate::ui::payments::invoice_text(c);
+                match self.photo(&c["product_info"]["photo"]) {
+                    Some(picture) => Content::Photo { picture: Some(picture), caption: text },
+                    None => Content::Text(text),
+                }
+            }
+            "messagePaymentSuccessful" => Content::Service(crate::ui::payments::payment_line(c).into()),
             "messageContact" => {
                 let contact = &c["contact"];
                 Content::Contact {

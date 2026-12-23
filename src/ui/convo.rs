@@ -507,6 +507,9 @@ impl Hotline {
             });
             return true;
         }
+        if self.inline_bot_dismiss(cx) {
+            return true;
+        }
         // A list with no matches isn't on screen: nothing to close.
         let listed = self.convo.mention.take().is_some_and(|popup| !popup.items.is_empty());
         self.convo.mention_seq += 1;
@@ -1918,7 +1921,7 @@ impl Hotline {
 
     /// Enter in the composer: true if it was used up choosing a mention.
     pub(super) fn convo_intercept_submit(&mut self, cx: &mut Context<Self>) -> bool {
-        self.mention_pick_selected(cx)
+        self.mention_pick_selected(cx) || self.inline_bot_submit(cx)
     }
 
     /// Final touches to parsed outgoing text: turn names picked from the
@@ -2292,6 +2295,7 @@ impl Hotline {
     /// Ask Telegram what the message under the context menu allows.
     pub(super) fn fetch_props(&mut self, message_id: i64, cx: &mut Context<Self>) {
         self.convo.props = None;
+        let poll_ticket = self.polls_forget_props();
         let Some(message) = self.store.find_message(message_id).filter(|m| m.sending == Sending::Sent) else { return };
         let Some(open) = &self.store.open else { return };
         let (chat, epoch) = (open.chat_id, open.epoch);
@@ -2305,6 +2309,7 @@ impl Hotline {
                 let Some(message) = this.store.find_message(message_id) else { return };
                 let props = this.props_from(&found, message);
                 this.convo.props = Some((message_id, props));
+                this.polls_note_props(poll_ticket, message_id, &found);
                 if this.menu.is_some() {
                     cx.notify();
                 }

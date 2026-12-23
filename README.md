@@ -71,7 +71,9 @@ number, quit Hotline and replace the copy in Applications manually.
   failed messages or uploads to retry when Telegram allows it. In the chat
   list, a small thumbnail appears next to the caption when available.
 - **Bots** — Open the bot menu or type `/` to filter commands. Press Tab to
-  complete a command. Bots can show reply keyboards and inline buttons.
+  complete a command. Type `@gif cats` to search inline, or open a Mini App
+  from a bot button. Review login, sharing and Stars payment requests before
+  confirming them.
 - **Stickers and reactions** — Search sticker sets and GIFs, play animated
   stickers, use custom emoji and send message effects. The reaction picker
   shows choices available for the message. Some require Telegram Premium.
@@ -126,11 +128,13 @@ with `**bold**`, `__italic__`, `` `code` ``, `~~strike~~`, `||spoiler||` and
 
 ## Known limitations
 
-Bot web apps open in the browser. Embedded Mini Apps, bot payments, bot login
-and contact or location sharing are unavailable. Live streams use the first
-available video channel. Hotline does not yet support music shuffle, setting
-your own emoji status, editing published stories, self-destructing photos
-in secret chats or changing the interface language.
+Mini Apps do not yet support full screen or embedded checkout. Hotline
+supports Stars invoices in bot chats. Other payment providers may require
+a browser or an official Telegram app. Bot location requests use coordinates
+you enter manually.
+
+Hotline does not yet support music shuffle, editing published stories,
+self-destructing photos in secret chats or changing the interface language.
 
 ## Build from source
 

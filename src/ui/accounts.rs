@@ -207,6 +207,22 @@ impl Accounts {
         self.deliver(id, &inner, window, cx);
     }
 
+    /// A reply typed into a banner. Handled by the account that posted it;
+    /// never switches accounts, raises the window or unlocks. The shared lock
+    /// is read here, before that account's entity is borrowed.
+    pub fn quick_reply(&mut self, reply: super::quick_reply::Reply, cx: &mut Context<Self>) {
+        let locked = self.session_locked(cx);
+        match self.slots.iter().find(|slot| slot.id == reply.account) {
+            Some(slot) => slot.entity.update(cx, |hotline, cx| hotline.quick_reply(reply, locked, cx)),
+            None => super::quick_reply::refuse(&reply),
+        }
+    }
+
+    /// The account on screen, which receives links opened from macOS.
+    pub(in crate::ui) fn visible_slot(&self) -> u32 {
+        self.selected
+    }
+
     pub(in crate::ui) fn others(&self, current: u32, _cx: &App) -> Vec<AccountRow> {
         self.names.iter().filter(|(id, _, _)| *id != current).map(|(id, name, ready)| {
             AccountRow { id: *id, name: name.clone(), ready: *ready }

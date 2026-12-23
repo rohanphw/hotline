@@ -190,11 +190,21 @@ impl Hotline {
         self.selection = None;
         self.open_when_ready.clear();
         self.menu = None;
+        // Moderation never waits behind the lock screen for a confirming click.
+        self.close_admin(cx);
         self.receipts = Default::default();
         self.notice = None;
         self.stop_playback(cx);
         self.pause_for_lock(cx);
         self.close_viewer(cx);
+        // A Mini App window would stay readable over the lock screen.
+        self.close_mini_app(cx);
+        // Bot dialogs may hold a typed password or a pending share.
+        self.close_bot_request(cx);
+        // Recent calls list who was called; in-flight replies are dropped.
+        self.close_call_history();
+        // An unsaved background choice is dropped too.
+        self.close_colour_picker();
         if self.account_active {
             publish_policy(&self.app_lock);
             self.announced_lock = None;

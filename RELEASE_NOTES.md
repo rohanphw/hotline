@@ -1,26 +1,40 @@
-# Hotline 0.3.9
+# Hotline 0.4.0
 
-Follow your Mac’s appearance, give individual chats their own wallpaper, and jump straight to messages with new reactions.
+Reply straight from a macOS notification, open Mini Apps inside Hotline, and choose a solid background for each conversation.
 
-## Make Hotline yours
+## On your Mac
 
-- Open **Settings → General** to choose Light, Dark or System and pick one of seven accent colours.
-- Under **Chat Style**, adjust text size, bubble shape and wallpaper. To give one conversation a different look, choose **Chat Theme** from its header menu. These choices stay on this Mac.
-- Telegram Premium users can set an emoji status in **Settings → Account**, choose when it expires or clear it at any time.
+- Type a reply in a message banner without leaving the app you’re using. Replies go to the account, chat and topic that received the message. Enabling App Lock hides previews and turns off banner replies.
+- Open supported `tg://` links in Hotline when macOS routes them to the app. Invite links ask before joining.
 
-## Reactions
+## Chat backgrounds
 
-- Choose your quick reaction in **Settings → General**. Double-click still replies by default. Turn on **Double-click to react** to use your chosen reaction instead.
-- Use the unread reactions button to jump to the message that received a reaction, including inside forum topics.
+- Existing gradient wallpapers become solid colours. The seven named colours adapt to light and dark mode.
+- Go to **Settings → General → Chat Style → Custom** to preview a swatch, adjust RGB or enter a hex colour. Custom colours stay the same in both modes.
+- For one conversation, open **Chat Theme → Custom Color** in the chat header. Choose **Same as All Chats** to remove the override.
 
-## Privacy and previews
+## Bots and Mini Apps
 
-- Edit **Always Allow** and **Never Allow** exceptions for people and groups. Adjust read-time privacy where Telegram supports it. Changes from other clients refresh in Settings.
-- Chat previews now hide spoiler text and login codes from Telegram’s service account. The original message stays intact.
-- Verified badges have a clearer checkmark.
+- Open Mini Apps from bot menus and buttons. Review requests to share your phone number or allow messages. Switching accounts or locking Hotline closes the Mini App.
+- Type an inline query such as `@gif cats` in a regular chat. Pick a result with the mouse or use the arrow keys and Return.
+- Review Telegram Login and bot requests for contacts, chats or a location. You enter location coordinates manually.
+- Pay supported Telegram Stars invoices in bot chats and reopen a paid invoice to see the receipt. Other providers may require a browser or an official Telegram app. Full screen and checkout inside Mini Apps are still unavailable.
 
-## Install 0.3.9
+## Calls and live streams
 
-Requires macOS 12 or later on Apple silicon. Choose **Update** when prompted or go to **Settings → General → Check for updates**. To install manually, quit Hotline with **⌘Q**, open **Hotline-0.3.9.dmg** and drag Hotline into Applications.
+- Open **Recent Calls** from the sidebar to filter missed calls, call back or clear history.
+- Choose a microphone, speakers and camera under **Settings → General → Calls**. Noise suppression changes take effect on the next one-to-one call.
+- Raise your hand in a group call. Hosts can invite speakers and control recording. Switch video channels and quality when a live stream offers them.
 
-[Full changelog from 0.3.8](https://github.com/rohanphw/hotline/compare/v0.3.8...v0.3.9)
+## Polls and group administration
+
+- Use the poll button in the composer to create polls, multiple-choice questions and quizzes. Right-click a poll to stop it when you have permission.
+- Admins can review **Recent actions** in group or channel info and use **Ban or Restrict** from a message menu. Copy post links and report content where Telegram permits it.
+
+## Install 0.4.0
+
+Requires macOS 12 or later on Apple silicon. Choose **Update** when prompted or go to **Settings → General → Check for updates**.
+
+If you’re running the 0.4.0 preview, install the public build manually. Quit Hotline with **⌘Q**, open **Hotline-0.4.0.dmg** and drag Hotline into Applications.
+
+[Full changelog from 0.3.9](https://github.com/rohanphw/hotline/compare/v0.3.9...v0.4.0)

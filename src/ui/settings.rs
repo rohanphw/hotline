@@ -3,6 +3,7 @@
 //! This file holds the state and the actions; `view` draws it and `model`
 //! holds the pure logic (request building, privacy-rule merging, parsing).
 
+mod call_devices;
 mod folders;
 mod model;
 mod privacy;
@@ -216,6 +217,7 @@ pub struct State {
     security: security::State,
     privacy_edit: privacy::State,
     folders: folders::State,
+    call_devices: call_devices::State,
 
     confirm: Option<Confirm>,
     confirm_seq: u64,
@@ -270,6 +272,7 @@ impl State {
             security: security::State::new(window, cx),
             privacy_edit: privacy::State::new(window, cx),
             folders: folders::State::new(window, cx),
+            call_devices: Default::default(),
             confirm: None,
             confirm_seq: 0,
             toggled: None,
@@ -341,7 +344,11 @@ impl Hotline {
             cx.notify();
             return;
         }
-        if self.close_password_form(cx) || self.close_folder_picker(cx) || self.close_privacy_picker(cx) {
+        if self.close_password_form(cx)
+            || self.close_folder_picker(cx)
+            || self.close_privacy_picker(cx)
+            || self.close_call_device_picker(cx)
+        {
             return;
         }
         match self.settings.page.parent() {
@@ -353,6 +360,7 @@ impl Hotline {
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.close_password_form(cx);
         self.close_privacy_picker(cx);
+        self.close_call_device_picker(cx);
         self.app_lock.choosing = false;
         self.settings.open = false;
         self.settings.confirm = None;
@@ -395,7 +403,8 @@ impl Hotline {
             Page::PrivacyRule => self.load_privacy_rule(cx),
             Page::Devices => self.load_sessions(cx),
             Page::Storage => self.load_storage(cx),
-            Page::General | Page::Account | Page::Folders | Page::FolderEdit => {}
+            Page::General => self.load_call_devices(cx),
+            Page::Account | Page::Folders | Page::FolderEdit => {}
         }
     }
 

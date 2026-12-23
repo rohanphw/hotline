@@ -71,6 +71,35 @@ int hc_max_layer(void);
 void hc_request_access(int video);
 
 // ---------------------------------------------------------------------------
+// Microphone, speaker and camera
+// ---------------------------------------------------------------------------
+
+enum { HC_DEVICE_AUDIO_INPUT = 0, HC_DEVICE_AUDIO_OUTPUT = 1, HC_DEVICE_CAMERA = 2 };
+
+typedef struct hc_device {
+    char id[256];   // CoreAudio device UID, or AVCaptureDevice uniqueID
+    char name[256];
+    int is_default; // the system's current default of its kind
+} hc_device;
+
+// Devices of one kind that calls can use. Returns how many were written (at
+// most `capacity`). Safe to call from any thread, whether or not calls run.
+size_t hc_media_devices(int kind, hc_device *out, size_t capacity);
+
+typedef struct hc_media {
+    const char *audio_input;  // a device id from hc_media_devices; NULL or "" for the system default
+    const char *audio_output; // likewise
+    const char *camera;       // likewise
+    int noise_suppression;
+} hc_media;
+
+// The devices and processing calls use. Applies to every call and group call
+// that is running (switching devices at once) and to those started later.
+// Unknown or unplugged devices fall back to the system default. Noise
+// suppression of a running one-to-one call keeps its setting until the next call.
+void hc_media_set(const hc_media *media);
+
+// ---------------------------------------------------------------------------
 // Screen sharing
 // ---------------------------------------------------------------------------
 

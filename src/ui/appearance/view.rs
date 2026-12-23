@@ -1,25 +1,19 @@
 //! Drawing for chat appearance: the wallpaper behind a conversation and the
 //! Chat Style rows in Settings › General.
 
-use gpui::{AnyElement, Context, Div, ElementId, FontWeight, SharedString, div, linear_color_stop, linear_gradient, prelude::*};
+use gpui::{AnyElement, Context, Div, ElementId, FontWeight, SharedString, div, prelude::*};
 
-use super::{AccountLook, Look, SHAPES, TEXT_DEFAULT, TEXT_MAX, TEXT_MIN, WALLPAPERS, Wallpaper};
+use super::{AccountLook, Look, SHAPES, TEXT_DEFAULT, TEXT_MAX, TEXT_MIN, WALLPAPERS, Wallpaper, picker::Target};
 use crate::{
     theme::{self, px},
     ui::{Hotline, motion, widgets::*},
 };
 
-/// A wallpaper filling its parent, which must be positioned. Fades in when it
-/// changes (or not at all with reduced motion). Plain draws nothing.
+/// A wallpaper filling its parent, which must be positioned: one flat color.
+/// Fades in when it changes (or not at all with reduced motion). Plain draws nothing.
 pub(in crate::ui) fn backdrop(wallpaper: Wallpaper, radius: f32, id: impl Into<ElementId>) -> Option<AnyElement> {
-    let (top, bottom) = wallpaper.colors(theme::is_light())?;
-    let layer = div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .rounded(px(radius))
-        .bg(linear_gradient(180., linear_color_stop(theme::hex(top), 0.), linear_color_stop(theme::hex(bottom), 1.)));
+    let fill = wallpaper.colors(theme::is_light())?;
+    let layer = div().absolute().top_0().left_0().size_full().rounded(px(radius)).bg(theme::hex(fill));
     Some(motion::fade(layer, id, motion::MEDIUM))
 }
 
@@ -40,19 +34,18 @@ fn title(text: impl Into<SharedString>, subtitle: Option<SharedString>) -> Div {
         }))
 }
 
-/// A small gradient tile standing for a wallpaper.
-fn swatch(wallpaper: Wallpaper, size: f32) -> Div {
-    let tile = div().size(px(size)).flex_none().rounded(px(10.));
+/// A small flat tile standing for a wallpaper. The edge keeps pale fills
+/// visible on the settings panel.
+pub(super) fn swatch(wallpaper: Wallpaper, size: f32) -> Div {
+    let tile = div().size(px(size)).flex_none().rounded(px(10.)).border_1().border_color(theme::edge());
     match wallpaper.colors(theme::is_light()) {
-        Some((top, bottom)) => {
-            tile.bg(linear_gradient(180., linear_color_stop(theme::hex(top), 0.), linear_color_stop(theme::hex(bottom), 1.)))
-        }
-        None => tile.bg(theme::surface()).border_1().border_color(theme::edge()),
+        Some(fill) => tile.bg(theme::hex(fill)),
+        None => tile.bg(theme::surface()),
     }
 }
 
 /// Two sample messages drawn exactly as the conversation draws them.
-fn preview(look: Look) -> AnyElement {
+pub(super) fn preview(look: Look, id: ElementId) -> AnyElement {
     let (big, small) = look.shape.radii();
     let bubble = |outgoing: bool, text: &'static str| {
         div()
@@ -80,9 +73,9 @@ fn preview(look: Look) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .children(backdrop(look.wallpaper, 10., ElementId::Name(look.wallpaper.key().into())))
-                .child(div().relative().flex().child(bubble(false, "Did the new wallpaper land?")))
-                .child(div().relative().flex().justify_end().child(bubble(true, "It did. Bubbles and text follow it too."))),
+                .children(backdrop(look.wallpaper, 10., id))
+                .child(div().relative().flex().child(bubble(false, "How does this background look?")))
+                .child(div().relative().flex().justify_end().child(bubble(true, "Easy on the eyes."))),
         )
         .into_any_element()
 }
@@ -92,10 +85,24 @@ impl Hotline {
     pub(in crate::ui) fn chat_style_rows(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let account = self.prefs.chat_style.account(self.store.me);
         let look = Look { wallpaper: account.wallpaper, bubble: None, shape: account.shape, text: account.text };
-        let mut rows = vec![preview(look)];
+        let mut rows = vec![preview(look, ElementId::Name(look.wallpaper.key().into()))];
 
-        let swatches = WALLPAPERS.into_iter().enumerate().map(|(ix, wallpaper)| {
-            let selected = wallpaper == account.wallpaper;
+        // The named fills, then the custom color, which opens the picker.
+        let custom = account.wallpaper.is_custom();
+        let tiles = WALLPAPERS.into_iter().map(Some).chain([None]);
+        let swatches = tiles.enumerate().map(|(ix, wallpaper)| {
+            let selected = wallpaper.map_or(custom, |w| w == account.wallpaper);
+            let tile = match wallpaper {
+                Some(w) => swatch(w, 40.),
+                None if custom => swatch(account.wallpaper, 40.),
+                // No custom color yet: an empty tile with a plus.
+                None => swatch(Wallpaper::Plain, 40.)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(ic::PLUS, 16., theme::text_dim())),
+            };
+            let label: SharedString = wallpaper.map_or("Custom", Wallpaper::label).into();
             div()
                 .id(("chat-wallpaper", ix))
                 .map(tab_button)
@@ -114,16 +121,19 @@ impl Hotline {
                         .rounded(px(12.))
                         .border_2()
                         .border_color(if selected { theme::accent() } else { theme::hexa(0x000000, 0.) })
-                        .child(swatch(wallpaper, 40.)),
+                        .child(tile),
                 )
                 .child(
                     div()
                         .text_size(px(11.))
                         .line_height(px(14.))
                         .text_color(if selected { theme::text() } else { theme::text_dim() })
-                        .child(wallpaper.label()),
+                        .child(label),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.edit_look(cx, |a| a.wallpaper = wallpaper)))
+                .on_click(cx.listener(move |this, _, window, cx| match wallpaper {
+                    Some(wallpaper) => this.edit_look(cx, |a| a.wallpaper = wallpaper),
+                    None => this.open_colour_picker(Target::Account, window, cx),
+                }))
         });
         rows.push(
             div()

@@ -708,6 +708,9 @@ impl Hotline {
             ),
             self.reactions_section(cx),
         ]
+        .into_iter()
+        .chain(self.call_devices_section(cx))
+        .collect()
     }
 
     /// The account's quick reaction (kept by Telegram) and what double-click does here.

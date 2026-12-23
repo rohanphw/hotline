@@ -2,6 +2,7 @@
 //! message text size. Kept in prefs per Telegram account and, for themes,
 //! per chat. Nothing here is sent to Telegram.
 
+mod picker;
 mod view;
 
 use std::{cell::Cell, collections::HashMap};
@@ -12,8 +13,11 @@ use serde_json::{Map, Value, json};
 use super::{Hotline, Menu, MenuTarget, native_menu};
 use crate::theme;
 
+pub(super) use picker::Picker;
 pub(super) use view::backdrop;
 
+/// A flat chat background. The named ones have a light and a dark shade;
+/// `Custom` is one opaque `0xRRGGBB` the user picked, the same in both.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Wallpaper {
     #[default]
@@ -25,8 +29,10 @@ pub enum Wallpaper {
     Rose,
     Amber,
     Graphite,
+    Custom(u32),
 }
 
+/// The named choices, in the order Settings and the chat menu list them.
 pub const WALLPAPERS: [Wallpaper; 8] = [
     Wallpaper::Plain,
     Wallpaper::Midnight,
@@ -39,7 +45,16 @@ pub const WALLPAPERS: [Wallpaper; 8] = [
 ];
 
 impl Wallpaper {
-    pub fn key(self) -> &'static str {
+    /// The saved form: the name for a named background (unchanged from
+    /// earlier versions), `#rrggbb` for a custom one.
+    pub fn key(self) -> String {
+        match self {
+            Wallpaper::Custom(rgb) => hex_text(rgb).to_ascii_lowercase(),
+            named => named.name().to_string(),
+        }
+    }
+
+    fn name(self) -> &'static str {
         match self {
             Wallpaper::Plain => "plain",
             Wallpaper::Midnight => "midnight",
@@ -49,11 +64,19 @@ impl Wallpaper {
             Wallpaper::Rose => "rose",
             Wallpaper::Amber => "amber",
             Wallpaper::Graphite => "graphite",
+            Wallpaper::Custom(_) => "custom",
         }
     }
 
     pub fn from_key(key: &str) -> Option<Wallpaper> {
-        WALLPAPERS.into_iter().find(|w| w.key() == key)
+        if key.starts_with('#') {
+            return parse_hex(key).map(Wallpaper::Custom);
+        }
+        WALLPAPERS.into_iter().find(|w| w.name() == key)
+    }
+
+    pub fn is_custom(self) -> bool {
+        matches!(self, Wallpaper::Custom(_))
     }
 
     pub fn label(self) -> &'static str {
@@ -66,29 +89,32 @@ impl Wallpaper {
             Wallpaper::Rose => "Rose",
             Wallpaper::Amber => "Amber",
             Wallpaper::Graphite => "Graphite",
+            Wallpaper::Custom(_) => "Custom",
         }
     }
 
-    /// Top and bottom of the gradient. `None` leaves the plain panel.
-    pub fn colors(self, light: bool) -> Option<(u32, u32)> {
+    /// The flat fill, `0xRRGGBB`. `None` leaves the plain panel. Named
+    /// backgrounds are muted shades that keep bubbles and text readable.
+    pub fn colors(self, light: bool) -> Option<u32> {
         let (dark, bright) = match self {
             Wallpaper::Plain => return None,
-            Wallpaper::Midnight => ((0x10203f, 0x050810), (0xd9e5ff, 0xf4f7ff)),
-            Wallpaper::Meadow => ((0x12301c, 0x050c07), (0xd7efd2, 0xf3faf0)),
-            Wallpaper::Sunset => ((0x3d1d10, 0x110805), (0xffe0cc, 0xfff5ee)),
-            Wallpaper::Lavender => ((0x271a40, 0x0a0713), (0xe6dcfb, 0xf8f4ff)),
-            Wallpaper::Rose => ((0x3a1426, 0x10060b), (0xfcd8e6, 0xfff2f7)),
-            Wallpaper::Amber => ((0x3a2e0c, 0x100c04), (0xfdf0c4, 0xfffbea)),
-            Wallpaper::Graphite => ((0x26262a, 0x09090a), (0xe2e2e6, 0xf6f6f8)),
+            Wallpaper::Custom(rgb) => return Some(rgb & 0xffffff),
+            Wallpaper::Midnight => (0x172033, 0xdde5f1),
+            Wallpaper::Meadow => (0x16251b, 0xdde9d8),
+            Wallpaper::Sunset => (0x2a1d16, 0xf1e2d6),
+            Wallpaper::Lavender => (0x211b2e, 0xe6e0f1),
+            Wallpaper::Rose => (0x2a1821, 0xf1dee5),
+            Wallpaper::Amber => (0x272112, 0xefe6cb),
+            Wallpaper::Graphite => (0x2a2a2e, 0xd9d9de),
         };
         Some(if light { bright } else { dark })
     }
 
     /// The outgoing bubble that goes with this wallpaper as a chat theme.
-    /// `None` keeps the app's own bubble color.
+    /// `None` keeps the app's own bubble color, as a custom color does.
     pub fn bubble(self) -> Option<u32> {
         match self {
-            Wallpaper::Plain => None,
+            Wallpaper::Plain | Wallpaper::Custom(_) => None,
             Wallpaper::Midnight => Some(0x2f6fe4),
             Wallpaper::Meadow => Some(0x2f9e57),
             Wallpaper::Sunset => Some(0xdc6328),
@@ -110,6 +136,7 @@ impl Wallpaper {
             Wallpaper::Rose => "🔴",
             Wallpaper::Amber => "🟡",
             Wallpaper::Graphite => "⚫",
+            Wallpaper::Custom(_) => "🎨",
         }
     }
 
@@ -123,11 +150,52 @@ impl Wallpaper {
             Wallpaper::Rose => "theme:rose",
             Wallpaper::Amber => "theme:amber",
             Wallpaper::Graphite => "theme:graphite",
+            Wallpaper::Custom(_) => THEME_CUSTOM,
         }
     }
 }
 
+/// `#RRGGBB`, as the picker shows it.
+pub fn hex_text(rgb: u32) -> String {
+    format!("#{:06X}", rgb & 0xffffff)
+}
+
+/// Exactly six hex digits, with or without a leading `#`; spaces around
+/// are ignored. Anything else is not a color.
+pub fn parse_hex(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let digits = text.strip_prefix('#').unwrap_or(text);
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
+/// Relative luminance (WCAG) of an opaque `0xRRGGBB`.
+fn luminance(rgb: u32) -> f32 {
+    let channel = |shift: u32| {
+        let c = ((rgb >> shift) & 0xff) as f32 / 255.;
+        if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+/// WCAG contrast ratio between two opaque colors.
+fn contrast(a: u32, b: u32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Dim text drawn straight onto a background of `rgb`: dark on light fills,
+/// light on dark ones, whichever reads better.
+pub fn ink_on(rgb: u32) -> u32 {
+    const DARK: u32 = 0x1c1c20;
+    const LIGHT: u32 = 0xf0f0f4;
+    if contrast(rgb, DARK) >= contrast(rgb, LIGHT) { DARK } else { LIGHT }
+}
+
 const THEME_DEFAULT: &str = "theme:default";
+const THEME_CUSTOM: &str = "theme:custom";
 
 /// A chat-menu id naming a theme: `Some(None)` returns the chat to the
 /// account's style, `Some(Some(w))` gives it its own.
@@ -315,6 +383,12 @@ impl Look {
         self.bubble.map(theme::hex).unwrap_or(theme::bubble_out())
     }
 
+    /// Color for dim text drawn straight onto this chat's background, such
+    /// as "Loading…". `None` on the plain panel: use the usual token.
+    pub fn ink(&self) -> Option<Rgba> {
+        self.wallpaper.colors(theme::is_light()).map(|rgb| theme::hex(ink_on(rgb)))
+    }
+
     /// Photos inside a bubble sit 4 points in from its corner.
     pub fn media_radius(&self) -> f32 {
         (self.shape.radii().0 - 4.).max(4.)
@@ -407,14 +481,25 @@ impl Hotline {
             let item = native_menu::Item::new(w.menu_id(), w.label(), check(chosen == Some(w)));
             if chosen == Some(w) { item } else { item.emoji(w.emoji()) }
         }));
+        let custom = chosen.is_some_and(Wallpaper::is_custom);
+        themes.push(native_menu::Item::separator());
+        let custom_item = native_menu::Item::new(THEME_CUSTOM, "Custom Color…", check(custom));
+        themes.push(if custom { custom_item } else { custom_item.emoji(Wallpaper::Custom(0).emoji()) });
         let title = match chosen {
+            Some(Wallpaper::Custom(rgb)) => format!("Chat Theme: {}", hex_text(rgb)),
             Some(w) => format!("Chat Theme: {}", w.label()),
             None => "Chat Theme".to_string(),
         };
         items.insert(at, native_menu::Item::new("theme", title, "paintpalette").submenu(themes));
-        if !native_menu::popup(window, cx, items, move |this, key, window, cx| match theme_choice(key) {
-            Some(theme) => this.set_chat_theme(id, theme, cx),
-            None => this.chat_menu_action(id, key, window, cx),
+        if !native_menu::popup(window, cx, items, move |this, key, window, cx| {
+            if key == THEME_CUSTOM {
+                this.open_colour_picker(picker::Target::Chat(id), window, cx);
+                return;
+            }
+            match theme_choice(key) {
+                Some(theme) => this.set_chat_theme(id, theme, cx),
+                None => this.chat_menu_action(id, key, window, cx),
+            }
         }) {
             self.menu = Some(Menu { position: event.position, target: MenuTarget::Chat(id) });
             cx.notify();
@@ -565,10 +650,12 @@ mod tests {
         assert_eq!(theme_choice(THEME_DEFAULT), Some(None));
         for w in WALLPAPERS {
             assert_eq!(theme_choice(w.menu_id()), Some(Some(w)));
-            assert_eq!(Wallpaper::from_key(w.key()), Some(w));
+            assert_eq!(Wallpaper::from_key(&w.key()), Some(w));
         }
         assert_eq!(theme_choice("mute"), None);
         assert_eq!(theme_choice("theme"), None);
+        // The custom item opens the picker; it never sets a theme by itself.
+        assert_eq!(theme_choice(THEME_CUSTOM), None);
     }
 
     #[test]
@@ -580,5 +667,117 @@ mod tests {
             assert_eq!(w.bubble().is_none(), plain);
             assert!(plain || w.colors(false) != w.colors(true));
         }
+    }
+
+    #[test]
+    fn saved_named_keys_still_load_as_before() {
+        let keys = ["plain", "midnight", "meadow", "sunset", "lavender", "rose", "amber", "graphite"];
+        for (key, w) in keys.into_iter().zip(WALLPAPERS) {
+            assert_eq!(Wallpaper::from_key(key), Some(w));
+            assert_eq!(w.key(), key);
+        }
+        // Prior named per-chat themes keep their outgoing bubbles.
+        let bubbles = [None, Some(0x2f6fe4), Some(0x2f9e57), Some(0xdc6328), Some(0x7b5cf0), Some(0xd6457f), Some(0xb7791f), Some(0x55555e)];
+        for (w, bubble) in WALLPAPERS.into_iter().zip(bubbles) {
+            assert_eq!(w.bubble(), bubble);
+        }
+        let old = json!({"777": {"wallpaper": "sunset", "shape": "round", "text": 15, "chats": {"5": "meadow"}}});
+        let looks = Looks::from_json(&old);
+        assert_eq!(looks.look(ME, 1).wallpaper, Wallpaper::Sunset);
+        assert_eq!(looks.look(ME, 5).out(), theme::hex(0x2f9e57));
+        assert_eq!(looks.to_json(), old);
+    }
+
+    #[test]
+    fn named_backgrounds_are_flat_muted_and_distinct_from_bubbles() {
+        for w in WALLPAPERS.into_iter().filter(|w| *w != Wallpaper::Plain) {
+            let (dark, light) = (w.colors(false).unwrap(), w.colors(true).unwrap());
+            assert!(luminance(dark) < 0.05, "{w:?} dark shade too bright");
+            assert!(luminance(light) > 0.6, "{w:?} light shade too dim");
+            // Incoming bubbles stay visible on the background.
+            assert_ne!(dark, 0x1c1c1f);
+            assert_ne!(light, 0xeeeef1);
+        }
+    }
+
+    #[test]
+    fn custom_colors_parse_strictly_and_round_trip() {
+        assert_eq!(parse_hex("#3A5A80"), Some(0x3a5a80));
+        assert_eq!(parse_hex("3a5a80"), Some(0x3a5a80));
+        assert_eq!(parse_hex("  #ffffff "), Some(0xffffff));
+        for bad in ["", "#", "#fff", "#12345", "#1234567", "#12345g", "##123456", "#12 456", "0x123456", "#ＡＢＣＤＥＦ", "+12345"] {
+            assert_eq!(parse_hex(bad), None, "{bad:?}");
+        }
+        assert_eq!(hex_text(0x0a0b0c), "#0A0B0C");
+        assert_eq!(hex_text(0xff_123456), "#123456");
+
+        let custom = Wallpaper::Custom(0x3a5a80);
+        assert_eq!(custom.key(), "#3a5a80");
+        assert_eq!(Wallpaper::from_key("#3a5a80"), Some(custom));
+        assert_eq!(Wallpaper::from_key("#3A5A80"), Some(custom));
+        assert_eq!(Wallpaper::from_key("#nothex"), None);
+        assert_eq!(Wallpaper::from_key("custom"), None);
+        // One opaque color in both modes, and the bubble stays the app's.
+        assert_eq!((custom.colors(true), custom.colors(false)), (Some(0x3a5a80), Some(0x3a5a80)));
+        assert_eq!(custom.bubble(), None);
+    }
+
+    #[test]
+    fn custom_backgrounds_persist_per_account_and_chat() {
+        let mut looks = Looks::default();
+        looks.edit(ME, |a| {
+            a.wallpaper = Wallpaper::Custom(0x101820);
+            a.chats.insert(-1001, Wallpaper::Custom(0xf0e0d0));
+            a.chats.insert(7, Wallpaper::Rose);
+        });
+        looks.edit(OTHER, |a| a.wallpaper = Wallpaper::Custom(0xabcdef));
+        let back = Looks::from_json(&serde_json::from_str(&looks.to_json().to_string()).unwrap());
+        assert_eq!(back, looks);
+        assert_eq!(back.look(ME, 1).wallpaper, Wallpaper::Custom(0x101820));
+        assert_eq!(back.look(ME, -1001).wallpaper, Wallpaper::Custom(0xf0e0d0));
+        assert_eq!(back.look(OTHER, -1001).wallpaper, Wallpaper::Custom(0xabcdef));
+        assert_eq!(back.chat_theme(OTHER, -1001), None);
+
+        // A custom background alone leaves the bubble on the app accent,
+        // a named chat theme still brings its own.
+        assert_eq!(back.look(ME, 1).out(), theme::bubble_out());
+        assert_eq!(back.look(ME, -1001).bubble, None);
+        assert_eq!(back.look(ME, 7).bubble, Some(0xd6457f));
+
+        let damaged = json!({"777": {"wallpaper": "#12345", "chats": {"1": "#zzzzzz", "2": "#00ff00"}}});
+        let account = Looks::from_json(&damaged).account(ME);
+        assert_eq!(account.wallpaper, Wallpaper::Plain);
+        assert_eq!(account.chats, HashMap::from([(2, Wallpaper::Custom(0x00ff00))]));
+    }
+
+    #[test]
+    fn resetting_custom_backgrounds_falls_back() {
+        let mut looks = Looks::default();
+        looks.edit(ME, |a| {
+            a.wallpaper = Wallpaper::Custom(0x223344);
+            a.chats.insert(3, Wallpaper::Custom(0x556677));
+        });
+        // The chat goes back to the account's background.
+        assert!(looks.edit(ME, |a| {
+            a.chats.remove(&3);
+        }));
+        assert_eq!(looks.look(ME, 3).wallpaper, Wallpaper::Custom(0x223344));
+        // The account goes back to plain, and the entry is dropped.
+        assert!(looks.edit(ME, |a| a.wallpaper = Wallpaper::Plain));
+        assert_eq!(looks, Looks::default());
+    }
+
+    #[test]
+    fn ink_stays_readable_on_any_background() {
+        for rgb in [0x000000, 0xffffff, 0x808080, 0x777777, 0xff0000, 0x00ff00, 0x0000ff, 0xffff00, 0x3a5a80, 0xefe6cb] {
+            assert!(contrast(rgb, ink_on(rgb)) >= 3., "{rgb:06x}");
+        }
+        for grey in 0..=255u32 {
+            let rgb = grey * 0x010101;
+            assert!(contrast(rgb, ink_on(rgb)) >= 3.5, "{rgb:06x}");
+        }
+        assert_eq!(ink_on(0xffffff), 0x1c1c20);
+        assert_eq!(ink_on(0x000000), 0xf0f0f4);
+        assert_eq!(Look::default().ink(), None);
     }
 }

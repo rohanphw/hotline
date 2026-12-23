@@ -41,6 +41,84 @@ file(GLOB tgcalls_sources
 list(FILTER tgcalls_sources EXCLUDE REGEX
     "Test\\.cpp$|/VideoCameraCapturer\\.mm$|/VideoMetalView\\.mm$|/VideoMetalViewMac\\.mm$|/VideoCaptureView\\.mm$|/VideoSampleBufferView\\.mm$|/VideoSampleBufferViewMac\\.mm$|/CustomExternalCapturer\\.mm$|/DesktopCaptureSourceViewMac\\.mm$")
 
+# The pinned tgcalls v2 engines ignore Config::enableNS and always run noise
+# suppression in 1:1 calls. Build patched copies of the two registered engines
+# in the build tree, leaving the checkout untouched. Only noise suppression is
+# changed: echo cancellation and gain control keep their upstream settings.
+# Every anchor must occur exactly once, so an incompatible tgcalls fails here.
+function(hc_patch_once file anchor replacement)
+    string(FIND "${hc_src}" "${anchor}" first)
+    string(FIND "${hc_src}" "${anchor}" last REVERSE)
+    if(first EQUAL -1 OR NOT first EQUAL last)
+        message(FATAL_ERROR "tgcalls ${file}: noise suppression patch does not apply (anchor not found exactly once)")
+    endif()
+    string(REPLACE "${anchor}" "${replacement}" patched "${hc_src}")
+    set(hc_src "${patched}" PARENT_SCOPE)
+endfunction()
+
+set(hc_patched_dir "${CMAKE_CURRENT_BINARY_DIR}/tgcalls-patched/v2")
+set(hc_patched_sources)
+foreach(name InstanceV2Impl InstanceV2ReferenceImpl)
+    set(upstream "${tg}/v2/${name}.cpp")
+    if(NOT EXISTS "${upstream}")
+        message(FATAL_ERROR "tgcalls: ${upstream} is missing")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${upstream}")
+    file(READ "${upstream}" hc_src)
+    string(FIND "${hc_src}" "_enableNoiseSuppression" existing)
+    if(NOT existing EQUAL -1)
+        message(FATAL_ERROR "tgcalls ${name}.cpp already defines _enableNoiseSuppression; update the patch")
+    endif()
+    if(name STREQUAL "InstanceV2Impl")
+        hc_patch_once(${name}
+            "        std::shared_ptr<Threads> threads\n    ) :\n"
+            "        std::shared_ptr<Threads> threads,\n        bool enableNoiseSuppression = true\n    ) :\n")
+        hc_patch_once(${name}
+            "            audioOptions.noise_suppression = true;\n"
+            "            audioOptions.noise_suppression = enableNoiseSuppression;\n")
+        hc_patch_once(${name}
+            "                            outgoingAudioContent.value(),\n                            _threads\n"
+            "                            outgoingAudioContent.value(),\n                            _threads,\n                            _enableNoiseSuppression\n")
+        hc_patch_once(${name}
+            "    _enableStunMarking(descriptor.config.enableStunMarking),\n"
+            "    _enableStunMarking(descriptor.config.enableStunMarking),\n    _enableNoiseSuppression(descriptor.config.enableNS),\n")
+        hc_patch_once(${name}
+            "    bool _enableStunMarking = false;\n"
+            "    bool _enableStunMarking = false;\n    bool _enableNoiseSuppression = true;\n")
+    else()
+        hc_patch_once(${name}
+            "    _enableP2P(descriptor.config.enableP2P),\n"
+            "    _enableP2P(descriptor.config.enableP2P),\n    _enableNoiseSuppression(descriptor.config.enableNS),\n")
+        hc_patch_once(${name}
+            "    bool _enableP2P = false;\n"
+            "    bool _enableP2P = false;\n    bool _enableNoiseSuppression = true;\n")
+        hc_patch_once(${name}
+            "            webrtc::AudioOptions audioSourceOptions;\n"
+            "            webrtc::AudioOptions audioSourceOptions;\n            audioSourceOptions.noise_suppression = _enableNoiseSuppression;\n")
+    endif()
+    # Copy only when different so a reconfigure does not force a rebuild.
+    file(WRITE "${hc_patched_dir}/${name}.cpp.tmp" "${hc_src}")
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${hc_patched_dir}/${name}.cpp.tmp" "${hc_patched_dir}/${name}.cpp"
+        RESULT_VARIABLE hc_copy_result)
+    file(REMOVE "${hc_patched_dir}/${name}.cpp.tmp")
+    if(NOT hc_copy_result EQUAL 0)
+        message(FATAL_ERROR "tgcalls: could not write patched ${name}.cpp")
+    endif()
+    list(APPEND hc_patched_sources "${hc_patched_dir}/${name}.cpp")
+endforeach()
+list(LENGTH tgcalls_sources hc_before)
+list(FILTER tgcalls_sources EXCLUDE REGEX "/v2/(InstanceV2Impl|InstanceV2ReferenceImpl)\\.cpp$")
+list(LENGTH tgcalls_sources hc_after)
+math(EXPR hc_removed "${hc_before} - ${hc_after}")
+if(NOT hc_removed EQUAL 2)
+    message(FATAL_ERROR "tgcalls: expected to replace 2 v2 engine sources, replaced ${hc_removed}")
+endif()
+list(APPEND tgcalls_sources ${hc_patched_sources})
+# Same-directory includes ("SignalingEncryption.h") still resolve to upstream v2.
+set_source_files_properties(${hc_patched_sources} PROPERTIES COMPILE_OPTIONS "-iquote;${tg}/v2")
+
 add_library(hotline_calls STATIC hotline_calls.mm broadcast_audio.cpp ${tgcalls_sources})
 target_include_directories(hotline_calls PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
