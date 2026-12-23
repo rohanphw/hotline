@@ -351,10 +351,10 @@ impl Hotline {
     pub(in crate::ui) fn music_row(&self, message: &Message, outgoing: bool, cx: &mut Context<Self>) -> AnyElement {
         let Some(entry) = Entry::of(message) else { return div().into_any_element() };
         let id = message.id;
-        let accent: Rgba = if outgoing { theme::hex(0xffffff) } else { theme::ACCENT };
-        let dim: Rgba = if outgoing { theme::OUT_DIM } else { theme::TEXT_DIM };
+        let accent: Rgba = if outgoing { theme::hex(0xffffff) } else { theme::accent() };
+        let dim: Rgba = if outgoing { theme::out_dim() } else { theme::text_dim() };
         let rest: Rgba = if outgoing { theme::hexa(0xffffff, 0.3) } else { theme::hexa(0xffffff, 0.16) };
-        let on_button: Rgba = if outgoing { theme::BUBBLE_OUT } else { theme::hex(0xffffff) };
+        let on_button: Rgba = if outgoing { crate::ui::appearance::current().out() } else { theme::hex(0xffffff) };
 
         let current = self.player.music.as_ref().is_some_and(|m| m.entry.message_id == id);
         let snapshot = current.then(|| self.player.audio.snapshot());
@@ -394,7 +394,7 @@ impl Hotline {
             .rounded_full()
             .overflow_hidden()
             .cursor_pointer()
-            .bg(if outgoing { theme::hex(0xffffff) } else { theme::ACCENT })
+            .bg(if outgoing { theme::hex(0xffffff) } else { theme::accent() })
             .hover(|s| s.opacity(0.9))
             .active(|s| s.opacity(0.75))
             .children(cover)
@@ -480,14 +480,14 @@ impl Hotline {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .hover(|s| s.bg(theme::hexa(0xffffff, 0.07)))
+                .hover(|s| s.bg(theme::overlay(0.07)))
                 .active(|s| s.opacity(0.7))
         };
-        let previous = small("music-previous").child(glyph(Glyph::Previous, 16., theme::TEXT_DIM)).on_click(cx.listener(|this, _, _, cx| {
+        let previous = small("music-previous").child(glyph(Glyph::Previous, 16., theme::text_dim())).on_click(cx.listener(|this, _, _, cx| {
             cx.stop_propagation();
             this.skip_music(false, cx);
         }));
-        let next = small("music-next").child(glyph(Glyph::Next, 16., theme::TEXT_DIM)).on_click(cx.listener(|this, _, _, cx| {
+        let next = small("music-next").child(glyph(Glyph::Next, 16., theme::text_dim())).on_click(cx.listener(|this, _, _, cx| {
             cx.stop_propagation();
             this.skip_music(true, cx);
         }));
@@ -500,7 +500,7 @@ impl Hotline {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .bg(theme::ACCENT)
+            .bg(theme::accent())
             .hover(|s| s.opacity(0.9))
             .active(|s| s.opacity(0.75))
             .child(if playing {
@@ -514,7 +514,7 @@ impl Hotline {
             }));
         let repeat_button = small("music-repeat")
             .relative()
-            .child(glyph(Glyph::Repeat, 16., if repeat == Repeat::Off { theme::TEXT_FAINT } else { theme::ACCENT }))
+            .child(glyph(Glyph::Repeat, 16., if repeat == Repeat::Off { theme::text_faint() } else { theme::accent() }))
             .when(repeat == Repeat::One, |b| {
                 b.child(
                     div()
@@ -523,7 +523,7 @@ impl Hotline {
                         .bottom(px(2.))
                         .text_size(px(8.5))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(theme::ACCENT)
+                        .text_color(theme::accent())
                         .child("1"),
                 )
             })
@@ -541,12 +541,12 @@ impl Hotline {
             .flex()
             .items_center()
             .justify_center()
-            .bg(theme::FIELD)
+            .bg(theme::field())
             .text_size(px(12.))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(if (self.player.audio.speed() - 1.).abs() < 0.01 { theme::TEXT_DIM } else { theme::ACCENT })
+            .text_color(if (self.player.audio.speed() - 1.).abs() < 0.01 { theme::text_dim() } else { theme::accent() })
             .cursor_pointer()
-            .hover(|s| s.bg(theme::RAISED))
+            .hover(|s| s.bg(theme::raised()))
             .active(|s| s.opacity(0.7))
             .child(speed_label(self.player.audio.speed()))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -565,9 +565,9 @@ impl Hotline {
             .flex()
             .items_center()
             .border_b_1()
-            .border_color(theme::HAIRLINE)
+            .border_color(theme::hairline())
             .cursor_pointer()
-            .hover(|s| s.bg(theme::hexa(0xffffff, 0.025)))
+            .hover(|s| s.bg(theme::overlay(0.025)))
             .child(previous)
             .child(toggle)
             .child(next)
@@ -581,10 +581,10 @@ impl Hotline {
                     .gap(px(8.))
                     .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(now.entry.title.clone()))
                     .when(!now.entry.performer.is_empty(), |row| {
-                        row.child(div().truncate().text_size(px(12.5)).text_color(theme::TEXT_DIM).child(now.entry.performer.clone()))
+                        row.child(div().truncate().text_size(px(12.5)).text_color(theme::text_dim()).child(now.entry.performer.clone()))
                     }),
             )
-            .child(div().flex_none().text_size(px(12.)).text_color(theme::TEXT_FAINT).child(time))
+            .child(div().flex_none().text_size(px(12.)).text_color(theme::text_faint()).child(time))
             .child(repeat_button)
             .child(speed)
             .child(icon_button("now-playing-close", ic::CLOSE, 28.).on_click(cx.listener(|this, _, _, cx| {
@@ -594,7 +594,7 @@ impl Hotline {
             // Progress along the bottom edge; it can be dragged.
             .child(
                 div().absolute().left_0().bottom(px(-6.)).w_full().h(px(12.)).child(
-                    seek_bar(Seek::Music(id), fraction, None, theme::ACCENT.into(), theme::hexa(0xffffff, 0.0).into(), false, cx)
+                    seek_bar(Seek::Music(id), fraction, None, theme::accent().into(), theme::overlay(0.0).into(), false, cx)
                         .size_full(),
                 ),
             )

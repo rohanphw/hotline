@@ -261,12 +261,12 @@ impl Hotline {
         let later = version.to_owned();
         let install = version.to_owned();
         let toast = div().occlude().flex().items_center().gap(px(10.)).pl(px(14.)).pr(px(9.)).py(px(9.))
-            .rounded(px(theme::RADIUS_TOAST)).bg(theme::RAISED).border_1().border_color(theme::EDGE).shadow_lg()
+            .rounded(px(theme::RADIUS_TOAST)).bg(theme::raised()).border_1().border_color(theme::edge()).shadow_lg()
             .text_size(px(13.))
-            .child(badge(ic::DOWNLOAD, theme::LINK))
+            .child(badge(ic::DOWNLOAD, theme::link()))
             .child(div().max_w(px(280.)).truncate().font_weight(FontWeight::MEDIUM).child(format!("Hotline {version} is available")))
             .child(div().id("update-later").map(tab_button).px(px(8.)).py(px(5.)).cursor_pointer()
-                .text_color(theme::TEXT_DIM).hover(|s| s.text_color(theme::TEXT)).child("Later")
+                .text_color(theme::text_dim()).hover(|s| s.text_color(theme::text())).child("Later")
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.updater.later = Some(later.clone());
                     cx.notify();
@@ -329,7 +329,7 @@ impl Hotline {
                     .flex()
                     .items_center()
                     .gap(px(9.))
-                    .child(badge(ic::ALERT, theme::DANGER))
+                    .child(badge(ic::ALERT, theme::danger()))
                     .child(title("Update failed".into()))
                     .child(icon_button("update-dismiss", ic::CLOSE, 24.).on_click(cx.listener(|this, _, _, cx| {
                         this.updater.dismissed = true;
@@ -347,7 +347,7 @@ impl Hotline {
                             .min_w_0()
                             .text_size(px(12.))
                             .line_height(px(16.))
-                            .text_color(theme::TEXT_DIM)
+                            .text_color(theme::text_dim())
                             .line_clamp(3)
                             .child(SharedString::from(message.to_string())),
                     )
@@ -360,12 +360,12 @@ impl Hotline {
                             .rounded_full()
                             .flex()
                             .items_center()
-                            .bg(theme::ACCENT_SOFT)
+                            .bg(theme::accent_soft())
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::ACCENT)
+                            .text_color(theme::accent())
                             .cursor_pointer()
-                            .hover(|s| s.bg(theme::hexa(0x3b8bff, 0.26)))
+                            .hover(|s| s.bg(theme::accent_alpha(0.26)))
                             .child("Retry")
                             .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(true, cx))),
                     ),
@@ -381,7 +381,7 @@ enum Bar {
 }
 
 fn card() -> Div {
-    div().w_full().px(px(12.)).py(px(11.)).rounded(px(14.)).bg(theme::FIELD).flex().flex_col().gap(px(9.))
+    div().w_full().px(px(12.)).py(px(11.)).rounded(px(14.)).bg(theme::field()).flex().flex_col().gap(px(9.))
 }
 
 /// Small round tinted icon that leads the card.
@@ -402,8 +402,8 @@ fn title(text: SharedString) -> Div {
 }
 
 fn progress_card(path: &'static str, heading: String, trailing: Option<String>, bar: Bar, detail: String) -> Div {
-    let track = div().w_full().h(px(4.)).rounded_full().bg(theme::hexa(0xffffff, 0.08)).overflow_hidden();
-    let fill = || div().h_full().rounded_full().bg(theme::ACCENT);
+    let track = div().w_full().h(px(4.)).rounded_full().bg(theme::overlay(0.08)).overflow_hidden();
+    let fill = || div().h_full().rounded_full().bg(theme::accent());
     let track = match bar {
         // Never narrower than the bar is tall, so the start reads as a dot
         // rather than nothing.
@@ -420,14 +420,14 @@ fn progress_card(path: &'static str, heading: String, trailing: Option<String>, 
     };
     card()
         .child(
-            div().flex().items_center().gap(px(9.)).child(badge(path, theme::ACCENT)).child(title(heading.into())).children(
+            div().flex().items_center().gap(px(9.)).child(badge(path, theme::accent())).child(title(heading.into())).children(
                 trailing.map(|text| {
-                    div().flex_none().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(theme::TEXT_DIM).child(text)
+                    div().flex_none().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(theme::text_dim()).child(text)
                 }),
             ),
         )
         .child(track)
-        .child(div().text_size(px(11.5)).text_color(theme::TEXT_DIM).child(detail))
+        .child(div().text_size(px(11.5)).text_color(theme::text_dim()).child(detail))
 }
 
 #[cfg(test)]

@@ -74,6 +74,9 @@ pub fn seed() -> Vec<(i64, Vec<Value>)> {
     let say = |n: i64, topic: i64, sender: i64, date: i64, body: &str| message(n * STEP, topic, sender, date, text(body));
     let mut mention = say(9, 5, 2, t - 3 * h, "@you seeing it too on an M1 Air.");
     mention["contains_unread_mention"] = json!(true);
+    // Kenji's reaction in Bug reports hasn't been seen yet.
+    let mut asked = say(7, 5, ME, t - 2 * d + 5 * m, "Can you send a screen recording? Which build?");
+    super::reactions::mark_unread(&mut asked, "👍", 5);
     let messages = vec![
         say(1, 1, 4, t - 3 * d, "Welcome to the Hotline beta group! Topics keep things tidy: bugs, design, releases."),
         created(2, ME, t - 3 * d + h, "Announcements", 0xFB6F5F),
@@ -81,7 +84,7 @@ pub fn seed() -> Vec<(i64, Vec<Value>)> {
         message(4 * STEP, 2, ME, t - 3 * d + h + 2 * m, json!({"@type": "messageForumTopicIsClosedToggled", "is_closed": true})),
         created(5, 5, t - 2 * d, "Bug reports", 0x8EEE98),
         say(6, 5, 5, t - 2 * d + m, "Scrolling up in a long chat sometimes jumps by a page."),
-        say(7, 5, ME, t - 2 * d + 5 * m, "Can you send a screen recording? Which build?"),
+        asked,
         say(8, 5, 5, t - 2 * d + 9 * m, "0.3.0. Recording coming soon."),
         mention,
         say(10, 5, 9, t - 2 * h, "Same here when the window is narrow."),
@@ -196,13 +199,14 @@ fn topic(meta: &Value, messages: &[Value]) -> Value {
     let last = own.last().copied().cloned();
     let unread = own.iter().filter(|m| !flag(&m["is_outgoing"]) && int(&m["id"]) > read).count();
     let mentions = own.iter().filter(|m| flag(&m["contains_unread_mention"])).count();
+    let reactions = super::reactions::unread_count(own.iter().copied());
     let pinned = int(&meta["pinned"]);
     let order = if pinned > 0 { i64::MAX / 2 - pinned } else { last.as_ref().map(|m| int(&m["id"])).unwrap_or(0) };
     json!({
         "@type": "forumTopic", "info": info(meta, messages), "last_message": last, "order": order.to_string(),
         "is_pinned": pinned > 0, "unread_count": unread, "last_read_inbox_message_id": read,
         "last_read_outbox_message_id": own.iter().map(|m| int(&m["id"])).max().unwrap_or(0),
-        "unread_mention_count": mentions, "unread_reaction_count": 0, "unread_poll_vote_count": 0,
+        "unread_mention_count": mentions, "unread_reaction_count": reactions, "unread_poll_vote_count": 0,
         "notification_settings": settings(meta), "draft_message": meta["draft"].clone(),
     })
 }
@@ -213,9 +217,23 @@ fn topic_update(meta: &Value, messages: &[Value]) -> Value {
         "@type": "updateForumTopic", "chat_id": FORUM, "forum_topic_id": meta["id"], "is_pinned": full["is_pinned"],
         "last_read_inbox_message_id": full["last_read_inbox_message_id"],
         "last_read_outbox_message_id": full["last_read_outbox_message_id"],
-        "unread_mention_count": full["unread_mention_count"], "unread_reaction_count": 0, "unread_poll_vote_count": 0,
+        "unread_mention_count": full["unread_mention_count"], "unread_reaction_count": full["unread_reaction_count"], "unread_poll_vote_count": 0,
         "notification_settings": full["notification_settings"], "draft_message": full["draft_message"],
     })
+}
+
+/// After reactions were seen: each message's update, then the topics they were in.
+fn reactions_seen(mut seen: Vec<Value>, messages: &[Value], topics: &[Value]) -> Vec<Value> {
+    let mut touched: Vec<i64> = Vec::new();
+    for update in &seen {
+        if let Some(topic) = messages.iter().find(|m| int(&m["id"]) == int(&update["message_id"])).map(topic_of)
+            && !touched.contains(&topic)
+        {
+            touched.push(topic);
+        }
+    }
+    seen.extend(topics.iter().filter(|t| touched.contains(&int(&t["id"]))).map(|meta| topic_update(meta, messages)));
+    seen
 }
 
 /// Topics in list order: pinned ones as pinned, then the most recently active.
@@ -334,6 +352,8 @@ pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
             }
             "viewMessages" => {
                 let ids: Vec<i64> = request["message_ids"].as_array().into_iter().flatten().map(int).collect();
+                // Seeing a reaction to one of ours marks it seen, in its own topic.
+                let seen = super::reactions::clear(FORUM, messages, Some(&ids));
                 let mut updates = Vec::new();
                 for meta in topics.iter_mut() {
                     let topic_id = int(&meta["id"]);
@@ -345,6 +365,22 @@ pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
                         }
                         updates.push(topic_update(meta, messages));
                     }
+                }
+                let moved: Vec<Value> = updates.iter().map(|u| u["forum_topic_id"].clone()).collect();
+                let seen = reactions_seen(seen, messages, topics);
+                updates.extend(seen.into_iter().filter(|u| u["@type"] != "updateForumTopic" || !moved.contains(&u["forum_topic_id"])));
+                (ok(), updates)
+            }
+            "readAllChatReactions" | "readAllForumTopicReactions" => {
+                let only = (kind == "readAllForumTopicReactions").then_some(id);
+                if only.is_some_and(|id| !topics.iter().any(|t| int(&t["id"]) == id)) {
+                    return None;
+                }
+                let ids: Vec<i64> = messages.iter().filter(|m| only.is_none_or(|id| topic_of(m) == id)).map(|m| int(&m["id"])).collect();
+                let seen = super::reactions::clear(FORUM, messages, Some(&ids));
+                let mut updates = reactions_seen(seen, messages, topics);
+                if only.is_none() {
+                    updates.push(json!({"@type": "updateChatUnreadReactionCount", "chat_id": FORUM, "unread_reaction_count": 0}));
                 }
                 (ok(), updates)
             }
@@ -567,8 +603,12 @@ mod tests {
         let ids: Vec<i64> = history(&demo, 5).iter().map(|m| m["id"].as_i64().unwrap()).collect();
         let (_, updates) = ask(&demo, json!({"@type": "viewMessages", "chat_id": FORUM, "message_ids": ids,
             "source": {"@type": "messageSourceForumTopicHistory"}, "force_read": true}));
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0]["forum_topic_id"], 5);
+        let changed: Vec<&Value> = updates.iter().filter(|u| u["@type"] == "updateForumTopic").collect();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0]["forum_topic_id"], 5);
+        // Kenji's reaction there was seen too, and the topic says so.
+        assert_eq!(changed[0]["unread_reaction_count"], 0);
+        assert!(updates.iter().any(|u| u["@type"] == "updateMessageUnreadReactions" && u["unread_reaction_count"] == 0));
         let topics = list(&demo);
         assert_eq!(topics.iter().find(|t| t.id == 5).map(|t| (t.unread, t.mentions)), Some((0, 0)));
         assert_eq!(topics.iter().find(|t| t.id == 16).map(|t| t.unread), Some(2));

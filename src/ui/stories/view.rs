@@ -44,7 +44,7 @@ fn ringed(picture: Div, size: f32, unread: Option<bool>) -> Div {
             .rounded_full()
             .map(|ring| if unread { ring.bg(story_gradient()) } else { ring.bg(theme::hexa(0xffffff, 0.24)) }),
     )
-    .child(div().absolute().top(px(-gap)).left(px(-gap)).size(px(size + 2. * gap)).rounded_full().bg(theme::SURFACE))
+    .child(div().absolute().top(px(-gap)).left(px(-gap)).size(px(size + 2. * gap)).rounded_full().bg(theme::surface()))
     .child(picture)
 }
 
@@ -96,9 +96,9 @@ fn choice(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) ->
         .cursor_pointer()
         .map(|c| {
             if on {
-                c.bg(theme::ACCENT).text_color(gpui::white()).font_weight(FontWeight::SEMIBOLD)
+                c.bg(theme::accent()).text_color(gpui::white()).font_weight(FontWeight::SEMIBOLD)
             } else {
-                c.bg(theme::FIELD).text_color(theme::TEXT_DIM).hover(|s| s.bg(theme::RAISED).text_color(theme::TEXT))
+                c.bg(theme::field()).text_color(theme::text_dim()).hover(|s| s.bg(theme::raised()).text_color(theme::text()))
             }
         })
         .active(|s| s.opacity(0.8))
@@ -150,9 +150,9 @@ impl Hotline {
                 .bottom(px(-3.))
                 .size(px(22.))
                 .rounded_full()
-                .bg(if failed { theme::DANGER } else { theme::ACCENT })
+                .bg(if failed { theme::danger() } else { theme::accent() })
                 .border_2()
-                .border_color(theme::SURFACE)
+                .border_color(theme::surface())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -368,7 +368,7 @@ impl Hotline {
                         .justify_center()
                         .px(px(32.))
                         .text_center()
-                        .text_color(theme::TEXT_DIM)
+                        .text_color(theme::text_dim())
                         .child("This story can't be shown here yet. Open it on your phone."),
                 )
             })
@@ -657,7 +657,7 @@ impl Hotline {
         let store = &self.store;
         let story = self.stories.stories.get(&key);
         let title = |text: &'static str| {
-            div().px(px(14.)).pb(px(6.)).text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(theme::TEXT_FAINT).child(text)
+            div().px(px(14.)).pb(px(6.)).text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(theme::text_faint()).child(text)
         };
         let body: AnyElement = match sheet {
             Sheet::Reactions => {
@@ -683,7 +683,7 @@ impl Hotline {
                             .rounded(px(12.))
                             .text_size(px(24.))
                             .cursor_pointer()
-                            .when(on, |b| b.bg(theme::ACCENT_SOFT))
+                            .when(on, |b| b.bg(theme::accent_soft()))
                             .hover(|s| s.bg(theme::hexa(0xffffff, 0.08)))
                             .active(|s| s.opacity(0.7))
                             .child(SharedString::from(emoji.clone()))
@@ -697,8 +697,8 @@ impl Hotline {
                     // A forum was picked: which topic, General first.
                     Some(forum) => {
                         let back = sheet_row("story-share-back")
-                            .text_color(theme::TEXT_DIM)
-                            .child(icon(ic::CHEVRON_LEFT, 16., theme::TEXT_DIM))
+                            .text_color(theme::text_dim())
+                            .child(icon(ic::CHEVRON_LEFT, 16., theme::text_dim()))
                             .child(div().flex_1().min_w_0().truncate().child(
                                 store.chats.get(&forum).map(|c| c.title.clone()).unwrap_or_default(),
                             ))
@@ -709,7 +709,7 @@ impl Hotline {
                         std::iter::once(back)
                             .chain(topics.into_iter().enumerate().map(|(ix, topic)| {
                                 sheet_row(("story-share-topic", ix))
-                                    .child(div().text_color(theme::TEXT_FAINT).child("#"))
+                                    .child(div().text_color(theme::text_faint()).child("#"))
                                     .child(div().flex_1().min_w_0().truncate().child(self.topic_name(forum, topic)))
                                     .on_click(cx.listener(move |this, _, _, cx| this.share_story_send(forum, Some(topic), cx)))
                                     .into_any_element()
@@ -721,7 +721,7 @@ impl Hotline {
                                     .into_any_element()
                             }))
                             .chain(loading.then(|| {
-                                div().px(px(14.)).py(px(6.)).text_size(px(13.)).text_color(theme::TEXT_FAINT).child("Loading topics…").into_any_element()
+                                div().px(px(14.)).py(px(6.)).text_size(px(13.)).text_color(theme::text_faint()).child("Loading topics…").into_any_element()
                             }))
                             .collect()
                     }
@@ -758,8 +758,8 @@ impl Hotline {
                             .items_center()
                             .gap(px(8.))
                             .rounded_full()
-                            .bg(theme::FIELD)
-                            .child(icon(ic::SEARCH, 14., theme::TEXT_FAINT))
+                            .bg(theme::field())
+                            .child(icon(ic::SEARCH, 14., theme::text_faint()))
                             .child(div().flex_1().min_w_0().child(self.stories.share_search.clone())),
                     )
                     .child(div().id("story-share-list").max_h(px(260.)).overflow_y_scroll().px(px(4.)).children(rows))
@@ -788,7 +788,7 @@ impl Hotline {
                                     .child(
                                         div()
                                             .text_size(px(12.))
-                                            .text_color(theme::TEXT_DIM)
+                                            .text_color(theme::text_dim())
                                             .child(SharedString::from(model::ago(viewer.date, util::now()))),
                                     ),
                             )
@@ -799,14 +799,14 @@ impl Hotline {
                     .flex()
                     .flex_col()
                     .child(div().px(px(14.)).pb(px(6.)).font_weight(FontWeight::SEMIBOLD).child(heading))
-                    .children(error.clone().map(|e| div().px(px(14.)).pb(px(6.)).text_size(px(13.)).text_color(theme::DANGER).child(e)))
+                    .children(error.clone().map(|e| div().px(px(14.)).pb(px(6.)).text_size(px(13.)).text_color(theme::danger()).child(e)))
                     .child(div().id("story-viewers-list").max_h(px(300.)).overflow_y_scroll().px(px(4.)).children(rows))
                     .into_any_element()
             }
             Sheet::More => {
                 let mut rows: Vec<AnyElement> = Vec::new();
                 let item = |id: &'static str, glyph: &'static str, label: SharedString, danger: bool| {
-                    let color = if danger { theme::DANGER } else { theme::TEXT };
+                    let color = if danger { theme::danger() } else { theme::text() };
                     sheet_row(id).text_color(color).child(icon(glyph, 17., color)).child(div().flex_1().child(label))
                 };
                 if own {
@@ -857,7 +857,7 @@ impl Hotline {
                 .gap(px(10.))
                 .px(px(14.))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("Delete this story?"))
-                .child(div().text_size(px(13.)).text_color(theme::TEXT_DIM).child("It is removed for everyone. This can't be undone."))
+                .child(div().text_size(px(13.)).text_color(theme::text_dim()).child("It is removed for everyone. This can't be undone."))
                 .child(
                     div()
                         .flex()
@@ -872,9 +872,9 @@ impl Hotline {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .bg(theme::FIELD)
+                                .bg(theme::field())
                                 .cursor_pointer()
-                                .hover(|s| s.bg(theme::RAISED))
+                                .hover(|s| s.bg(theme::raised()))
                                 .child("Cancel")
                                 .on_click(cx.listener(|this, _, window, cx| this.close_story_sheet(window, cx))),
                         )
@@ -888,7 +888,8 @@ impl Hotline {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .bg(theme::DANGER)
+                                .bg(theme::danger())
+                                .text_color(gpui::white())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .cursor_pointer()
                                 .hover(|s| s.opacity(0.9))
@@ -908,8 +909,8 @@ impl Hotline {
             .rounded_t(px(theme::RADIUS_PANEL))
             .bg(theme::hexa(0x16161a, 0.97))
             .border_t_1()
-            .border_color(theme::EDGE)
-            .text_color(theme::TEXT)
+            .border_color(theme::edge())
+            .text_color(theme::text())
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(body);
         // Positioned by a wrapper: the rise moves the panel itself.
@@ -954,16 +955,16 @@ impl Hotline {
     fn render_story_composer(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let composer = self.stories.composer.as_ref()?;
         let name: SharedString = composer.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into();
-        let preview = div().w_full().h(px(240.)).flex_none().relative().rounded(px(14.)).overflow_hidden().bg(theme::FIELD).map(|p| {
+        let preview = div().w_full().h(px(240.)).flex_none().relative().rounded(px(14.)).overflow_hidden().bg(theme::field()).map(|p| {
             if composer.video {
                 let length = composer.probe.as_ref().and_then(|v| v.duration()).map(|d| util::duration(d.round() as i32));
-                p.flex().flex_col().items_center().justify_center().gap(px(8.)).child(icon(ic::VIDEO, 34., theme::TEXT_DIM)).child(
+                p.flex().flex_col().items_center().justify_center().gap(px(8.)).child(icon(ic::VIDEO, 34., theme::text_dim())).child(
                     div()
                         .max_w_full()
                         .px(px(16.))
                         .truncate()
                         .text_size(px(13.))
-                        .text_color(theme::TEXT_DIM)
+                        .text_color(theme::text_dim())
                         .child(match length {
                             Some(length) => SharedString::from(format!("{name} · {length}")),
                             None => name.clone(),
@@ -974,7 +975,7 @@ impl Hotline {
             }
         });
 
-        let label = |text: &'static str| div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(theme::TEXT_FAINT).child(text);
+        let label = |text: &'static str| div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(theme::text_faint()).child(text);
         let privacy = div().flex().flex_wrap().gap(px(6.)).children(model::Privacy::OFFERED.into_iter().enumerate().map(|(ix, option)| {
             choice(("story-privacy", ix), option.label(), composer.privacy == option).on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(composer) = this.stories.composer.as_mut() {
@@ -1006,7 +1007,7 @@ impl Hotline {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .map(|b| if on_profile { b.bg(theme::ACCENT) } else { b.border_1().border_color(theme::TEXT_FAINT) })
+                    .map(|b| if on_profile { b.bg(theme::accent()) } else { b.border_1().border_color(theme::text_faint()) })
                     .when(on_profile, |b| b.child(icon(ic::CHECK, 14., gpui::white()))),
             )
             .child(div().text_size(px(13.5)).child("Keep on my profile after it expires"))
@@ -1048,18 +1049,18 @@ impl Hotline {
                     .px(px(12.))
                     .py(px(9.))
                     .rounded(px(theme::RADIUS_FIELD))
-                    .bg(theme::FIELD)
+                    .bg(theme::field())
                     .child(self.stories.caption.clone()),
             )
             .child(div().flex().flex_col().gap(px(7.)).child(label("WHO CAN SEE IT")).child(privacy))
             .child(div().flex().flex_col().gap(px(7.)).child(label("KEEP IT UP FOR")).child(periods).children(
-                note.map(|n| div().text_size(px(12.)).text_color(theme::TEXT_FAINT).child(n)),
+                note.map(|n| div().text_size(px(12.)).text_color(theme::text_faint()).child(n)),
             ))
             .child(profile_toggle)
             .children(status.map(|(text, bad)| {
-                div().text_size(px(12.5)).line_height(px(17.)).text_color(if bad { theme::DANGER } else { theme::TEXT_DIM }).child(text)
+                div().text_size(px(12.5)).line_height(px(17.)).text_color(if bad { theme::danger() } else { theme::text_dim() }).child(text)
             }))
-            .children(composer.error.clone().map(|e| div().text_size(px(12.5)).line_height(px(17.)).text_color(theme::DANGER).child(e)));
+            .children(composer.error.clone().map(|e| div().text_size(px(12.5)).line_height(px(17.)).text_color(theme::danger()).child(e)));
 
         let dialog = div()
             .id("story-composer")
@@ -1073,9 +1074,9 @@ impl Hotline {
             .flex_col()
             .gap(px(14.))
             .rounded(px(theme::RADIUS_PANEL))
-            .bg(theme::SURFACE)
+            .bg(theme::surface())
             .border_1()
-            .border_color(theme::EDGE)
+            .border_color(theme::edge())
             .shadow_2xl()
             .overflow_hidden()
             .on_click(|_, _, cx| cx.stop_propagation())
@@ -1144,7 +1145,7 @@ impl Hotline {
                     .relative()
                     .rounded(px(12.))
                     .overflow_hidden()
-                    .bg(theme::RAISED)
+                    .bg(theme::raised())
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.85))
                     .active(|s| s.opacity(0.7))
@@ -1167,7 +1168,7 @@ impl Hotline {
                         .text_size(px(11.5))
                         .line_height(px(15.))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::TEXT_FAINT)
+                        .text_color(theme::text_faint())
                         .child("STORIES"),
                 )
                 .child(
@@ -1199,8 +1200,8 @@ fn strip_item(id: impl Into<ElementId>, picture: AnyElement, label: SharedString
         .pt(px(4.))
         .rounded(px(theme::RADIUS_ROW))
         .cursor_pointer()
-        .hover(|s| s.bg(theme::HOVER))
-        .active(|s| s.bg(theme::ROW_ACTIVE))
+        .hover(|s| s.bg(theme::hover()))
+        .active(|s| s.bg(theme::row_active()))
         // The name goes under the picture, so it is added after it.
         .child(div().pt(px(4.)).child(picture))
         .child(
@@ -1211,7 +1212,7 @@ fn strip_item(id: impl Into<ElementId>, picture: AnyElement, label: SharedString
                 .text_center()
                 .text_size(px(11.5))
                 .line_height(px(14.))
-                .text_color(if bright { theme::TEXT } else { theme::TEXT_DIM })
+                .text_color(if bright { theme::text() } else { theme::text_dim() })
                 .child(label),
         )
 }

@@ -55,6 +55,7 @@ fn passes_filter(message: &Value, filter: &str) -> bool {
         "searchMessagesFilterPoll" => kind == "messagePoll",
         "searchMessagesFilterPinned" => message["is_pinned"] == true,
         "searchMessagesFilterUnreadMention" => message["contains_unread_mention"] == true,
+        "searchMessagesFilterUnreadReaction" => super::reactions::has_unread(message),
         "searchMessagesFilterMention" => {
             message["contains_unread_mention"] == true || entities_have(message, &["textEntityTypeMention", "textEntityTypeMentionName"])
         }
@@ -80,6 +81,7 @@ fn known_filter(filter: &str) -> bool {
             | "searchMessagesFilterPoll"
             | "searchMessagesFilterPinned"
             | "searchMessagesFilterUnreadMention"
+            | "searchMessagesFilterUnreadReaction"
             | "searchMessagesFilterMention"
             | "searchMessagesFilterChatPhoto"
     )

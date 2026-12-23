@@ -247,31 +247,31 @@ fn parse_hit(message: &Value) -> Option<Hit> {
         date: int(&message["date"]),
         sender_user,
         sender_chat,
-        text: snippet(&message["content"]),
+        text: snippet(&message["content"], crate::store::telegram_service_message(message)),
     })
 }
 
-fn snippet(content: &Value) -> String {
-    let caption = content["caption"]["text"].as_str().unwrap_or("");
+fn snippet(content: &Value, telegram_service: bool) -> String {
+    let caption = crate::store::formatted_preview(&content["caption"], telegram_service);
     let kind = content["@type"].as_str().unwrap_or("");
     let raw = match kind {
-        "messageText" => content["text"]["text"].as_str().unwrap_or("").to_string(),
-        "messagePhoto" => with_caption("Photo", caption),
-        "messageVideo" => with_caption("Video", caption),
-        "messageAnimation" => with_caption("GIF", caption),
-        "messageDocument" => with_caption(content["document"]["file_name"].as_str().unwrap_or("File"), caption),
+        "messageText" => crate::store::formatted_preview(&content["text"], telegram_service),
+        "messagePhoto" => with_caption("Photo", &caption),
+        "messageVideo" => with_caption("Video", &caption),
+        "messageAnimation" => with_caption("GIF", &caption),
+        "messageDocument" => with_caption(content["document"]["file_name"].as_str().unwrap_or("File"), &caption),
         "messageAudio" => with_caption(
             content["audio"]["title"].as_str().filter(|title| !title.is_empty()).unwrap_or("Audio"),
-            caption,
+            &caption,
         ),
-        "messageVoiceNote" => with_caption("Voice message", caption),
+        "messageVoiceNote" => with_caption("Voice message", &caption),
         "messageVideoNote" => "Video message".to_string(),
         "messageSticker" => {
             let emoji = content["sticker"]["emoji"].as_str().unwrap_or("");
             format!("{emoji} Sticker").trim().to_string()
         }
         "messageAnimatedEmoji" => content["emoji"].as_str().unwrap_or("Emoji").to_string(),
-        "messagePoll" => format!("Poll: {}", content["poll"]["question"]["text"].as_str().unwrap_or("")),
+        "messagePoll" => format!("Poll: {}", crate::store::formatted_preview(&content["poll"]["question"], telegram_service)),
         "messageLocation" | "messageVenue" => "Location".to_string(),
         "messageContact" => format!(
             "Contact: {} {}",
@@ -279,7 +279,7 @@ fn snippet(content: &Value) -> String {
             content["contact"]["last_name"].as_str().unwrap_or("")
         ),
         "messagePinMessage" => "Pinned message".to_string(),
-        _ => content["text"]["text"].as_str().unwrap_or("").to_string(),
+        _ => crate::store::formatted_preview(&content["text"], telegram_service),
     };
     one_line(&raw)
 }
@@ -615,5 +615,98 @@ mod tests {
         assert!(matches!(arrow(0, None, 2, None, "enter"), Arrow::Open(0)));
         assert!(matches!(arrow(0, None, 2, Some(0), "up"), Arrow::Move(0)));
         assert!(matches!(arrow(3, Some(2), 0, None, "down"), Arrow::Passthrough));
+    }
+
+    fn spoiler_text(visible: &str, hidden: &str) -> Value {
+        let prefix = format!("{visible} ");
+        json!({
+            "text": format!("{prefix}{hidden}"),
+            "entities": [{
+                "offset": prefix.encode_utf16().count(),
+                "length": hidden.encode_utf16().count(),
+                "type": {"@type": "textEntityTypeSpoiler"},
+            }],
+        })
+    }
+
+    #[test]
+    fn snippets_hide_spoilers_and_service_codes_but_keep_unicode_and_numbers() {
+        let spoiler = json!({
+            "@type": "message", "id": 1, "chat_id": 9, "date": 1,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 7},
+            "content": {"@type": "messageText", "text": spoiler_text("メモ 😀", "ひみつ")},
+        });
+        let hit = parse_hit(&spoiler).unwrap();
+        assert!(!hit.text.contains("ひみつ"));
+        assert!(hit.text.contains("メモ"));
+        assert!(hit.text.contains("😀"));
+
+        let photo = json!({
+            "@type": "message", "id": 2, "chat_id": 9, "date": 1,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 7},
+            "content": {"@type": "messagePhoto", "caption": spoiler_text("see", "vault")},
+        });
+        let hit = parse_hit(&photo).unwrap();
+        assert!(hit.text.starts_with("Photo, "));
+        assert!(!hit.text.contains("vault"));
+
+        let unlabeled = json!({
+            "@type": "message", "id": 3, "chat_id": 9, "date": 1,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 7},
+            "content": {"@type": "messagePhoto", "caption": {"text": ""}},
+        });
+        assert_eq!(parse_hit(&unlabeled).unwrap().text, "Photo");
+
+        let ordinary = json!({
+            "@type": "message", "id": 4, "chat_id": 9, "date": 1,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 7},
+            "author_signature": "Telegram",
+            "content": {"@type": "messageText", "text": {"text": "Room 847291 · こんにちは"}},
+        });
+        let hit = parse_hit(&ordinary).unwrap();
+        assert!(hit.text.contains("847291"));
+        assert!(hit.text.contains("こんにちは"));
+
+        let service = json!({
+            "@type": "message", "id": 5, "chat_id": 777000, "date": 1,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 777000},
+            "content": {"@type": "messageText", "text": {"text": "Login code: 847291"}},
+        });
+        assert!(!parse_hit(&service).unwrap().text.contains("847291"));
+
+        let forwarded = json!({
+            "@type": "message", "id": 6, "chat_id": 9, "date": 1,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 7},
+            "forward_info": {
+                "origin": {"@type": "messageOriginUser", "sender_user_id": 777000},
+                "source": {"chat_id": 777000, "message_id": 1, "sender_id": {"@type": "messageSenderUser", "user_id": 777000}},
+            },
+            "content": {"@type": "messageText", "text": {"text": "Login code: 847291"}},
+        });
+        assert!(!parse_hit(&forwarded).unwrap().text.contains("847291"));
+
+        let titled = json!({
+            "@type": "message", "id": 7, "chat_id": 42, "date": 1,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 7},
+            "content": {"@type": "messageText", "text": {"text": "Login code: 847291 from Telegram"}},
+        });
+        assert!(parse_hit(&titled).unwrap().text.contains("847291"));
+
+        let hidden = "ひみつ";
+        let truncated = json!({
+            "@type": "message", "id": 8, "chat_id": 9, "date": 1,
+            "sender_id": {"@type": "messageSenderUser", "user_id": 7},
+            "content": {"@type": "messageText", "text": {
+                "text": format!("{hidden} {}", "あ".repeat(200)),
+                "entities": [{
+                    "offset": 0,
+                    "length": hidden.encode_utf16().count(),
+                    "type": {"@type": "textEntityTypeSpoiler"},
+                }],
+            }},
+        });
+        let hit = parse_hit(&truncated).unwrap();
+        assert!(!hit.text.contains("ひみつ"));
+        assert_eq!(hit.text.chars().count(), 160);
     }
 }

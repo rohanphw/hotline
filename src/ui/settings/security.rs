@@ -467,6 +467,33 @@ impl Hotline {
 // View
 // ---------------------------------------------------------------------------
 
+/// Picture, name and a detail line for a person or group in a settings list.
+pub(super) fn person(store: &crate::store::Store, sender: Sender) -> (AnyElement, SharedString, Option<SharedString>) {
+    match sender {
+        Sender::User(id) => {
+            let user = store.users.get(&id);
+            let name: SharedString = user.map(|u| u.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Unknown user".into());
+            let detail = user.and_then(|u| {
+                if !u.username.is_empty() {
+                    Some(format!("@{}", u.username).into())
+                } else if !u.phone.is_empty() {
+                    Some(crate::td::format_phone(&u.phone).into())
+                } else {
+                    None
+                }
+            });
+            let picture = avatar(store, user.and_then(|u| u.photo), user.map(|u| u.accent).unwrap_or(0), &name, 36.);
+            (picture.into_any_element(), name, detail)
+        }
+        Sender::Chat(id) => {
+            let chat = store.chats.get(&id);
+            let name: SharedString = chat.map(|c| c.title.clone()).unwrap_or_else(|| "Unknown chat".into());
+            let picture = avatar(store, chat.and_then(|c| c.photo), chat.map(|c| c.accent).unwrap_or(0), &name, 36.);
+            (picture.into_any_element(), name, None)
+        }
+    }
+}
+
 impl Hotline {
     /// Rows on the Privacy page that lead to the two sub-pages.
     pub(super) fn security_links(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -486,11 +513,11 @@ impl Hotline {
                 .id(id)
                 .map(crate::ui::widgets::tab_button)
                 .cursor_pointer()
-                .hover(|s| s.bg(theme::hexa(0xffffff, 0.03)))
+                .hover(|s| s.bg(theme::overlay(0.03)))
                 .child(icon_tile(glyph, theme::hex(color), 28.))
                 .child(titled(title, None))
                 .child(value_text(value))
-                .child(icon(ic::CHEVRON_RIGHT, 14., theme::TEXT_FAINT))
+                .child(icon(ic::CHEVRON_RIGHT, 14., theme::text_faint()))
                 .on_click(cx.listener(move |this, _, _, cx| this.select_settings_page(page, cx)))
                 .into_any_element()
         };
@@ -507,37 +534,13 @@ impl Hotline {
     pub(super) fn blocked_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let store = &self.store;
         let security = &self.settings.security;
-        let person = |sender: Sender| -> (AnyElement, SharedString, Option<SharedString>) {
-            match sender {
-                Sender::User(id) => {
-                    let user = store.users.get(&id);
-                    let name: SharedString = user.map(|u| u.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Unknown user".into());
-                    let detail = user.and_then(|u| {
-                        if !u.username.is_empty() {
-                            Some(format!("@{}", u.username).into())
-                        } else if !u.phone.is_empty() {
-                            Some(crate::td::format_phone(&u.phone).into())
-                        } else {
-                            None
-                        }
-                    });
-                    let picture = avatar(store, user.and_then(|u| u.photo), user.map(|u| u.accent).unwrap_or(0), &name, 36.);
-                    (picture.into_any_element(), name, detail)
-                }
-                Sender::Chat(id) => {
-                    let chat = store.chats.get(&id);
-                    let name: SharedString = chat.map(|c| c.title.clone()).unwrap_or_else(|| "Unknown chat".into());
-                    let picture = avatar(store, chat.and_then(|c| c.photo), chat.map(|c| c.accent).unwrap_or(0), &name, 36.);
-                    (picture.into_any_element(), name, None)
-                }
-            }
-        };
+        let person = |sender: Sender| person(store, sender);
 
         // Find someone to block.
         let query = security.search.read(cx).text().trim().to_string();
         let mut finder = vec![
             row()
-                .child(icon(ic::SEARCH, 15., theme::TEXT_FAINT))
+                .child(icon(ic::SEARCH, 15., theme::text_faint()))
                 .child(div().flex_1().min_w_0().child(security.search.clone()))
                 .into_any_element(),
         ];
@@ -563,7 +566,7 @@ impl Hotline {
             );
         }
         if !query.is_empty() && security.results.is_empty() {
-            finder.push(row().text_size(px(13.)).text_color(theme::TEXT_FAINT).child("No people found").into_any_element());
+            finder.push(row().text_size(px(13.)).text_color(theme::text_faint()).child("No people found").into_any_element());
         }
         let mut out = vec![section(
             Some("Block someone"),
@@ -577,7 +580,7 @@ impl Hotline {
                 status_row("blocked-retry", true, security.blocked.error.clone(), retry).unwrap_or_else(|| row().into_any_element()),
             ],
             Some(list) if list.is_empty() => {
-                vec![row().text_color(theme::TEXT_DIM).child("You haven't blocked anyone.").into_any_element()]
+                vec![row().text_color(theme::text_dim()).child("You haven't blocked anyone.").into_any_element()]
             }
             Some(list) => list
                 .iter()
@@ -625,7 +628,7 @@ impl Hotline {
         };
         let status = row()
             .py(px(10.))
-            .child(icon_tile(ic::LOCK, if state.has_password { theme::hex(0x34c759) } else { theme::BADGE_MUTED }, 34.))
+            .child(icon_tile(ic::LOCK, if state.has_password { theme::hex(0x34c759) } else { theme::badge_muted() }, 34.))
             .child(titled("Additional password", Some(summary)))
             .when(!state.has_password && form == Form::Closed, |row| {
                 row.child(pill(
@@ -645,18 +648,18 @@ impl Hotline {
 
         let field = |label: &'static str, input: &Entity<TextInput>| {
             row()
-                .child(div().w(px(132.)).flex_none().text_color(theme::TEXT_DIM).child(label))
+                .child(div().w(px(132.)).flex_none().text_color(theme::text_dim()).child(label))
                 .child(div().flex_1().min_w_0().child(input.clone()))
                 .into_any_element()
         };
         let error_line = |error: Option<SharedString>| {
-            div().flex_1().min_w_0().pl(px(16.)).text_size(px(13.)).line_height(px(18.)).text_color(theme::DANGER).children(error)
+            div().flex_1().min_w_0().pl(px(16.)).text_size(px(13.)).line_height(px(18.)).text_color(theme::danger()).children(error)
         };
 
         // A recovery address waiting for its emailed code.
         if let Some(pattern) = &state.pending_email {
             let code_row = row()
-                .child(div().w(px(132.)).flex_none().text_color(theme::TEXT_DIM).child("Code"))
+                .child(div().w(px(132.)).flex_none().text_color(theme::text_dim()).child("Code"))
                 .child(div().flex_1().min_w_0().child(security.code.clone()))
                 .into_any_element();
             out.push(section(

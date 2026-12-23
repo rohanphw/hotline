@@ -27,10 +27,10 @@ const PHOTO_SIZE: f32 = 72.;
 
 /// Rounded group of rows, separated by hairlines inset from the left.
 fn card(rows: Vec<AnyElement>) -> Div {
-    let mut card = div().w_full().rounded(px(14.)).bg(theme::FIELD).flex().flex_col().overflow_hidden();
+    let mut card = div().w_full().rounded(px(14.)).bg(theme::field()).flex().flex_col().overflow_hidden();
     for (ix, row) in rows.into_iter().enumerate() {
         if ix > 0 {
-            card = card.child(div().h(px(1.)).flex_none().ml(px(16.)).bg(theme::BORDER));
+            card = card.child(div().h(px(1.)).flex_none().ml(px(16.)).bg(theme::border()));
         }
         card = card.child(row);
     }
@@ -48,12 +48,12 @@ fn section_label(text: impl Into<SharedString>) -> Div {
         .text_size(px(11.5))
         .line_height(px(15.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::TEXT_FAINT)
+        .text_color(theme::text_faint())
         .child(SharedString::from(text.into().to_uppercase()))
 }
 
 fn footnote(text: impl Into<SharedString>) -> Div {
-    div().px(px(16.)).pt(px(8.)).text_size(px(12.)).line_height(px(17.)).text_color(theme::TEXT_FAINT).child(text.into())
+    div().px(px(16.)).pt(px(8.)).text_size(px(12.)).line_height(px(17.)).text_color(theme::text_faint()).child(text.into())
 }
 
 /// A labelled card, optionally with an explanation underneath.
@@ -64,7 +64,7 @@ fn section(label: Option<&'static str>, rows: Vec<AnyElement>, note: Option<AnyE
 /// A form row: a dim label on the left, the field taking the rest.
 fn field_row(label: &'static str, input: impl IntoElement) -> AnyElement {
     row()
-        .child(div().w(px(88.)).flex_none().text_color(theme::TEXT_DIM).child(label))
+        .child(div().w(px(88.)).flex_none().text_color(theme::text_dim()).child(label))
         .child(div().flex_1().min_w_0().child(input))
         .into_any_element()
 }
@@ -110,13 +110,13 @@ fn pill(
         .flex()
         .items_center()
         .justify_center()
-        .bg(theme::RAISED)
+        .bg(theme::raised())
         .text_size(px(13.))
         .font_weight(FontWeight::MEDIUM)
         .whitespace_nowrap()
         .map(|b| {
             if enabled {
-                b.cursor_pointer().hover(|s| s.bg(theme::BADGE_MUTED)).active(|s| s.opacity(0.75)).on_click(on_click)
+                b.cursor_pointer().hover(|s| s.bg(theme::badge_muted())).active(|s| s.opacity(0.75)).on_click(on_click)
             } else {
                 b.opacity(0.45)
             }
@@ -128,9 +128,9 @@ fn pill(
 fn tick(on: bool) -> Div {
     let base = div().size(px(22.)).flex_none().rounded_full().flex().items_center().justify_center();
     if on {
-        base.bg(theme::ACCENT).child(icon(ic::CHECK, 13., gpui::white()))
+        base.bg(theme::accent()).child(icon(ic::CHECK, 13., gpui::white()))
     } else {
-        base.border_2().border_color(theme::BADGE_MUTED)
+        base.border_2().border_color(theme::badge_muted())
     }
 }
 
@@ -151,14 +151,14 @@ fn empty_state(glyph: &'static str, title: impl Into<SharedString>, detail: impl
                 .size(px(52.))
                 .mb(px(6.))
                 .rounded_full()
-                .bg(theme::FIELD)
+                .bg(theme::field())
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(glyph, 24., theme::TEXT_FAINT)),
+                .child(icon(glyph, 24., theme::text_faint())),
         )
         .child(div().font_weight(FontWeight::MEDIUM).child(title.into()))
-        .child(div().text_size(px(13.)).line_height(px(18.)).text_color(theme::TEXT_DIM).text_center().child(detail.into()))
+        .child(div().text_size(px(13.)).line_height(px(18.)).text_color(theme::text_dim()).text_center().child(detail.into()))
 }
 
 fn plural(count: usize, one: &str, many: &str) -> String {
@@ -202,9 +202,9 @@ impl Hotline {
             .flex_col()
             .overflow_hidden()
             .rounded(px(theme::RADIUS_PANEL))
-            .bg(theme::SURFACE)
+            .bg(theme::surface())
             .border_1()
-            .border_color(theme::EDGE)
+            .border_color(theme::edge())
             .shadow_2xl()
             .track_focus(&self.create.focus)
             .tab_group()
@@ -333,7 +333,7 @@ impl Hotline {
 
     fn create_error(&self) -> Option<Div> {
         self.create.error.clone().map(|error| {
-            div().px(px(16.)).text_size(px(13.)).line_height(px(18.)).text_color(theme::DANGER).child(error)
+            div().px(px(16.)).text_size(px(13.)).line_height(px(18.)).text_color(theme::danger()).child(error)
         })
     }
 
@@ -349,12 +349,12 @@ impl Hotline {
                 .pr(px(9.))
                 .gap(px(8.))
                 .rounded_full()
-                .bg(theme::FIELD)
+                .bg(theme::field())
                 .border_1()
-                .border_color(if focused { theme::hexa(0x4c8dff, 0.6) } else { theme::FIELD })
+                .border_color(if focused { theme::focus_ring(0.6) } else { theme::field() })
                 .flex()
                 .items_center()
-                .child(icon(ic::SEARCH, 15., theme::TEXT_FAINT))
+                .child(icon(ic::SEARCH, 15., theme::text_faint()))
                 .child(div().flex_1().min_w_0().child(self.create.search.clone()))
                 .when(has_query, |field| {
                     field.child(
@@ -367,10 +367,10 @@ impl Hotline {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .bg(theme::RAISED)
-                            .hover(|s| s.bg(theme::BADGE_MUTED))
+                            .bg(theme::raised())
+                            .hover(|s| s.bg(theme::badge_muted()))
                             .active(|s| s.opacity(0.7))
-                            .child(icon(ic::CLOSE, 11., theme::TEXT_DIM))
+                            .child(icon(ic::CLOSE, 11., theme::text_dim()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.create.search.update(cx, |input, cx| input.clear(cx));
                                 this.create.focus_pending = true;
@@ -407,7 +407,7 @@ impl Hotline {
         let query = create.query(cx);
         if !query.is_empty() {
             return if create.searching {
-                let label = div().text_color(theme::TEXT_FAINT).child("Searching…");
+                let label = div().text_color(theme::text_faint()).child("Searching…");
                 div()
                     .flex_1()
                     .min_h_0()
@@ -433,7 +433,7 @@ impl Hotline {
                 .into_any_element();
         }
         if create.contacts.is_none() {
-            let label = div().text_color(theme::TEXT_FAINT).child("Loading contacts…");
+            let label = div().text_color(theme::text_faint()).child("Loading contacts…");
             return div()
                 .flex_1()
                 .min_h_0()
@@ -466,8 +466,8 @@ impl Hotline {
                 .flex()
                 .items_center()
                 .cursor_pointer()
-                .hover(|s| s.bg(theme::HOVER))
-                .active(|s| s.bg(theme::FIELD))
+                .hover(|s| s.bg(theme::hover()))
+                .active(|s| s.bg(theme::field()))
                 .on_click(cx.listener(move |this, _, _, cx| this.create_activate(row, cx)))
         };
         match row {
@@ -481,7 +481,7 @@ impl Hotline {
                 .text_size(px(11.5))
                 .line_height(px(15.))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::TEXT_FAINT)
+                .text_color(theme::text_faint())
                 .child(label.to_uppercase())
                 .into_any_element(),
             Row::Person(user_id) => {
@@ -500,7 +500,7 @@ impl Hotline {
                 let trailing: Option<AnyElement> = if create.page.picks_people() {
                     Some(tick(create.selected.contains(&user_id)).into_any_element())
                 } else if create.opening == Some(user_id) {
-                    Some(motion::dots(("create-opening", ix), theme::TEXT_FAINT))
+                    Some(motion::dots(("create-opening", ix), theme::text_faint()))
                 } else {
                     None
                 };
@@ -525,7 +525,7 @@ impl Hotline {
                                     div()
                                         .text_size(px(12.5))
                                         .line_height(px(17.))
-                                        .text_color(if online { theme::ACCENT } else { theme::TEXT_DIM })
+                                        .text_color(if online { theme::accent() } else { theme::text_dim() })
                                         .truncate()
                                         .child(subtitle),
                                 ),
@@ -541,8 +541,8 @@ impl Hotline {
                 shell(
                     line()
                         .child(avatar(&self.store, chat.photo, chat.accent, &chat.title, 38.))
-                        .child(titled(chat.title.clone(), kind, theme::TEXT_DIM))
-                        .child(icon(if chat.is_channel() { ic::MEGAPHONE } else { ic::GROUP }, 15., theme::TEXT_FAINT)),
+                        .child(titled(chat.title.clone(), kind, theme::text_dim()))
+                        .child(icon(if chat.is_channel() { ic::MEGAPHONE } else { ic::GROUP }, 15., theme::text_faint())),
                 )
             }
         }
@@ -566,7 +566,7 @@ impl Hotline {
                 .flex_none()
                 .max_w(px(180.))
                 .rounded_full()
-                .bg(theme::RAISED)
+                .bg(theme::raised())
                 .flex()
                 .items_center()
                 .text_size(px(13.))
@@ -580,9 +580,9 @@ impl Hotline {
                 .child(div().min_w_0().truncate().child(name));
             if removable {
                 chip.cursor_pointer()
-                    .hover(|s| s.bg(theme::BADGE_MUTED))
+                    .hover(|s| s.bg(theme::badge_muted()))
                     .active(|s| s.opacity(0.75))
-                    .child(icon(ic::CLOSE, 10., theme::TEXT_DIM))
+                    .child(icon(ic::CLOSE, 10., theme::text_dim()))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_selected(user_id, cx)))
             } else {
                 chip
@@ -616,13 +616,13 @@ impl Hotline {
                 .h(px(92.))
                 .gap(px(9.))
                 .rounded(px(14.))
-                .bg(theme::FIELD)
+                .bg(theme::field())
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .hover(|s| s.bg(theme::RAISED))
+                .hover(|s| s.bg(theme::raised()))
                 .active(|s| s.opacity(0.8))
                 .child(icon_tile(glyph, theme::hex(color), 38.))
                 .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(label))
@@ -664,7 +664,7 @@ impl Hotline {
                     .pb(px(10.))
                     .text_size(px(12.5))
                     .line_height(px(17.))
-                    .text_color(theme::TEXT_DIM)
+                    .text_color(theme::text_dim())
                     .child("End-to-end encrypted, kept on this Mac and their device only. Nothing can be forwarded out of it."),
             )
             .child(self.create_search_field(window, cx))
@@ -710,11 +710,11 @@ impl Hotline {
             None => div()
                 .size(px(PHOTO_SIZE))
                 .rounded_full()
-                .bg(theme::FIELD)
+                .bg(theme::field())
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(icon(ic::CAMERA, 26., theme::ACCENT))
+                .child(icon(ic::CAMERA, 26., theme::accent()))
                 .into_any_element(),
         };
         div()
@@ -737,14 +737,14 @@ impl Hotline {
                         .bottom(px(-2.))
                         .size(px(24.))
                         .rounded_full()
-                        .bg(theme::RAISED)
+                        .bg(theme::raised())
                         .border_2()
-                        .border_color(theme::SURFACE)
+                        .border_color(theme::surface())
                         .flex()
                         .items_center()
                         .justify_center()
-                        .hover(|s| s.bg(theme::BADGE_MUTED))
-                        .child(icon(ic::CLOSE, 10., theme::TEXT))
+                        .hover(|s| s.bg(theme::badge_muted()))
+                        .child(icon(ic::CLOSE, 10., theme::text()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_create_photo(target, None);
                             cx.stop_propagation();
@@ -767,7 +767,7 @@ impl Hotline {
                     div()
                         .flex_none()
                         .text_size(px(12.))
-                        .text_color(if left < 0 { theme::DANGER } else { theme::TEXT_FAINT })
+                        .text_color(if left < 0 { theme::danger() } else { theme::text_faint() })
                         .child(left.to_string()),
                 )
             })
@@ -805,7 +805,7 @@ impl Hotline {
         let ready = model::title_problem(&title).is_none();
 
         let selected = create.auto_delete;
-        let presets = div().w_full().p(px(3.)).rounded_full().bg(theme::FIELD).flex().children(
+        let presets = div().w_full().p(px(3.)).rounded_full().bg(theme::field()).flex().children(
             model::AUTO_DELETE.into_iter().enumerate().map(|(ix, (seconds, label))| {
                 let active = seconds == selected;
                 div()
@@ -821,12 +821,12 @@ impl Hotline {
                     .font_weight(FontWeight::MEDIUM)
                     .map(|segment| {
                         if active {
-                            segment.bg(theme::ACCENT).text_color(gpui::white())
+                            segment.bg(theme::accent()).text_color(gpui::white())
                         } else {
                             segment
-                                .text_color(theme::TEXT_DIM)
+                                .text_color(theme::text_dim())
                                 .cursor_pointer()
-                                .hover(|s| s.text_color(theme::TEXT))
+                                .hover(|s| s.text_color(theme::text()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.create.auto_delete = seconds;
                                     cx.notify();
@@ -863,7 +863,7 @@ impl Hotline {
                         .px(px(16.))
                         .text_size(px(13.))
                         .line_height(px(18.))
-                        .text_color(theme::TEXT_DIM)
+                        .text_color(theme::text_dim())
                         .child("Just you for now. You can add people or share an invite link later."),
                 ),
             });
@@ -901,7 +901,7 @@ impl Hotline {
                     div()
                         .flex_none()
                         .text_size(px(12.))
-                        .text_color(if about_left < 0 { theme::DANGER } else { theme::TEXT_FAINT })
+                        .text_color(if about_left < 0 { theme::danger() } else { theme::text_faint() })
                         .child(about_left.to_string()),
                 )
             })
@@ -934,9 +934,9 @@ impl Hotline {
                 .map(crate::ui::widgets::tab_button)
                 .py(px(10.))
                 .cursor_pointer()
-                .hover(|s| s.bg(theme::RAISED))
+                .hover(|s| s.bg(theme::raised()))
                 .child(icon_tile(glyph, theme::hex(color), 30.))
-                .child(titled(title, detail, theme::TEXT_DIM))
+                .child(titled(title, detail, theme::text_dim()))
                 .child(tick(public == value))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_channel_public(value, cx)))
                 .into_any_element()
@@ -955,18 +955,18 @@ impl Hotline {
             let (status, color): (SharedString, Rgba) = match &create.check {
                 Check::Idle => (
                     "People can find and share the channel with this link. Use at least 5 letters, digits or underscores.".into(),
-                    theme::TEXT_FAINT,
+                    theme::text_faint(),
                 ),
-                Check::Checking => ("Checking…".into(), theme::TEXT_FAINT),
-                Check::Available => (format!("t.me/{name} is available.").into(), theme::ONLINE),
-                Check::Problem(problem) => (problem.clone(), theme::DANGER),
+                Check::Checking => ("Checking…".into(), theme::text_faint()),
+                Check::Available => (format!("t.me/{name} is available.").into(), theme::online()),
+                Check::Problem(problem) => (problem.clone(), theme::danger()),
             };
             section(
                 Some("Public link"),
                 vec![
                     row()
                         .gap(px(1.))
-                        .child(div().flex_none().text_color(theme::TEXT_DIM).child("t.me/"))
+                        .child(div().flex_none().text_color(theme::text_dim()).child("t.me/"))
                         .child(div().flex_1().min_w_0().child(create.username.clone()))
                         .into_any_element(),
                 ],
@@ -975,7 +975,7 @@ impl Hotline {
         } else {
             let line = match &create.link {
                 Link::Ready(link) => row()
-                    .child(icon(ic::LINK, 16., theme::TEXT_FAINT))
+                    .child(icon(ic::LINK, 16., theme::text_faint()))
                     .child(div().flex_1().min_w_0().truncate().child(link.clone()))
                     .child(pill(
                         "create-copy-link",
@@ -985,11 +985,11 @@ impl Hotline {
                     ))
                     .into_any_element(),
                 Link::Failed(problem) => row()
-                    .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(theme::DANGER).child(problem.clone()))
+                    .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(theme::danger()).child(problem.clone()))
                     .child(pill("create-retry-link", "Try again", true, cx.listener(|this, _, _, cx| this.load_invite_link(cx))))
                     .into_any_element(),
                 Link::Unknown | Link::Loading => {
-                    row().text_size(px(13.)).text_color(theme::TEXT_FAINT).child("Creating the link…").into_any_element()
+                    row().text_size(px(13.)).text_color(theme::text_faint()).child("Creating the link…").into_any_element()
                 }
             };
             section(

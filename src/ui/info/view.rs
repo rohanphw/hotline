@@ -30,10 +30,10 @@ const MEMBER_ROW: f32 = 56.;
 
 /// Rounded group of rows, separated by hairlines inset from the left.
 fn card(rows: Vec<AnyElement>, inset: f32) -> Div {
-    let mut card = div().w_full().rounded(px(14.)).bg(theme::FIELD).flex().flex_col().overflow_hidden();
+    let mut card = div().w_full().rounded(px(14.)).bg(theme::field()).flex().flex_col().overflow_hidden();
     for (ix, row) in rows.into_iter().enumerate() {
         if ix > 0 {
-            card = card.child(div().h(px(1.)).flex_none().ml(px(inset)).bg(theme::BORDER));
+            card = card.child(div().h(px(1.)).flex_none().ml(px(inset)).bg(theme::border()));
         }
         card = card.child(row);
     }
@@ -46,7 +46,7 @@ fn row() -> Div {
 
 /// A row that reacts to the pointer.
 fn clickable(row: Stateful<Div>) -> Stateful<Div> {
-    row.cursor_pointer().hover(|s| s.bg(theme::RAISED)).active(|s| s.bg(theme::ROW_ACTIVE))
+    row.cursor_pointer().hover(|s| s.bg(theme::raised())).active(|s| s.bg(theme::row_active()))
 }
 
 fn section_label(text: impl Into<SharedString>) -> Div {
@@ -57,12 +57,12 @@ fn section_label(text: impl Into<SharedString>) -> Div {
         .text_size(px(11.5))
         .line_height(px(15.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::TEXT_FAINT)
+        .text_color(theme::text_faint())
         .child(text.to_uppercase())
 }
 
 fn footnote(text: impl Into<SharedString>) -> Div {
-    div().px(px(16.)).pt(px(8.)).text_size(px(12.)).line_height(px(17.)).text_color(theme::TEXT_FAINT).child(text.into())
+    div().px(px(16.)).pt(px(8.)).text_size(px(12.)).line_height(px(17.)).text_color(theme::text_faint()).child(text.into())
 }
 
 /// A labelled card, optionally with an explanation underneath.
@@ -86,7 +86,7 @@ fn titled(title: impl Into<SharedString>, subtitle: Option<SharedString>) -> Div
         .flex_col()
         .child(div().truncate().child(title.into()))
         .children(subtitle.map(|text| {
-            div().text_size(px(12.)).line_height(px(16.)).text_color(theme::TEXT_DIM).truncate().child(text)
+            div().text_size(px(12.)).line_height(px(16.)).text_color(theme::text_dim()).truncate().child(text)
         }))
 }
 
@@ -112,7 +112,7 @@ fn switch(on: bool, slide: Option<u64>) -> Div {
         .flex_none()
         .relative()
         .rounded_full()
-        .bg(if on { theme::ACCENT } else { theme::BADGE_MUTED })
+        .bg(if on { theme::accent() } else { theme::badge_muted() })
         .child(knob)
 }
 
@@ -133,10 +133,10 @@ fn pill(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let (bg, fg): (Rgba, Rgba) = match kind {
-        Pill::Accent => (theme::ACCENT, theme::hex(0xffffff)),
-        Pill::Neutral => (theme::RAISED, theme::TEXT),
-        Pill::Danger => (theme::hexa(0xff5a52, 0.14), theme::DANGER),
-        Pill::DangerSolid => (theme::DANGER, theme::hex(0xffffff)),
+        Pill::Accent => (theme::accent(), theme::hex(0xffffff)),
+        Pill::Neutral => (theme::raised(), theme::text()),
+        Pill::Danger => (theme::hexa(0xff5a52, 0.14), theme::danger()),
+        Pill::DangerSolid => (theme::danger(), theme::hex(0xffffff)),
     };
     div()
         .id(id)
@@ -173,19 +173,19 @@ fn status_row(
     if let Some(error) = error {
         return Some(
             row()
-                .child(div().flex_1().min_w_0().text_size(px(13.)).line_height(px(18.)).text_color(theme::DANGER).child(error))
+                .child(div().flex_1().min_w_0().text_size(px(13.)).line_height(px(18.)).text_color(theme::danger()).child(error))
                 .child(pill(id, "Try again", Pill::Neutral, !loading, retry))
                 .into_any_element(),
         );
     }
     loading.then(|| {
-        let line = row().text_size(px(13.)).text_color(theme::TEXT_FAINT).child("Loading…");
+        let line = row().text_size(px(13.)).text_color(theme::text_faint()).child("Loading…");
         motion::pulse(line, ElementId::NamedChild(std::sync::Arc::new(id), "pulse".into()))
     })
 }
 
 fn quiet_row(text: impl Into<SharedString>) -> AnyElement {
-    row().text_size(px(13.)).text_color(theme::TEXT_FAINT).child(text.into()).into_any_element()
+    row().text_size(px(13.)).text_color(theme::text_faint()).child(text.into()).into_any_element()
 }
 
 /// Round button with a caption, for the row under the header.
@@ -196,7 +196,7 @@ fn quick_action(
     danger: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let tint: Rgba = if danger { theme::DANGER } else { theme::ACCENT };
+    let tint: Rgba = if danger { theme::danger() } else { theme::accent() };
     div()
         .id(id)
         .group("quick-action")
@@ -212,8 +212,8 @@ fn quick_action(
             div()
                 .size(px(44.))
                 .rounded_full()
-                .bg(theme::FIELD)
-                .group_hover("quick-action", |s| s.bg(theme::RAISED))
+                .bg(theme::field())
+                .group_hover("quick-action", |s| s.bg(theme::raised()))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -225,7 +225,7 @@ fn quick_action(
                 .truncate()
                 .text_size(px(11.5))
                 .line_height(px(15.))
-                .text_color(if danger { theme::DANGER } else { theme::TEXT_DIM })
+                .text_color(if danger { theme::danger() } else { theme::text_dim() })
                 .child(label.into()),
         )
         .on_click(on_click)
@@ -240,10 +240,10 @@ fn search_field(input: &Entity<TextInput>) -> Div {
         .flex_1()
         .min_w_0()
         .rounded_full()
-        .bg(theme::FIELD)
+        .bg(theme::field())
         .flex()
         .items_center()
-        .child(icon(ic::SEARCH, 15., theme::TEXT_FAINT))
+        .child(icon(ic::SEARCH, 15., theme::text_faint()))
         .child(div().flex_1().min_w_0().child(input.clone()))
 }
 
@@ -262,9 +262,9 @@ fn tag_chip(text: SharedString, strong: bool) -> Div {
         .font_weight(FontWeight::MEDIUM)
         .map(|chip| {
             if strong {
-                chip.bg(theme::ACCENT_SOFT).text_color(theme::ACCENT)
+                chip.bg(theme::accent_soft()).text_color(theme::accent())
             } else {
-                chip.bg(theme::hexa(0xffffff, 0.06)).text_color(theme::TEXT_DIM)
+                chip.bg(theme::overlay(0.06)).text_color(theme::text_dim())
             }
         })
         .child(div().truncate().child(text))
@@ -426,7 +426,7 @@ impl Hotline {
                     .truncate()
                     .text_size(px(13.))
                     .line_height(px(18.))
-                    .text_color(if lively { theme::ACCENT } else { theme::TEXT_DIM })
+                    .text_color(if lively { theme::accent() } else { theme::text_dim() })
                     .child(subtitle),
             )
             .into_any_element()
@@ -447,7 +447,7 @@ impl Hotline {
             .group("copy-row")
             .items_start()
             .py(px(9.))
-            .child(div().pt(px(2.)).child(icon(glyph, 17., theme::TEXT_DIM)))
+            .child(div().pt(px(2.)).child(icon(glyph, 17., theme::text_dim())))
             .child(
                 div()
                     .flex_1()
@@ -455,14 +455,14 @@ impl Hotline {
                     .flex()
                     .flex_col()
                     .child(div().w_full().line_height(px(20.)).child(value))
-                    .child(div().text_size(px(12.)).line_height(px(16.)).text_color(theme::TEXT_FAINT).child(caption)),
+                    .child(div().text_size(px(12.)).line_height(px(16.)).text_color(theme::text_faint()).child(caption)),
             )
             .child(
                 div()
                     .pt(px(2.))
                     .opacity(0.)
                     .group_hover("copy-row", |s| s.opacity(1.))
-                    .child(icon(ic::COPY, 15., theme::TEXT_FAINT)),
+                    .child(icon(ic::COPY, 15., theme::text_faint())),
             )
             .on_click(cx.listener(move |this, _, _, cx| this.copy_to_clipboard(copied.clone(), what, cx)))
             .into_any_element()
@@ -481,8 +481,8 @@ impl Hotline {
         clickable(row().id(id))
             .child(icon(glyph, 18., tint))
             .child(titled(title, None))
-            .children(value.map(|value| div().flex_none().text_size(px(13.)).text_color(theme::TEXT_DIM).child(value)))
-            .child(icon(ic::CHEVRON_RIGHT, 14., theme::TEXT_FAINT))
+            .children(value.map(|value| div().flex_none().text_size(px(13.)).text_color(theme::text_dim()).child(value)))
+            .child(icon(ic::CHEVRON_RIGHT, 14., theme::text_faint()))
             .on_click(on_click)
             .into_any_element()
     }
@@ -509,8 +509,8 @@ impl Hotline {
             (false, false) => Pill::Neutral,
         };
         row()
-            .child(icon(glyph, 18., if danger { theme::DANGER } else { theme::TEXT_DIM }))
-            .child(titled(title, subtitle.map(Into::into)).when(danger, |t| t.text_color(theme::DANGER)))
+            .child(icon(glyph, 18., if danger { theme::danger() } else { theme::text_dim() }))
+            .child(titled(title, subtitle.map(Into::into)).when(danger, |t| t.text_color(theme::danger())))
             .child(pill(id, if armed { "Confirm" } else { label }, kind, !busy, on_click))
             .into_any_element()
     }
@@ -528,7 +528,7 @@ impl Hotline {
             .flex()
             .items_center()
             .when(!in_card, |row| row.rounded(px(12.)));
-        let hover: Rgba = if in_card { theme::RAISED } else { theme::HOVER };
+        let hover: Rgba = if in_card { theme::raised() } else { theme::hover() };
         let role = model::role_tag(member);
         let owner = member.role.is_creator();
         let state = match member.role {
@@ -552,7 +552,7 @@ impl Hotline {
                 };
                 base.cursor_pointer()
                     .hover(move |s| s.bg(hover))
-                    .active(|s| s.bg(theme::ROW_ACTIVE))
+                    .active(|s| s.bg(theme::row_active()))
                     .child(avatar(store, user.and_then(|u| u.photo), user.map(|u| u.accent).unwrap_or(0), &name, 38.))
                     .child(
                         div()
@@ -568,7 +568,7 @@ impl Hotline {
                                     .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name.clone()))
                                     .children(name_badges(store, user.map(|u| u.badges()).unwrap_or_default(), 13.))
                                     .when(user_id == store.me && !name.eq_ignore_ascii_case("you"), |line| {
-                                        line.child(div().flex_none().text_size(px(12.)).text_color(theme::TEXT_FAINT).child("you"))
+                                        line.child(div().flex_none().text_size(px(12.)).text_color(theme::text_faint()).child("you"))
                                     }),
                             )
                             .child(
@@ -576,7 +576,7 @@ impl Hotline {
                                     .truncate()
                                     .text_size(px(12.5))
                                     .line_height(px(17.))
-                                    .text_color(if online { theme::ACCENT } else { theme::TEXT_DIM })
+                                    .text_color(if online { theme::accent() } else { theme::text_dim() })
                                     .child(line),
                             ),
                     )
@@ -792,7 +792,7 @@ impl Hotline {
             rows.push(self.nav_row(
                 "info-add-row",
                 ic::USER_ADD,
-                theme::ACCENT,
+                theme::accent(),
                 if channel { "Add subscribers" } else { "Add members" },
                 None,
                 cx.listener(move |this, _, window, cx| this.open_add(chat_id, window, cx)),
@@ -803,7 +803,7 @@ impl Hotline {
                 rows.push(self.nav_row(
                     "info-admins-row",
                     ic::SHIELD,
-                    theme::TEXT_DIM,
+                    theme::text_dim(),
                     "Administrators",
                     (group.admin_count > 0).then(|| group.admin_count.to_string().into()),
                     cx.listener(move |this, _, window, cx| this.open_members(chat_id, Filter::Admins, window, cx)),
@@ -827,7 +827,7 @@ impl Hotline {
                 rows.push(self.nav_row(
                     "info-all-members",
                     ic::GROUP,
-                    theme::TEXT_DIM,
+                    theme::text_dim(),
                     if channel { "All subscribers" } else { "All members" },
                     Some(util::compact_count(total).into()),
                     cx.listener(move |this, _, window, cx| this.open_members(chat_id, Filter::Recent, window, cx)),
@@ -868,12 +868,12 @@ impl Hotline {
                 .whitespace_nowrap()
                 .map(|chip| {
                     if selected {
-                        chip.bg(theme::ACCENT).text_color(gpui::white())
+                        chip.bg(theme::accent()).text_color(gpui::white())
                     } else {
-                        chip.bg(theme::FIELD)
-                            .text_color(theme::TEXT_DIM)
+                        chip.bg(theme::field())
+                            .text_color(theme::text_dim())
                             .cursor_pointer()
-                            .hover(|s| s.bg(theme::RAISED).text_color(theme::TEXT))
+                            .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
                             .active(|s| s.opacity(0.7))
                             .on_click(cx.listener(move |this, _, _, cx| this.set_member_filter(filter, cx)))
                     }
@@ -902,7 +902,7 @@ impl Hotline {
             };
             let failed = members.error.is_some();
             let waiting = members.loading && !failed;
-            let label = div().text_size(px(13.)).text_color(if failed { theme::DANGER } else { theme::TEXT_FAINT }).child(text);
+            let label = div().text_size(px(13.)).text_color(if failed { theme::danger() } else { theme::text_faint() }).child(text);
             div()
                 .flex_1()
                 .flex()
@@ -1114,7 +1114,7 @@ impl Hotline {
                             common.title.clone(),
                             count.filter(|n| *n > 0).map(|n| util::members_label(n, common.is_channel()).into()),
                         ))
-                        .child(icon(ic::CHEVRON_RIGHT, 14., theme::TEXT_FAINT))
+                        .child(icon(ic::CHEVRON_RIGHT, 14., theme::text_faint()))
                         .on_click(cx.listener(move |this, _, window, cx| this.open_common_group(id, window, cx)))
                         .into_any_element()
                 })
@@ -1224,7 +1224,7 @@ impl Hotline {
         let (glyph, line) = role_line(&member.role, kind);
         let mut rows = vec![
             row()
-                .child(icon(glyph, 18., if member.role.is_admin() { theme::ACCENT } else { theme::TEXT_DIM }))
+                .child(icon(glyph, 18., if member.role.is_admin() { theme::accent() } else { theme::text_dim() }))
                 .child(titled(line, None))
                 .children((!member.tag.is_empty()).then(|| tag_chip(member.tag.clone(), member.role.is_creator())))
                 .into_any_element(),
@@ -1234,7 +1234,7 @@ impl Hotline {
             rows.push(self.nav_row(
                 "member-rights",
                 ic::SHIELD,
-                theme::ACCENT,
+                theme::accent(),
                 if allowed.edit_admin { "Edit admin rights" } else { "Make admin" },
                 None,
                 cx.listener(|this, _, _, cx| this.open_rights(cx)),
@@ -1257,7 +1257,7 @@ impl Hotline {
             rows.push(self.nav_row(
                 "member-restrict",
                 ic::LOCK,
-                theme::TEXT_DIM,
+                theme::text_dim(),
                 if matches!(member.role, Role::Restricted { .. }) { "Edit restrictions" } else { "Restrict" },
                 None,
                 cx.listener(|this, _, _, cx| this.open_restrict(cx)),
@@ -1336,7 +1336,7 @@ impl Hotline {
                 None,
                 vec![
                     row()
-                        .child(icon(ic::SHIELD, 18., theme::ACCENT))
+                        .child(icon(ic::SHIELD, 18., theme::accent()))
                         .child(titled("All administrator rights", None))
                         .into_any_element(),
                 ],
@@ -1378,7 +1378,7 @@ impl Hotline {
                             div()
                                 .flex_none()
                                 .text_size(px(12.))
-                                .text_color(if left < 0 { theme::DANGER } else { theme::TEXT_FAINT })
+                                .text_color(if left < 0 { theme::danger() } else { theme::text_faint() })
                                 .child(left.to_string()),
                         )
                         .into_any_element(),
@@ -1426,7 +1426,7 @@ impl Hotline {
                     .pl(px(16.))
                     .text_size(px(13.))
                     .line_height(px(18.))
-                    .text_color(theme::DANGER)
+                    .text_color(theme::danger())
                     .children(error),
             )
             .child(pill(id, label, Pill::Accent, enabled, on_click).h(px(34.)).px(px(22.)))
@@ -1480,12 +1480,12 @@ impl Hotline {
                     .whitespace_nowrap()
                     .map(|chip| {
                         if selected {
-                            chip.bg(theme::ACCENT).text_color(gpui::white())
+                            chip.bg(theme::accent()).text_color(gpui::white())
                         } else {
-                            chip.bg(theme::FIELD)
-                                .text_color(theme::TEXT_DIM)
+                            chip.bg(theme::field())
+                                .text_color(theme::text_dim())
                                 .cursor_pointer()
-                                .hover(|s| s.bg(theme::RAISED).text_color(theme::TEXT))
+                                .hover(|s| s.bg(theme::raised()).text_color(theme::text()))
                                 .active(|s| s.opacity(0.7))
                                 .on_click(cx.listener(move |this, _, _, cx| this.set_restrict_until(ix, cx)))
                         }
@@ -1556,7 +1556,7 @@ impl Hotline {
                     .px(px(16.))
                     .text_size(px(13.))
                     .line_height(px(18.))
-                    .text_color(theme::DANGER)
+                    .text_color(theme::danger())
                     .child(error)
                     .into_any_element(),
             );
@@ -1588,9 +1588,9 @@ impl Hotline {
                             .justify_center()
                             .map(|mark| {
                                 if chosen {
-                                    mark.bg(theme::ACCENT).child(icon(ic::CHECK, 13., gpui::white()))
+                                    mark.bg(theme::accent()).child(icon(ic::CHECK, 13., gpui::white()))
                                 } else {
-                                    mark.border_1().border_color(theme::BADGE_MUTED)
+                                    mark.border_1().border_color(theme::badge_muted())
                                 }
                             }),
                     )
@@ -1626,7 +1626,7 @@ impl Hotline {
             vec![self.nav_row(
                 "info-media",
                 ic::IMAGE,
-                theme::ACCENT,
+                theme::accent(),
                 "Shared media",
                 None,
                 cx.listener(move |this, _, _, cx| this.open_shared_media(chat_id, cx)),
@@ -1671,12 +1671,12 @@ impl Hotline {
                     .whitespace_nowrap()
                     .map(|chip| {
                         if selected {
-                            chip.bg(theme::ACCENT).text_color(gpui::white())
+                            chip.bg(theme::accent()).text_color(gpui::white())
                         } else {
-                            chip.bg(theme::FIELD)
-                                .text_color(theme::TEXT_DIM)
+                            chip.bg(theme::field())
+                                .text_color(theme::text_dim())
                                 .cursor_pointer()
-                                .hover(|style| style.bg(theme::RAISED).text_color(theme::TEXT))
+                                .hover(|style| style.bg(theme::raised()).text_color(theme::text()))
                                 .on_click(cx.listener(move |this, _, _, cx| this.set_gallery_kind(filter, cx)))
                         }
                     })
@@ -1693,12 +1693,12 @@ impl Hotline {
                 .flex()
                 .items_center()
                 .gap(px(4.))
-                .bg(theme::ACCENT_SOFT)
-                .text_color(theme::ACCENT)
+                .bg(theme::accent_soft())
+                .text_color(theme::accent())
                 .text_size(px(12.5))
                 .cursor_pointer()
                 .child(util::day_label(start))
-                .child(icon(ic::CLOSE, 12., theme::ACCENT))
+                .child(icon(ic::CLOSE, 12., theme::accent()))
                 .on_click(cx.listener(|this, _, _, cx| this.gallery_clear_date(cx)))
         });
 
@@ -1721,7 +1721,7 @@ impl Hotline {
                 kind.empty().into()
             };
             let waiting = loading && failed.is_none();
-            let label = div().text_size(px(13.)).text_color(if failed.is_some() { theme::DANGER } else { theme::TEXT_FAINT }).child(text);
+            let label = div().text_size(px(13.)).text_color(if failed.is_some() { theme::danger() } else { theme::text_faint() }).child(text);
             div()
                 .flex_1()
                 .flex()
@@ -1799,8 +1799,8 @@ impl Hotline {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .bg(if show_calendar || range.is_some() { theme::ACCENT_SOFT } else { theme::FIELD })
-                            .child(icon(ic::CLOCK, 15., if show_calendar || range.is_some() { theme::ACCENT } else { theme::TEXT_DIM }))
+                            .bg(if show_calendar || range.is_some() { theme::accent_soft() } else { theme::field() })
+                            .child(icon(ic::CLOCK, 15., if show_calendar || range.is_some() { theme::accent() } else { theme::text_dim() }))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_gallery_calendar(cx))),
                     ),
             )
@@ -1812,7 +1812,7 @@ impl Hotline {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(div().flex_1().text_size(px(12.5)).text_color(theme::DANGER).child(failed.clone().unwrap_or_default()))
+                        .child(div().flex_1().text_size(px(12.5)).text_color(theme::danger()).child(failed.clone().unwrap_or_default()))
                         .child(pill("gallery-more-retry", "Try again", Pill::Neutral, true, cx.listener(|this, _, _, cx| {
                             this.gallery_retry(cx);
                         }))),
@@ -1874,7 +1874,7 @@ impl Hotline {
         let (title, detail) = gallery::row_text(kind, item);
         let thumb = (item.thumb != 0 || item.mini.is_some()).then(|| self.gallery_thumb(item, false, false));
         clickable(row().id(("gallery-row", index)))
-            .child(thumb.unwrap_or_else(|| icon(kind.glyph(), 18., theme::TEXT_DIM).into_any_element()))
+            .child(thumb.unwrap_or_else(|| icon(kind.glyph(), 18., theme::text_dim()).into_any_element()))
             .child(titled(title, Some(detail)))
             .on_click(cx.listener(move |this, _, window, cx| this.open_gallery_message(chat_id, message_id, window, cx)))
             .into_any_element()
@@ -1883,7 +1883,7 @@ impl Hotline {
     /// Square thumbnail for the grid, or a small cover beside a row.
     fn gallery_thumb(&self, item: &gallery::MediaItem, video: bool, fill: bool) -> AnyElement {
         let side = if fill { None } else { Some(36.) };
-        let mut frame = div().rounded(px(8.)).overflow_hidden().bg(theme::FIELD).flex().items_center().justify_center();
+        let mut frame = div().rounded(px(8.)).overflow_hidden().bg(theme::field()).flex().items_center().justify_center();
         frame = match side {
             Some(side) => frame.size(px(side)).flex_none(),
             None => frame.size_full(),
@@ -1895,7 +1895,7 @@ impl Hotline {
         } else if let Some(mini) = item.mini.clone() {
             frame.child(img(mini).size_full().object_fit(ObjectFit::Cover)).into_any_element()
         } else {
-            frame.child(icon(if video { ic::VIDEO } else { ic::IMAGE }, if fill { 18. } else { 16. }, theme::TEXT_FAINT)).into_any_element()
+            frame.child(icon(if video { ic::VIDEO } else { ic::IMAGE }, if fill { 18. } else { 16. }, theme::text_faint())).into_any_element()
         }
     }
 }

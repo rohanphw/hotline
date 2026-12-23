@@ -5,6 +5,7 @@
 
 mod folders;
 mod model;
+mod privacy;
 mod security;
 mod view;
 
@@ -32,6 +33,8 @@ enum Page {
     /// Sub-pages of Privacy and Security.
     Blocked,
     Password,
+    /// One privacy setting with its exceptions.
+    PrivacyRule,
     Folders,
     /// Sub-page of Folders: one folder being created or edited.
     FolderEdit,
@@ -49,6 +52,7 @@ impl Page {
             Page::Account => "Account",
             Page::Blocked => "Blocked Users",
             Page::Password => "Two-Step Verification",
+            Page::PrivacyRule => "Privacy",
             Page::Folders => "Chat Folders",
             Page::FolderEdit => "Folder",
         }
@@ -57,7 +61,7 @@ impl Page {
     /// The page a sub-page is reached from.
     fn parent(self) -> Option<Page> {
         match self {
-            Page::Blocked | Page::Password => Some(Page::Privacy),
+            Page::Blocked | Page::Password | Page::PrivacyRule => Some(Page::Privacy),
             Page::FolderEdit => Some(Page::Folders),
             _ => None,
         }
@@ -116,6 +120,7 @@ enum Toggle {
     DockBounce,
     LoopStickers,
     CallSounds,
+    DoubleClickReacts,
     ScopeEnabled(usize),
     ScopePreview(usize),
 }
@@ -124,6 +129,61 @@ enum Toggle {
 struct PrivacyRow {
     rules: Fetch<Vec<Value>>,
     saving: bool,
+    /// Bumped by every load, save and pushed update, so only the latest answer lands.
+    seq: u64,
+    /// Telegram pushed rules while a save was in flight; a failed save keeps them.
+    pushed: bool,
+}
+
+impl PrivacyRow {
+    /// Only fresh rules may be edited: not while saving, refetching, or after a failed refresh.
+    fn editable(&self) -> bool {
+        self.rules.data.is_some() && !self.saving && !self.rules.loading && self.rules.error.is_none()
+    }
+
+    fn begin_load(&mut self) -> u64 {
+        self.rules.begin();
+        self.seq += 1;
+        self.seq
+    }
+
+    /// An answer to `begin_load`; dropped once anything newer has happened.
+    fn loaded(&mut self, seq: u64, result: Result<Vec<Value>, TdError>) {
+        if self.seq != seq {
+            return;
+        }
+        self.rules.loading = false;
+        if !self.saving {
+            self.rules.finish(result);
+        }
+    }
+
+    /// Show `after` at once. Returns the rules to restore on failure, or
+    /// `None` when the current rules aren't fresh enough to build on.
+    fn begin_save(&mut self, after: Vec<Value>) -> Option<Vec<Value>> {
+        if !self.editable() {
+            return None;
+        }
+        self.saving = true;
+        self.pushed = false;
+        self.seq += 1;
+        self.rules.data.replace(after)
+    }
+
+    fn saved(&mut self, result: &Result<Value, TdError>, before: Vec<Value>) {
+        self.saving = false;
+        if result.is_err() && !self.pushed {
+            self.rules.data = Some(before);
+        }
+    }
+
+    /// Rules Telegram announced, from this or another device: the newest truth.
+    fn push(&mut self, rules: Vec<Value>) {
+        self.seq += 1;
+        self.pushed = self.saving;
+        self.rules.loading = false;
+        self.rules.finish(Ok(rules));
+    }
 }
 
 pub struct State {
@@ -154,6 +214,7 @@ pub struct State {
     storage: Fetch<Storage>,
     clearing: bool,
     security: security::State,
+    privacy_edit: privacy::State,
     folders: folders::State,
 
     confirm: Option<Confirm>,
@@ -207,6 +268,7 @@ impl State {
             storage: Fetch::default(),
             clearing: false,
             security: security::State::new(window, cx),
+            privacy_edit: privacy::State::new(window, cx),
             folders: folders::State::new(window, cx),
             confirm: None,
             confirm_seq: 0,
@@ -236,6 +298,7 @@ impl State {
         self.storage = Fetch::default();
         self.clearing = false;
         self.security.reset();
+        self.privacy_edit.reset();
         self.folders.reset();
         self.confirm = None;
         self.toggled = None;
@@ -278,7 +341,7 @@ impl Hotline {
             cx.notify();
             return;
         }
-        if self.close_password_form(cx) || self.close_folder_picker(cx) {
+        if self.close_password_form(cx) || self.close_folder_picker(cx) || self.close_privacy_picker(cx) {
             return;
         }
         match self.settings.page.parent() {
@@ -289,6 +352,7 @@ impl Hotline {
 
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.close_password_form(cx);
+        self.close_privacy_picker(cx);
         self.app_lock.choosing = false;
         self.settings.open = false;
         self.settings.confirm = None;
@@ -308,6 +372,7 @@ impl Hotline {
             return;
         }
         self.close_password_form(cx);
+        self.close_privacy_picker(cx);
         self.settings.page = page;
         self.load_settings_page(cx);
         cx.notify();
@@ -327,6 +392,7 @@ impl Hotline {
             }
             Page::Blocked => self.load_blocked(cx),
             Page::Password => self.load_password_state(cx),
+            Page::PrivacyRule => self.load_privacy_rule(cx),
             Page::Devices => self.load_sessions(cx),
             Page::Storage => self.load_storage(cx),
             Page::General | Page::Account | Page::Folders | Page::FolderEdit => {}
@@ -544,6 +610,7 @@ impl Hotline {
             Toggle::DockBounce => self.prefs.dock_bounce,
             Toggle::LoopStickers => self.prefs.loop_stickers,
             Toggle::CallSounds => self.prefs.call_sounds,
+            Toggle::DoubleClickReacts => self.prefs.double_click_reacts,
             Toggle::ScopeEnabled(ix) => model::scope_enabled(scope(ix)?),
             Toggle::ScopePreview(ix) => model::scope_preview(scope(ix)?),
         })
@@ -570,6 +637,7 @@ impl Hotline {
                 self.refresh_dock_badge();
             }
             Toggle::DockBounce => self.prefs.dock_bounce = value,
+            Toggle::DoubleClickReacts => self.prefs.double_click_reacts = value,
             Toggle::LoopStickers => {
                 self.prefs.loop_stickers = value;
                 super::stickers::set_loop(value);
@@ -625,47 +693,42 @@ impl Hotline {
 
     fn load_privacy(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some((setting, _)) = model::PRIVACY.get(ix) else { return };
-        self.settings.privacy[ix].rules.begin();
+        let seq = self.settings.privacy[ix].begin_load();
         self.settings_request(model::privacy_get(setting), cx, move |this, result, _| {
-            let row = &mut this.settings.privacy[ix];
-            // An answer that raced with a change in flight would undo it on screen.
-            if row.saving {
-                row.rules.loading = false;
-                return;
-            }
-            row.rules.finish(result.map(|v| v["rules"].as_array().cloned().unwrap_or_default()));
+            // An older answer, or one racing a change or update, would undo it on screen.
+            this.settings.privacy[ix].loaded(seq, result.map(|v| model::rules_of(&v)));
         });
     }
 
+    /// Rules changed here or on another device while Settings may be showing them.
+    pub(super) fn privacy_rules_update(&mut self, update: &Value, cx: &mut Context<Self>) {
+        let Some((ix, rules)) = model::privacy_update(update) else { return };
+        self.settings.privacy[ix].push(rules);
+        cx.notify();
+    }
+
     fn set_privacy(&mut self, ix: usize, base: Base, cx: &mut Context<Self>) {
+        let Some(before) = self.settings.privacy.get(ix).and_then(|row| row.rules.data.as_deref()) else { return };
+        if model::base_of(before) != base {
+            let after = model::with_base(before, base);
+            self.save_privacy_rules(ix, after, cx);
+        }
+    }
+
+    /// Show `after` at once and send it; put the old rules back if Telegram refuses.
+    fn save_privacy_rules(&mut self, ix: usize, after: Vec<Value>, cx: &mut Context<Self>) {
         let Some((setting, _)) = model::PRIVACY.get(ix) else { return };
-        let row = &mut self.settings.privacy[ix];
-        if row.saving {
-            return;
-        }
-        let Some(before) = row.rules.data.clone() else { return };
-        if model::base_of(&before) == base {
-            return;
-        }
-        let after = model::with_base(&before, base);
         let request = model::privacy_set(setting, &after);
-        row.rules.data = Some(after);
-        row.rules.error = None;
-        row.saving = true;
+        let Some(before) = self.settings.privacy[ix].begin_save(after) else { return };
         cx.notify();
         self.settings_request(request, cx, move |this, result, cx| {
-            let row = &mut this.settings.privacy[ix];
-            row.saving = false;
-            match result {
-                // Read back what Telegram stored; it may normalize the rules.
-                Ok(_) => this.load_privacy(ix, cx),
-                Err(error) => {
-                    row.rules.data = Some(before);
-                    let text = model::friendly_error(&error);
-                    row.rules.error = Some(text.clone().into());
-                    this.show_notice(text, cx);
-                }
+            this.settings.privacy[ix].saved(&result, before);
+            if let Err(error) = &result {
+                this.show_notice(model::friendly_error(error), cx);
             }
+            // Read back what Telegram stored: it may normalize the rules, or
+            // another device may have changed them meanwhile.
+            this.load_privacy(ix, cx);
         });
     }
 
@@ -756,5 +819,140 @@ impl Hotline {
         }
         self.close_settings(cx);
         self.log_out(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Sender;
+
+    fn rule(kind: &str) -> Value {
+        json!({"@type": kind})
+    }
+
+    fn failed() -> TdError {
+        TdError { code: 500, message: "Request aborted".into() }
+    }
+
+    fn loaded_row(rules: Vec<Value>) -> PrivacyRow {
+        let mut row = PrivacyRow::default();
+        let seq = row.begin_load();
+        row.loaded(seq, Ok(rules));
+        row
+    }
+
+    #[test]
+    fn pushed_rules_outrank_loads_already_in_flight() {
+        let mut row = PrivacyRow::default();
+        let first = row.begin_load();
+        let pushed = vec![rule("userPrivacySettingRuleAllowContacts")];
+        row.push(pushed.clone());
+        assert!(row.editable());
+        // The older answer arrives late, as success or failure: neither undoes the update.
+        row.loaded(first, Ok(vec![rule("userPrivacySettingRuleAllowAll")]));
+        row.loaded(first, Err(failed()));
+        assert_eq!(row.rules.data.as_deref(), Some(&pushed[..]));
+        assert!(row.rules.error.is_none() && !row.rules.loading);
+
+        // A load started after the update lands normally.
+        let next = row.begin_load();
+        row.loaded(next, Ok(vec![rule("userPrivacySettingRuleRestrictAll")]));
+        assert_eq!(model::base_of(row.rules.data.as_deref().unwrap()), Base::Nobody);
+    }
+
+    #[test]
+    fn stale_rules_are_never_written() {
+        // Nothing loaded yet.
+        assert!(PrivacyRow::default().begin_save(vec![]).is_none());
+
+        // Refetching: the shown rules may be out of date.
+        let mut row = loaded_row(vec![rule("userPrivacySettingRuleAllowAll")]);
+        let seq = row.begin_load();
+        assert!(!row.editable());
+        assert!(row.begin_save(vec![rule("userPrivacySettingRuleRestrictAll")]).is_none());
+
+        // The refresh failed: the old rules stay visible but locked, with a reason to retry.
+        row.loaded(seq, Err(failed()));
+        assert!(row.rules.data.is_some() && row.rules.error.is_some() && !row.editable());
+        assert!(row.begin_save(vec![]).is_none());
+        assert_eq!(model::base_of(row.rules.data.as_deref().unwrap()), Base::Everybody);
+
+        // A retry or a pushed update makes them editable again.
+        let retry = row.begin_load();
+        row.loaded(retry, Ok(vec![rule("userPrivacySettingRuleAllowAll")]));
+        assert!(row.editable());
+        row.begin_load();
+        row.push(vec![rule("userPrivacySettingRuleAllowContacts")]);
+        assert!(row.editable());
+    }
+
+    #[test]
+    fn failed_save_restores_unless_telegram_reported_newer_rules() {
+        let before = vec![
+            json!({"@type": "userPrivacySettingRuleAllowPremiumUsers"}),
+            rule("userPrivacySettingRuleAllowContacts"),
+        ];
+        let mut row = loaded_row(before.clone());
+        let after = privacy::with_member(&before, privacy::List::Never, Sender::User(7), true);
+        let restore = row.begin_save(after.clone()).unwrap();
+        assert_eq!(restore, before);
+        assert_eq!(row.rules.data.as_deref(), Some(&after[..]));
+        assert!(!row.editable());
+        // A load answer racing the save is dropped.
+        let seq = row.begin_load();
+        row.loaded(seq, Ok(vec![]));
+        assert_eq!(row.rules.data.as_deref(), Some(&after[..]));
+        row.saved(&Err(failed()), restore);
+        assert_eq!(row.rules.data.as_deref(), Some(&before[..]));
+
+        // Another device changed the setting meanwhile: its rules survive the failure.
+        let mut row = loaded_row(before.clone());
+        let restore = row.begin_save(after).unwrap();
+        let elsewhere = vec![rule("userPrivacySettingRuleRestrictAll")];
+        row.push(elsewhere.clone());
+        row.saved(&Err(failed()), restore);
+        assert_eq!(row.rules.data.as_deref(), Some(&elsewhere[..]));
+        assert!(row.editable());
+    }
+
+    #[test]
+    fn privacy_updates_parse() {
+        let update = |setting: &str, rules: Value| {
+            json!({"@type": "updateUserPrivacySettingRules", "setting": {"@type": setting}, "rules": rules})
+        };
+        let rules = json!({"@type": "userPrivacySettingRules", "rules": [
+            {"@type": "userPrivacySettingRuleAllowUsers", "user_ids": [5]},
+            {"@type": "userPrivacySettingRuleRestrictAll"},
+        ]});
+        let (ix, parsed) = model::privacy_update(&update("userPrivacySettingShowPhoneNumber", rules.clone())).unwrap();
+        assert_eq!(model::PRIVACY[ix].0, "userPrivacySettingShowPhoneNumber");
+        assert_eq!(parsed, model::rules_of(&rules));
+        // Settings not shown here, malformed updates and other updates are ignored.
+        assert!(model::privacy_update(&update("userPrivacySettingAutosaveGifts", rules.clone())).is_none());
+        assert!(model::privacy_update(&update("userPrivacySettingShowStatus", Value::Null)).is_none());
+        assert!(model::privacy_update(&json!({"@type": "updateUser", "setting": {"@type": "userPrivacySettingShowStatus"}, "rules": rules})).is_none());
+        let (_, empty) = model::privacy_update(&update("userPrivacySettingShowBio", json!({"@type": "userPrivacySettingRules", "rules": []}))).unwrap();
+        assert!(empty.is_empty());
+    }
+
+    /// The offline backend announces stored rules like Telegram, and an
+    /// exception change keeps rules this app doesn't edit.
+    #[test]
+    fn demo_announces_stored_rules() {
+        let demo = crate::demo::Demo::new();
+        let (setting, _) = model::PRIVACY[0];
+        let before = model::rules_of(&demo.handle(&model::privacy_get(setting)).0);
+        let mut with_premium = before.clone();
+        with_premium.insert(0, json!({"@type": "userPrivacySettingRuleAllowPremiumUsers"}));
+        let after = privacy::with_member(&with_premium, privacy::List::Allow, Sender::User(8), true);
+
+        let (answer, updates) = demo.handle(&model::privacy_set(setting, &after));
+        assert_eq!(answer["@type"], "ok");
+        let (ix, announced) = updates.iter().find_map(model::privacy_update).unwrap();
+        assert_eq!((ix, &announced), (0, &after));
+        assert_eq!(announced[0]["@type"], "userPrivacySettingRuleAllowPremiumUsers");
+        assert_eq!(model::base_of(&announced), model::base_of(&before));
+        assert_eq!(model::rules_of(&demo.handle(&model::privacy_get(setting)).0), after);
     }
 }

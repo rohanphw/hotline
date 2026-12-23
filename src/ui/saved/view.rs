@@ -31,9 +31,9 @@ impl Hotline {
             .max_h(px(640.))
             .p(px(12.))
             .rounded(px(theme::RADIUS_MENU))
-            .bg(theme::RAISED)
+            .bg(theme::raised())
             .border_1()
-            .border_color(theme::EDGE)
+            .border_color(theme::edge())
             .shadow_xl()
             .flex()
             .flex_col()
@@ -52,8 +52,8 @@ impl Hotline {
                                         .id("saved-back")
                                         .map(widgets::tab_button)
                                         .cursor_pointer()
-                                        .text_color(theme::ACCENT)
-                                        .child(icon(ic::CHEVRON_LEFT, 16., theme::ACCENT))
+                                        .text_color(theme::accent())
+                                        .child(icon(ic::CHEVRON_LEFT, 16., theme::accent()))
                                         .on_click(cx.listener(|this, _, _, cx| this.saved_back_to_topics(cx))),
                                 )
                             })
@@ -69,7 +69,7 @@ impl Hotline {
                             .id("saved-close")
                             .map(widgets::tab_button)
                             .cursor_pointer()
-                            .child(icon(ic::CLOSE, 16., theme::TEXT_DIM))
+                            .child(icon(ic::CLOSE, 16., theme::text_dim()))
                             .on_click(cx.listener(|this, _, window, cx| this.close_saved(window, cx))),
                     ),
             )
@@ -103,7 +103,7 @@ impl Hotline {
                 .map(widgets::tab_button)
                 .cursor_pointer()
                 .text_size(px(13.))
-                .text_color(theme::ACCENT)
+                .text_color(theme::accent())
                 .child(format!("Open {name}"))
                 .on_click(cx.listener(|this, _, window, cx| this.saved_open_source(window, cx)))
                 .into_any_element(),
@@ -122,8 +122,8 @@ impl Hotline {
                 .rounded_full()
                 .text_size(px(12.))
                 .cursor_pointer()
-                .when(on, |c| c.bg(theme::ACCENT).text_color(gpui::white()))
-                .when(!on, |c| c.bg(theme::FIELD).text_color(theme::TEXT_DIM))
+                .when(on, |c| c.bg(theme::accent()).text_color(gpui::white()))
+                .when(!on, |c| c.bg(theme::field()).text_color(theme::text_dim()))
                 .child(media.label())
                 .on_click(cx.listener(move |this, _, _, cx| this.saved_set_media(media, cx)))
                 .into_any_element()
@@ -137,7 +137,7 @@ impl Hotline {
         let tags = if self.saved.tags_for == self.saved.topic { self.saved.tags.clone() } else { Vec::new() };
         let mut row = div().id("saved-tags").flex().flex_col().gap(px(6.));
         if tags.is_empty() {
-            row = row.child(div().text_size(px(12.)).text_color(theme::TEXT_FAINT).child("No reaction tags"));
+            row = row.child(div().text_size(px(12.)).text_color(theme::text_faint()).child("No reaction tags"));
         }
         let chips = tags.into_iter().enumerate().map(|(ix, tag)| {
             let on = active.as_ref() == Some(&tag.tag);
@@ -158,8 +158,8 @@ impl Hotline {
                         .rounded_full()
                         .text_size(px(12.))
                         .cursor_pointer()
-                        .when(on, |c| c.bg(theme::ACCENT).text_color(gpui::white()))
-                        .when(!on, |c| c.bg(theme::FIELD).text_color(theme::TEXT))
+                        .when(on, |c| c.bg(theme::accent()).text_color(gpui::white()))
+                        .when(!on, |c| c.bg(theme::field()).text_color(theme::text()))
                         .child(format!("{shown} {}", tag.count))
                         .on_click(cx.listener(move |this, _, _, cx| this.saved_toggle_tag(pick.clone(), cx))),
                 )
@@ -169,7 +169,7 @@ impl Hotline {
                         .map(widgets::tab_button)
                         .cursor_pointer()
                         .text_size(px(12.))
-                        .text_color(theme::TEXT_DIM)
+                        .text_color(theme::text_dim())
                         .child("Edit")
                         .on_click(cx.listener(move |this, _, window, cx| this.saved_begin_label(edit.clone(), window, cx))),
                 )
@@ -180,7 +180,7 @@ impl Hotline {
                             .map(widgets::tab_button)
                             .cursor_pointer()
                             .text_size(px(12.))
-                            .text_color(theme::TEXT_DIM)
+                            .text_color(theme::text_dim())
                             .child("Clear")
                             .on_click(cx.listener(move |this, _, _, cx| this.saved_clear_label(clear.clone(), cx))),
                     )
@@ -198,7 +198,7 @@ impl Hotline {
         let topics = self.saved.topics.clone();
         let mut list = div().id("saved-topics").flex().flex_col().gap(px(4.)).overflow_y_scroll().max_h(px(480.));
         if topics.is_empty() && !self.saved.topics_loading {
-            list = list.child(div().text_color(theme::TEXT_DIM).text_size(px(13.)).child(if self.saved.topics_done {
+            list = list.child(div().text_color(theme::text_dim()).text_size(px(13.)).child(if self.saved.topics_done {
                 "Nothing saved in another chat yet"
             } else {
                 "Loading saved chats"
@@ -221,7 +221,7 @@ impl Hotline {
                     .py(px(6.))
                     .rounded(px(8.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme::hexa(0xffffff, 0.06)))
+                    .hover(|s| s.bg(theme::overlay(0.06)))
                     .flex()
                     .flex_col()
                     .child(
@@ -230,9 +230,9 @@ impl Hotline {
                             .items_center()
                             .gap(px(6.))
                             .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(title))
-                            .when(topic.pinned, |row| row.child(icon(ic::PIN, 12., theme::TEXT_FAINT))),
+                            .when(topic.pinned, |row| row.child(icon(ic::PIN, 12., theme::text_faint()))),
                     )
-                    .when(!subtitle.is_empty(), |col| col.child(div().min_w_0().truncate().text_size(px(12.)).text_color(theme::TEXT_DIM).child(subtitle)))
+                    .when(!subtitle.is_empty(), |col| col.child(div().min_w_0().truncate().text_size(px(12.)).text_color(theme::text_dim()).child(subtitle)))
                     .on_click(cx.listener(move |this, _, _, cx| this.saved_pick_topic(id, cx))),
             );
         }
@@ -246,7 +246,7 @@ impl Hotline {
         let hits = self.saved.hits.clone();
         let mut list = div().id("saved-hits").flex().flex_col().gap(px(4.)).overflow_y_scroll().max_h(px(420.));
         if hits.is_empty() && !self.saved.hits_loading {
-            list = list.child(div().text_color(theme::TEXT_DIM).text_size(px(13.)).child("No messages"));
+            list = list.child(div().text_color(theme::text_dim()).text_size(px(13.)).child("No messages"));
         }
         for hit in hits {
             let id = hit.id;
@@ -264,7 +264,7 @@ impl Hotline {
                     .flex()
                     .items_start()
                     .gap(px(8.))
-                    .hover(|s| s.bg(theme::hexa(0xffffff, 0.06)))
+                    .hover(|s| s.bg(theme::overlay(0.06)))
                     .children(thumb)
                     .child(
                         div()
@@ -274,7 +274,7 @@ impl Hotline {
                             .flex_col()
                             .gap(px(2.))
                             .child(div().min_w_0().truncate().child(preview))
-                            .child(div().text_size(px(12.)).text_color(theme::TEXT_FAINT).child(when))
+                            .child(div().text_size(px(12.)).text_color(theme::text_faint()).child(when))
                             .child(
                                 div()
                                     .flex()
@@ -285,7 +285,7 @@ impl Hotline {
                                             .map(widgets::tab_button)
                                             .cursor_pointer()
                                             .text_size(px(12.))
-                                            .text_color(theme::ACCENT)
+                                            .text_color(theme::accent())
                                             .child("Show")
                                             .on_click(cx.listener(move |this, _, window, cx| this.saved_jump(id, window, cx))),
                                     )
@@ -296,7 +296,7 @@ impl Hotline {
                                                 .map(widgets::tab_button)
                                                 .cursor_pointer()
                                                 .text_size(px(12.))
-                                                .text_color(theme::ACCENT)
+                                                .text_color(theme::accent())
                                                 .child(jump.label())
                                                 .on_click(cx.listener(move |this, _, window, cx| this.saved_jump_origin(id, window, cx))),
                                         )
@@ -322,8 +322,8 @@ impl Hotline {
         let image = path
             .map(|path| img(PathBuf::from(path.as_ref())).size_full().object_fit(ObjectFit::Cover).into_any_element())
             .or_else(|| known.and_then(|media| media.mini.clone()).map(|mini| img(mini).size_full().object_fit(ObjectFit::Cover).into_any_element()));
-        let square = div().flex_none().size(px(36.)).rounded(px(6.)).overflow_hidden().bg(theme::FIELD);
-        let square = if let Some(image) = image { square.child(image) } else { square.flex().items_center().justify_center().child(icon(ic::IMAGE, 16., theme::TEXT_FAINT)) };
+        let square = div().flex_none().size(px(36.)).rounded(px(6.)).overflow_hidden().bg(theme::field());
+        let square = if let Some(image) = image { square.child(image) } else { square.flex().items_center().justify_center().child(icon(ic::IMAGE, 16., theme::text_faint())) };
         Some(square.into_any_element())
     }
 
@@ -333,7 +333,7 @@ impl Hotline {
             .map(widgets::tab_button)
             .cursor_pointer()
             .text_size(px(13.))
-            .text_color(theme::ACCENT)
+            .text_color(theme::accent())
             .py(px(6.))
             .child(label)
             .on_click(cx.listener(|this, _, _, cx| this.saved_more(cx)))

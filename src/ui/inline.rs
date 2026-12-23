@@ -75,17 +75,17 @@ impl Hotline {
                     .px(px(6.))
                     .h(px(34.))
                     .rounded(px(theme::RADIUS_INSET))
-                    .bg(theme::IN_TINT)
-                    .text_color(theme::TEXT)
+                    .bg(theme::in_tint())
+                    .text_color(theme::text())
                     .text_size(px(13.))
                     .font_weight(FontWeight::MEDIUM)
                     .child(div().min_w_0().truncate().child(button["text"].as_str()?.to_owned()))
-                    .children(glyph.map(|path| icon(path, 13., theme::TEXT_DIM)));
+                    .children(glyph.map(|path| icon(path, 13., theme::text_dim())));
                 let cell = if kind["@type"] == "inlineKeyboardButtonTypeDisabled" {
                     cell.opacity(0.5)
                 } else {
                     cell.cursor_pointer()
-                        .hover(|s| s.bg(theme::ACCENT_SOFT))
+                        .hover(|s| s.bg(theme::accent_soft()))
                         .active(|s| s.opacity(0.7))
                         .on_click(cx.listener(move |this, _, window, cx| match &action {
                             Action::Copy(text) => {

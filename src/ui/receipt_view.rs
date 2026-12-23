@@ -50,8 +50,8 @@ impl Hotline {
             .flex()
             .items_center()
             .cursor_pointer()
-            .hover(|s| s.bg(theme::hexa(0xffffff, 0.08)))
-            .active(|s| s.bg(theme::hexa(0xffffff, 0.13)))
+            .hover(|s| s.bg(theme::overlay(0.08)))
+            .active(|s| s.bg(theme::overlay(0.13)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.receipts.id == id {
                     this.receipts.detail = !this.receipts.detail;
@@ -62,7 +62,7 @@ impl Hotline {
         if paths.is_empty() {
             row = match mark {
                 Some(emoji) => row.child(div().w(px(16.)).child(emoji)),
-                None => row.child(icon(if summary.symbol == "checkmark.circle" { ic::CHECKS } else { ic::CHECK }, 16., theme::TEXT_DIM)),
+                None => row.child(icon(if summary.symbol == "checkmark.circle" { ic::CHECKS } else { ic::CHECK }, 16., theme::text_dim())),
             };
         } else {
             let width = 16. + (paths.len().min(3).saturating_sub(1) as f32) * 10.;
@@ -73,7 +73,7 @@ impl Hotline {
         row = row.child(div().flex_1().truncate().child(summary.title.clone())).child(icon(
             if open { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT },
             12.,
-            theme::TEXT_DIM,
+            theme::text_dim(),
         ));
         let mut block = div().flex().flex_col().child(row);
         if open {
@@ -97,7 +97,7 @@ impl Hotline {
                             .flex_col()
                             .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(line.name.clone()))
                             .when(!line.detail.is_empty(), |col| {
-                                col.child(div().truncate().text_size(px(11.)).text_color(theme::TEXT_DIM).child(line.detail.clone()))
+                                col.child(div().truncate().text_size(px(11.)).text_color(theme::text_dim()).child(line.detail.clone()))
                             }),
                     )
                     .children(line.emoji.as_ref().map(|emoji| div().text_size(px(14.)).child(SharedString::from(emoji.clone()))))
@@ -111,7 +111,7 @@ impl Hotline {
                         .flex()
                         .items_center()
                         .text_size(px(12.))
-                        .text_color(theme::LINK)
+                        .text_color(theme::link())
                         .cursor_pointer()
                         .child("More reactions")
                         .on_click(cx.listener(|this, _, _, cx| this.load_more_receipts(cx))),

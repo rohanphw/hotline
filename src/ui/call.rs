@@ -567,7 +567,7 @@ impl Hotline {
             .child(
                 div()
                     .text_size(px(15.))
-                    .text_color(if matches!(call.state, CallState::Ended(CallEnd::Failed(_))) { theme::DANGER } else { theme::TEXT_DIM })
+                    .text_color(if matches!(call.state, CallState::Ended(CallEnd::Failed(_))) { theme::danger() } else { theme::text_dim() })
                     .child(status.clone()),
             )
             .when(self.call.remote_muted && live, |col| {
@@ -577,8 +577,8 @@ impl Hotline {
                         .items_center()
                         .gap(px(6.))
                         .text_size(px(13.))
-                        .text_color(theme::TEXT_FAINT)
-                        .child(icon(ic::MIC_OFF, 14., theme::TEXT_FAINT))
+                        .text_color(theme::text_faint())
+                        .child(icon(ic::MIC_OFF, 14., theme::text_faint()))
                         .child("Muted"),
                 )
             })
@@ -589,11 +589,11 @@ impl Hotline {
                         .px(px(12.))
                         .py(px(6.))
                         .rounded_full()
-                        .bg(theme::FIELD)
+                        .bg(theme::field())
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(icon(ic::LOCK, 13., theme::TEXT_FAINT))
+                        .child(icon(ic::LOCK, 13., theme::text_faint()))
                         .child(div().text_size(px(15.)).child(SharedString::from(call.emojis.join(" ")))),
                 )
             });
@@ -682,7 +682,7 @@ impl Hotline {
                 .bottom(px(132.))
                 .w(px(width * scale))
                 .h(px(height * scale))
-                .bg(theme::FIELD)
+                .bg(theme::field())
                 .border_1()
                 .border_color(theme::hexa(0xffffff, 0.14))
                 .shadow_lg()
@@ -707,8 +707,8 @@ impl Hotline {
                         .gap(px(8.))
                         .text_size(px(13.))
                         .child(div().font_weight(FontWeight::MEDIUM).child(name.clone()))
-                        .child(div().text_color(theme::TEXT_DIM).child(status.clone()))
-                        .when(self.call.remote_muted, |pill| pill.child(icon(ic::MIC_OFF, 14., theme::TEXT_DIM))),
+                        .child(div().text_color(theme::text_dim()).child(status.clone()))
+                        .when(self.call.remote_muted, |pill| pill.child(icon(ic::MIC_OFF, 14., theme::text_dim()))),
                 ),
                 None => col.child(identity).child(div().flex_1()),
             })
@@ -728,7 +728,7 @@ impl Hotline {
                     .top_0()
                     .left_0()
                     .size_full()
-                    .bg(theme::BG)
+                    .bg(theme::bg())
                     .flex()
                     .flex_col()
                     .children(picture_layer)
@@ -754,7 +754,7 @@ impl Hotline {
             .pl(px(14.))
             .pr(px(5.))
             .rounded_full()
-            .bg(theme::RAISED)
+            .bg(theme::raised())
             .border_1()
             .border_color(theme::hexa(0x30d158, 0.45))
             .shadow_lg()
@@ -764,7 +764,7 @@ impl Hotline {
             .cursor_pointer()
             .child(icon(ic::PHONE, 15., ANSWER))
             .child(div().max_w(px(180.)).truncate().font_weight(FontWeight::MEDIUM).text_size(px(13.)).child(name))
-            .child(div().text_size(px(13.)).text_color(theme::TEXT_DIM).child(status))
+            .child(div().text_size(px(13.)).text_color(theme::text_dim()).child(status))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.call.minimized = false;
                 cx.notify();
@@ -792,7 +792,7 @@ impl Hotline {
                     .id("call-bar-end")
                     .size(px(30.))
                     .rounded_full()
-                    .bg(theme::DANGER)
+                    .bg(theme::danger())
                     .flex()
                     .items_center()
                     .justify_center()
@@ -879,7 +879,7 @@ pub(super) fn screen_picker(sources: &[CaptureSource], group: bool, cx: &mut Con
             .cursor_pointer()
             .hover(|s| s.bg(theme::hexa(0xffffff, 0.08)))
             .active(|s| s.bg(theme::hexa(0xffffff, 0.12)))
-            .child(icon(if source.window { ic::FILE } else { SCREEN_ICON }, 16., theme::TEXT_DIM))
+            .child(icon(if source.window { ic::FILE } else { SCREEN_ICON }, 16., theme::text_dim()))
             .child(div().min_w_0().truncate().text_size(px(13.5)).child(label))
             .on_click(cx.listener(move |this, _, _, cx| this.pick_screen(group, key.clone(), cx)))
     });
@@ -900,7 +900,7 @@ pub(super) fn screen_picker(sources: &[CaptureSource], group: bool, cx: &mut Con
                 .w(px(320.))
                 .p(px(8.))
                 .rounded(px(16.))
-                .bg(theme::RAISED)
+                .bg(theme::raised())
                 .border_1()
                 .border_color(theme::hexa(0xffffff, 0.08))
                 .shadow_lg()
@@ -954,7 +954,7 @@ pub(super) fn call_button(id: &'static str, glyph: &'static str, label: &'static
     let (bg, fg) = match tone {
         Tone::Neutral => (theme::hexa(0xffffff, 0.1), gpui::white()),
         Tone::On => (theme::hex(0xffffff), gpui::black()),
-        Tone::Danger => (theme::DANGER, gpui::white()),
+        Tone::Danger => (theme::danger(), gpui::white()),
         Tone::Answer => (ANSWER, gpui::white()),
     };
     div()
@@ -977,7 +977,7 @@ pub(super) fn call_button(id: &'static str, glyph: &'static str, label: &'static
                 .child(icon(glyph, 26., fg)),
         )
         .hover(|s| s.opacity(0.88))
-        .child(div().text_size(px(12.)).line_height(px(16.)).text_color(theme::TEXT_DIM).child(label))
+        .child(div().text_size(px(12.)).line_height(px(16.)).text_color(theme::text_dim()).child(label))
 }
 
 /// The camera button, from (camera, sharing) to (camera, sharing). A call

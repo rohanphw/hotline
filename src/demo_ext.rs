@@ -9,6 +9,7 @@ mod create;
 mod info;
 mod manage;
 mod media;
+pub mod reactions;
 mod recorder;
 mod secret;
 mod search;
@@ -36,6 +37,9 @@ pub fn handle(request: &Value) -> Option<(Value, Vec<Value>)> {
     }
     // The demo forum answers for itself.
     if let Some(answer) = topics::handle(request) {
+        return Some(answer);
+    }
+    if let Some(answer) = reactions::handle(request) {
         return Some(answer);
     }
     if let Some(answer) = stickers::handle(request) {

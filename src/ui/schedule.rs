@@ -649,7 +649,7 @@ impl Hotline {
         if show_silent_toggle(saved, moving) {
             card = card.child(
                 dialog_row("schedule-silent", "Send silently", false)
-                    .when(silent, |row| row.bg(theme::ACCENT_SOFT))
+                    .when(silent, |row| row.bg(theme::accent_soft()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.schedule.silent = !this.schedule.silent;
                         cx.notify();
@@ -703,14 +703,14 @@ impl Hotline {
                 .text_size(px(12.))
                 .child(day.to_string());
             if ok {
-                cell = cell.map(tab_button).cursor_pointer().when(on, |s| s.bg(theme::ACCENT).text_color(gpui::white())).when(!on, |s| {
-                    s.hover(|s| s.bg(theme::hexa(0xffffff, 0.07)))
+                cell = cell.map(tab_button).cursor_pointer().when(on, |s| s.bg(theme::accent()).text_color(gpui::white())).when(!on, |s| {
+                    s.hover(|s| s.bg(theme::overlay(0.07)))
                 }).on_click(cx.listener(move |this, _, _, cx| {
                     this.schedule.day = Some(day);
                     cx.notify();
                 }));
             } else {
-                cell = cell.text_color(theme::TEXT_FAINT);
+                cell = cell.text_color(theme::text_faint());
             }
             cells.push(cell.into_any_element());
         }
@@ -768,9 +768,9 @@ impl Hotline {
         let copy = queue_copy(self.saved_here());
         let mut list = div().id("scheduled-list").flex().flex_col().gap(px(8.)).max_h(px(360.)).overflow_y_scroll();
         if !loaded {
-            list = list.child(div().text_color(theme::TEXT_DIM).child(copy.loading));
+            list = list.child(div().text_color(theme::text_dim()).child(copy.loading));
         } else if items.is_empty() {
-            list = list.child(div().text_color(theme::TEXT_DIM).child(copy.empty));
+            list = list.child(div().text_color(theme::text_dim()).child(copy.empty));
         }
         for item in items {
             let id = item.id;
@@ -786,7 +786,7 @@ impl Hotline {
                     .gap(px(4.))
                     .py(px(6.))
                     .child(div().truncate().child(item.preview))
-                    .child(div().text_size(px(12.)).text_color(theme::TEXT_DIM).child(when))
+                    .child(div().text_size(px(12.)).text_color(theme::text_dim()).child(when))
                     .child(
                         div()
                             .flex()
@@ -922,7 +922,7 @@ fn step_button(
         .justify_center()
         .rounded_full()
         .cursor_pointer()
-        .hover(|s| s.bg(theme::hexa(0xffffff, 0.07)))
+        .hover(|s| s.bg(theme::overlay(0.07)))
         .child(label)
         .on_click(cx.listener(move |this, _, _, cx| {
             bump(this);
@@ -939,7 +939,7 @@ fn text_button(id: impl Into<gpui::ElementId>, label: &'static str) -> gpui::Sta
         .rounded(px(8.))
         .text_size(px(13.))
         .cursor_pointer()
-        .hover(|s| s.bg(theme::hexa(0xffffff, 0.07)))
+        .hover(|s| s.bg(theme::overlay(0.07)))
         .child(label)
 }
 

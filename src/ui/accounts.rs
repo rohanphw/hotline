@@ -444,8 +444,8 @@ impl Render for Accounts {
             this.child(
                 div().absolute().bottom_3().left_3().right_3()
                     .px_3().py_2()
-                    .bg(theme::BG)
-                    .text_color(theme::DANGER)
+                    .bg(theme::bg())
+                    .text_color(theme::danger())
                     .text_size(crate::theme::px(13.))
                     .child(error),
             )

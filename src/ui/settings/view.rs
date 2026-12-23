@@ -39,10 +39,10 @@ const MENU: [(Page, &str, &str, u32); 7] = [
 
 /// Rounded group of rows, separated by hairlines inset from the left.
 pub(super) fn card(rows: Vec<AnyElement>) -> Div {
-    let mut card = div().w_full().rounded(px(14.)).bg(theme::FIELD).flex().flex_col().overflow_hidden();
+    let mut card = div().w_full().rounded(px(14.)).bg(theme::field()).flex().flex_col().overflow_hidden();
     for (ix, row) in rows.into_iter().enumerate() {
         if ix > 0 {
-            card = card.child(div().h(px(1.)).flex_none().ml(px(16.)).bg(theme::BORDER));
+            card = card.child(div().h(px(1.)).flex_none().ml(px(16.)).bg(theme::border()));
         }
         card = card.child(row);
     }
@@ -60,12 +60,12 @@ fn section_label(text: &'static str) -> Div {
         .text_size(px(11.5))
         .line_height(px(15.))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::TEXT_FAINT)
+        .text_color(theme::text_faint())
         .child(text.to_uppercase())
 }
 
 pub(super) fn footnote(text: impl Into<SharedString>) -> Div {
-    div().px(px(16.)).pt(px(8.)).text_size(px(12.)).line_height(px(17.)).text_color(theme::TEXT_FAINT).child(text.into())
+    div().px(px(16.)).pt(px(8.)).text_size(px(12.)).line_height(px(17.)).text_color(theme::text_faint()).child(text.into())
 }
 
 /// A labelled card, optionally with an explanation underneath.
@@ -89,12 +89,12 @@ pub(super) fn titled(title: impl Into<SharedString>, subtitle: Option<SharedStri
         .flex_col()
         .child(div().truncate().child(title.into()))
         .children(subtitle.map(|text| {
-            div().text_size(px(12.)).line_height(px(16.)).text_color(theme::TEXT_DIM).truncate().child(text)
+            div().text_size(px(12.)).line_height(px(16.)).text_color(theme::text_dim()).truncate().child(text)
         }))
 }
 
 pub(super) fn value_text(text: impl Into<SharedString>) -> Div {
-    div().flex_none().text_color(theme::TEXT_DIM).child(text.into())
+    div().flex_none().text_color(theme::text_dim()).child(text.into())
 }
 
 /// Small rounded-square icon on a solid color.
@@ -132,7 +132,7 @@ pub(super) fn switch(on: bool, slide: Option<u64>) -> Div {
         .flex_none()
         .relative()
         .rounded_full()
-        .bg(if on { theme::ACCENT } else { theme::BADGE_MUTED })
+        .bg(if on { theme::accent() } else { theme::badge_muted() })
         .child(knob)
 }
 
@@ -153,10 +153,10 @@ pub(super) fn pill(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let (bg, fg): (Rgba, Rgba) = match kind {
-        Pill::Accent => (theme::ACCENT, theme::hex(0xffffff)),
-        Pill::Neutral => (theme::RAISED, theme::TEXT),
-        Pill::Danger => (theme::hexa(0xff5a52, 0.14), theme::DANGER),
-        Pill::DangerSolid => (theme::DANGER, theme::hex(0xffffff)),
+        Pill::Accent => (theme::accent(), theme::hex(0xffffff)),
+        Pill::Neutral => (theme::raised(), theme::text()),
+        Pill::Danger => (theme::hexa(0xff5a52, 0.14), theme::danger()),
+        Pill::DangerSolid => (theme::danger(), theme::hex(0xffffff)),
     };
     div()
         .id(id)
@@ -192,12 +192,12 @@ pub(super) fn status_row(
     if let Some(error) = error {
         return Some(
             row()
-                .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(theme::DANGER).child(error))
+                .child(div().flex_1().min_w_0().text_size(px(13.)).text_color(theme::danger()).child(error))
                 .child(pill(id, "Try again", Pill::Neutral, !loading, retry))
                 .into_any_element(),
         );
     }
-    loading.then(|| row().text_size(px(13.)).text_color(theme::TEXT_FAINT).child("Loading…").into_any_element())
+    loading.then(|| row().text_size(px(13.)).text_color(theme::text_faint()).child("Loading…").into_any_element())
 }
 
 fn toggle_key(toggle: Toggle) -> usize {
@@ -210,6 +210,7 @@ fn toggle_key(toggle: Toggle) -> usize {
         Toggle::DockBounce => 4,
         Toggle::LoopStickers => 6,
         Toggle::CallSounds => 5,
+        Toggle::DoubleClickReacts => 8,
         Toggle::ScopeEnabled(ix) => 10 + ix * 2,
         Toggle::ScopePreview(ix) => 11 + ix * 2,
     }
@@ -236,7 +237,7 @@ impl Hotline {
         let phone = me.map(|u| phone_label(&u.phone)).unwrap_or_default();
         let username = me.map(|u| u.username.clone()).filter(|u| !u.is_empty()).map(|u| format!("@{u}"));
         let selected = page == Page::Profile;
-        let dim: Rgba = if selected { theme::OUT_DIM } else { theme::TEXT_DIM };
+        let dim: Rgba = if selected { theme::out_dim() } else { theme::text_dim() };
 
         let profile = div()
             .id("settings-profile")
@@ -249,7 +250,7 @@ impl Hotline {
             .flex()
             .items_center()
             .cursor_pointer()
-            .map(|card| if selected { card.bg(theme::ACCENT) } else { card.bg(theme::FIELD).hover(|s| s.bg(theme::RAISED)) })
+            .map(|card| if selected { card.bg(theme::accent()).text_color(gpui::white()) } else { card.bg(theme::field()).hover(|s| s.bg(theme::raised())) })
             .child(avatar(
                 &self.store,
                 me.and_then(|u| u.photo),
@@ -298,7 +299,7 @@ impl Hotline {
                 Page::Devices => devices.clone().map(Into::into),
                 _ => None,
             };
-            let dim: Rgba = if selected { theme::OUT_DIM } else { theme::TEXT_FAINT };
+            let dim: Rgba = if selected { theme::out_dim() } else { theme::text_faint() };
             div()
                 .id(("settings-menu", ix))
                 .map(crate::ui::widgets::tab_button)
@@ -310,7 +311,7 @@ impl Hotline {
                 .flex()
                 .items_center()
                 .cursor_pointer()
-                .map(|item| if selected { item.bg(theme::ACCENT) } else { item.hover(|s| s.bg(theme::HOVER)) })
+                .map(|item| if selected { item.bg(theme::accent()).text_color(gpui::white()) } else { item.hover(|s| s.bg(theme::hover())) })
                 .child(icon_tile(glyph, theme::hex(color), 28.))
                 .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(label))
                 .children(value.map(|value| div().flex_none().text_size(px(13.)).text_color(dim).child(value)))
@@ -353,6 +354,7 @@ impl Hotline {
             Page::Account => self.account_page(cx),
             Page::Blocked => self.blocked_page(cx),
             Page::Password => self.password_page(cx),
+            Page::PrivacyRule => self.privacy_rule_page(cx),
             Page::Folders => self.folders_page(cx),
             Page::FolderEdit => self.folder_edit_page(cx),
         };
@@ -375,7 +377,7 @@ impl Hotline {
                     .px(px(16.))
                     .py(px(8.))
                     .rounded_full()
-                    .bg(theme::RAISED)
+                    .bg(theme::raised())
                     .shadow_lg()
                     .text_size(px(13.))
                     .child(text),
@@ -390,7 +392,10 @@ impl Hotline {
             .flex_col()
             .relative()
             .child(drag_strip().h(px(46.)).relative().flex().items_center().justify_center().child(
-                div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(page.title()),
+                div().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(match page {
+                    Page::PrivacyRule => self.privacy_rule_title(),
+                    _ => page.title(),
+                }),
             ))
             // Sub-pages get a way back to the page they came from.
             .children(page.parent().map(|parent| {
@@ -474,7 +479,7 @@ impl Hotline {
 
         let field = |label: &'static str, input: AnyElement| {
             row()
-                .child(div().w(px(96.)).flex_none().text_color(theme::TEXT_DIM).child(label))
+                .child(div().w(px(96.)).flex_none().text_color(theme::text_dim()).child(label))
                 .child(div().flex_1().min_w_0().child(input))
                 .into_any_element()
         };
@@ -502,7 +507,7 @@ impl Hotline {
                     div()
                         .flex_none()
                         .text_size(px(12.))
-                        .text_color(if left < 0 { theme::DANGER } else { theme::TEXT_FAINT })
+                        .text_color(if left < 0 { theme::danger() } else { theme::text_faint() })
                         .child(left.to_string()),
                 )
                 .into_any_element()
@@ -526,7 +531,7 @@ impl Hotline {
             vec![
                 row()
                     .gap(px(1.))
-                    .child(div().flex_none().text_color(theme::TEXT_DIM).child("@"))
+                    .child(div().flex_none().text_color(theme::text_dim()).child("@"))
                     .child(div().flex_1().min_w_0().child(settings.username.clone()))
                     .into_any_element(),
             ],
@@ -563,7 +568,7 @@ impl Hotline {
                     .pl(px(16.))
                     .text_size(px(13.))
                     .line_height(px(18.))
-                    .text_color(theme::DANGER)
+                    .text_color(theme::danger())
                     .children(settings.profile_error.clone()),
             )
             .child(
@@ -577,6 +582,63 @@ impl Hotline {
     }
 
     // -- general --------------------------------------------------------------
+
+    /// Light, dark or follow macOS, as a segmented control.
+    fn appearance_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.prefs.appearance;
+        let segments: Vec<_> = theme::Appearance::ALL
+            .into_iter()
+            .map(|choice| {
+                let segment = div()
+                    .id(("appearance", choice as usize))
+                    .h(px(26.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(7.))
+                    .text_size(px(13.))
+                    .child(choice.label());
+                if choice == current {
+                    segment.bg(theme::accent()).text_color(gpui::white()).font_weight(FontWeight::MEDIUM)
+                } else {
+                    segment
+                        .text_color(theme::text_dim())
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme::text()))
+                        .on_click(cx.listener(move |this, _, window, cx| this.set_palette_prefs(Some(choice), None, window, cx)))
+                }
+            })
+            .collect();
+        row()
+            .child(titled("Appearance", Some("System follows macOS light and dark mode".into())))
+            .child(div().flex_none().flex().gap(px(2.)).p(px(2.)).rounded(px(9.)).bg(theme::raised()).children(segments))
+            .into_any_element()
+    }
+
+    /// Accent swatches; the chosen one is ringed in its own color.
+    fn accent_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let current = self.prefs.accent;
+        let swatches: Vec<_> = theme::Accent::ALL
+            .into_iter()
+            .map(|choice| {
+                div()
+                    .id(("accent-color", choice as usize))
+                    .size(px(24.))
+                    .flex_none()
+                    .p(px(2.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(if choice == current { choice.swatch() } else { theme::hexa(0x000000, 0.) })
+                    .cursor_pointer()
+                    .child(div().size_full().rounded_full().bg(choice.swatch()))
+                    .on_click(cx.listener(move |this, _, window, cx| this.set_palette_prefs(None, Some(choice), window, cx)))
+            })
+            .collect();
+        row()
+            .child(titled("Accent color", Some(current.label().into())))
+            .child(div().flex_none().flex().gap(px(6.)).children(swatches))
+            .into_any_element()
+    }
 
     fn general_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let status = self.update_status();
@@ -617,9 +679,12 @@ impl Hotline {
                 ],
                 None,
             ),
+            section(Some("Chat Style"), self.chat_style_rows(cx), Some(self.chat_style_note())),
             section(
                 Some("Appearance"),
                 vec![
+                    self.appearance_row(cx),
+                    self.accent_row(cx),
                     self.toggle_row(
                         "Use 12-hour time",
                         Some("Show 6:15 PM instead of 18:15"),
@@ -641,7 +706,31 @@ impl Hotline {
                 ],
                 None,
             ),
+            self.reactions_section(cx),
         ]
+    }
+
+    /// The account's quick reaction (kept by Telegram) and what double-click does here.
+    fn reactions_section(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let picking = self.quick_reaction_picking();
+        let quick = row()
+            .id("quick-reaction")
+            .map(crate::ui::widgets::tab_button)
+            .cursor_pointer()
+            .child(titled("Quick reaction", Some("Your default reaction on all your devices".into())))
+            .children(self.quick_reaction_art().map(|art| div().flex_none().text_size(px(20.)).child(art)))
+            .child(icon(if picking { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }, 14., theme::text_dim()))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_quick_reaction_picker(cx)))
+            .into_any_element();
+        let mut rows = vec![quick];
+        rows.extend(self.quick_reaction_grid(cx));
+        rows.push(self.toggle_row(
+            "Double-click to react",
+            Some("Send your quick reaction instead of replying"),
+            Toggle::DoubleClickReacts,
+            cx,
+        ));
+        section(Some("Reactions"), rows, None)
     }
 
     // -- notifications ----------------------------------------------------------
@@ -706,7 +795,7 @@ impl Hotline {
             rows.push(row().id("auto-lock").map(tab_button).cursor_pointer()
                 .child(titled("Auto-Lock", None))
                 .child(value_text(label))
-                .child(icon(if lock.choosing { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }, 15., theme::TEXT_DIM))
+                .child(icon(if lock.choosing { ic::CHEVRON_DOWN } else { ic::CHEVRON_RIGHT }, 15., theme::text_dim()))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.app_lock.choosing = !this.app_lock.choosing;
                     cx.notify();
@@ -714,14 +803,14 @@ impl Hotline {
             if lock.choosing {
                 for (ix, &(minutes, title)) in delays.iter().enumerate() {
                     rows.push(row().id(("lock-delay", ix)).map(tab_button).cursor_pointer().pl(px(32.))
-                        .hover(|s| s.bg(theme::RAISED))
+                        .hover(|s| s.bg(theme::raised()))
                         .child(titled(title, None))
-                        .when(minutes == lock.minutes, |r| r.child(icon(ic::CHECK, 18., theme::ACCENT)))
+                        .when(minutes == lock.minutes, |r| r.child(icon(ic::CHECK, 18., theme::accent())))
                         .on_click(cx.listener(move |this, _, _, cx| this.change_auto_lock(minutes, cx))).into_any_element());
                 }
             }
             rows.push(row().id("lock-now").map(tab_button).cursor_pointer()
-                .child(div().flex_1().text_color(theme::ACCENT).child("Lock Now"))
+                .child(div().flex_1().text_color(theme::accent()).child("Lock Now"))
                 .child(value_text("⇧⌘L"))
                 .on_click(cx.listener(|this, _, _, cx| this.lock_now(cx))).into_any_element());
         }
@@ -744,70 +833,41 @@ impl Hotline {
             .map(|(ix, (_, label))| {
                 let state = &self.settings.privacy[ix];
                 let rules = state.rules.data.as_deref();
-                let selected = rules.map(model::base_of);
                 let exceptions = rules.map(model::exception_count).unwrap_or(0);
                 let subtitle: Option<SharedString> = if let Some(error) = &state.rules.error {
                     Some(error.clone())
                 } else if rules.is_none() {
                     Some("Loading…".into())
+                } else if state.saving {
+                    Some("Saving…".into())
                 } else if exceptions > 0 {
                     Some(format!("+{exceptions} {}", if exceptions == 1 { "exception" } else { "exceptions" }).into())
                 } else {
                     None
                 };
-                let failed = state.rules.error.is_some();
-                let inert = state.saving || rules.is_none();
 
-                let control: AnyElement = if rules.is_none() && failed {
-                    pill(
-                        ("privacy-retry", ix),
-                        "Try again",
-                        Pill::Neutral,
-                        !state.rules.loading,
-                        cx.listener(move |this, _, _, cx| this.load_privacy(ix, cx)),
-                    )
-                    .into_any_element()
-                } else {
-                    div()
-                        .flex_none()
-                        .p(px(2.))
-                        .rounded_full()
-                        .bg(theme::BG)
-                        .flex()
-                        .when(inert, |control| control.opacity(0.5))
-                        .children(Base::ALL.into_iter().enumerate().map(|(option, base)| {
-                            let active = selected == Some(base);
-                            div()
-                                .id(("privacy-option", ix * 3 + option))
-                                .h(px(26.))
-                                .px(px(11.))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .whitespace_nowrap()
-                                .map(|segment| {
-                                    if active {
-                                        segment.bg(theme::ACCENT).text_color(gpui::white())
-                                    } else {
-                                        segment.text_color(theme::TEXT_DIM)
-                                    }
-                                })
-                                .when(!active && !inert, |segment| {
-                                    crate::ui::widgets::tab_button(segment)
-                                        .cursor_pointer()
-                                        .hover(|s| s.text_color(theme::TEXT))
-                                        .on_click(cx.listener(move |this, _, _, cx| this.set_privacy(ix, base, cx)))
-                                })
-                                .child(base.label())
-                        }))
-                        .into_any_element()
-                };
-
+                // Until the rules arrive a failed row offers a retry instead of opening.
+                if rules.is_none() && state.rules.error.is_some() {
+                    return row()
+                        .child(titled(*label, subtitle))
+                        .child(pill(
+                            ("privacy-retry", ix),
+                            "Try again",
+                            Pill::Neutral,
+                            !state.rules.loading,
+                            cx.listener(move |this, _, _, cx| this.load_privacy(ix, cx)),
+                        ))
+                        .into_any_element();
+                }
                 row()
+                    .id(("privacy-row", ix))
+                    .map(tab_button)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::overlay(0.03)))
                     .child(titled(*label, subtitle))
-                    .child(control)
+                    .children(rules.map(model::base_of).map(Base::label).map(value_text))
+                    .child(icon(ic::CHEVRON_RIGHT, 14., theme::text_faint()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_privacy_rule(ix, cx)))
                     .into_any_element()
             })
             .collect();
@@ -817,7 +877,7 @@ impl Hotline {
             section(
                 Some("Who can see or reach you"),
                 rows,
-                Some("Exceptions you set up for particular people or groups in another Telegram app are kept when you change a setting here.".into()),
+                Some("Open a setting to always or never allow particular people and groups. Rules set in other Telegram apps are kept when you change a setting here.".into()),
             ),
             self.security_links(cx),
         ]
@@ -856,7 +916,7 @@ impl Hotline {
             let ending = settings.terminating.contains(&id) || (settings.terminating_all && !session.current);
             row()
                 .py(px(10.))
-                .child(icon_tile(ic::DEVICES, if session.current { theme::ACCENT } else { theme::BADGE_MUTED }, 34.))
+                .child(icon_tile(ic::DEVICES, if session.current { theme::accent() } else { theme::badge_muted() }, 34.))
                 .child(
                     div()
                         .flex_1()
@@ -865,7 +925,7 @@ impl Hotline {
                         .flex_col()
                         .child(div().truncate().font_weight(FontWeight::MEDIUM).child(session.app.clone()))
                         .children(details.into_iter().map(|line| {
-                            div().truncate().text_size(px(12.)).line_height(px(16.)).text_color(theme::TEXT_DIM).child(line)
+                            div().truncate().text_size(px(12.)).line_height(px(16.)).text_color(theme::text_dim()).child(line)
                         })),
                 )
                 .when(!session.current, |row| {
@@ -898,7 +958,7 @@ impl Hotline {
         if others.is_empty() {
             out.push(section(
                 Some("Other devices"),
-                vec![row().text_color(theme::TEXT_DIM).child("No other devices are logged in.").into_any_element()],
+                vec![row().text_color(theme::text_dim()).child("No other devices are logged in.").into_any_element()],
                 None,
             ));
         } else {
@@ -970,7 +1030,7 @@ impl Hotline {
                 .child(titled("Total", None).font_weight(FontWeight::MEDIUM))
                 .child(
                     value_text(util::file_size(storage.files_size + storage.database_size + storage.other_size))
-                        .text_color(theme::TEXT),
+                        .text_color(theme::text()),
                 )
                 .into_any_element(),
         );
@@ -1023,7 +1083,7 @@ impl Hotline {
             .py(px(10.))
             .child(avatar(&self.store, me.and_then(|u| u.photo), me.map(|u| u.accent).unwrap_or(5), &name, 36.))
             .child(titled(name.clone(), phone.map(Into::into).or_else(|| Some("Active".into()))))
-            .child(icon(ic::CHECK, 16., theme::ACCENT))
+            .child(icon(ic::CHECK, 16., theme::accent()))
             .child(pill(
                 "account-edit",
                 "Edit",
@@ -1040,7 +1100,7 @@ impl Hotline {
             let mut line = row()
                 .id(("switch-account", id))
                 .map(crate::ui::widgets::tab_button)
-                .child(icon(ic::USER, 18., theme::TEXT_DIM))
+                .child(icon(ic::USER, 18., theme::text_dim()))
                 .child(titled(account.name, Some(subtitle)));
             if can_switch {
                 line = line.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.request_switch(id, cx)));
@@ -1052,8 +1112,8 @@ impl Hotline {
         let mut add = row()
             .id("add-account")
             .map(crate::ui::widgets::tab_button)
-            .child(icon(ic::USER_ADD, 18., theme::ACCENT))
-            .child(titled("Add account", Some("Sign in to another Telegram account".into())).text_color(theme::ACCENT));
+            .child(icon(ic::USER_ADD, 18., theme::accent()))
+            .child(titled("Add account", Some("Sign in to another Telegram account".into())).text_color(theme::accent()));
         if can_switch {
             add = add.cursor_pointer().on_click(cx.listener(|this, _, window, cx| this.request_add(window, cx)));
         } else {
@@ -1067,8 +1127,8 @@ impl Hotline {
         };
 
         let log_out = row()
-            .child(icon(ic::LOGOUT, 18., theme::DANGER))
-            .child(titled("Log out", Some("Sign out of Telegram on this Mac".into())).text_color(theme::DANGER))
+            .child(icon(ic::LOGOUT, 18., theme::danger()))
+            .child(titled("Log out", Some("Sign out of Telegram on this Mac".into())).text_color(theme::danger()))
             .child(pill(
                 "log-out",
                 if armed { "Confirm log out" } else { "Log out" },
@@ -1078,8 +1138,11 @@ impl Hotline {
             ))
             .into_any_element();
 
+        let emoji_status = section(Some("Emoji status"), self.emoji_status_rows(cx), self.emoji_status_note());
+
         vec![
             section(Some("Signed in as"), vec![who], None),
+            emoji_status,
             section(Some("Accounts"), accounts, accounts_note),
             section(
                 None,

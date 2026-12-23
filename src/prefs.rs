@@ -22,11 +22,18 @@ pub struct Prefs {
     pub loop_stickers: bool,
     /// Play the ringtone and other call sounds.
     pub call_sounds: bool,
+    /// Double-clicking a message sends the quick reaction (off: it replies).
+    pub double_click_reacts: bool,
+    /// Light, dark or follow macOS.
+    pub appearance: crate::theme::Appearance,
+    pub accent: crate::theme::Accent,
+    /// Wallpapers, chat themes, bubble shape and text size, per account.
+    pub chat_style: crate::ui::appearance::Looks,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { auto_update: true, banners: true, dock_badge: true, dock_bounce: true, reduce_motion: false, zoom_percent: 100, twelve_hour: false, call_sounds: true, loop_stickers: true }
+        Prefs { auto_update: true, banners: true, dock_badge: true, dock_bounce: true, reduce_motion: false, zoom_percent: 100, twelve_hour: false, call_sounds: true, loop_stickers: true, double_click_reacts: false, appearance: Default::default(), accent: Default::default(), chat_style: Default::default() }
     }
 }
 
@@ -36,10 +43,11 @@ fn path() -> PathBuf {
 
 impl Prefs {
     pub fn load() -> Prefs {
+        std::fs::read(path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).map_or_else(Prefs::default, |v| Prefs::parse(&v))
+    }
+
+    fn parse(value: &Value) -> Prefs {
         let defaults = Prefs::default();
-        let Some(value) = std::fs::read(path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
-            return defaults;
-        };
         let flag = |name: &str, default: bool| value[name].as_bool().unwrap_or(default);
         Prefs {
             auto_update: flag("auto_update", defaults.auto_update),
@@ -51,11 +59,23 @@ impl Prefs {
             reduce_motion: flag("reduce_motion", defaults.reduce_motion),
             loop_stickers: flag("loop_stickers", defaults.loop_stickers),
             call_sounds: flag("call_sounds", defaults.call_sounds),
+            double_click_reacts: flag("double_click_reacts", defaults.double_click_reacts),
+            appearance: value["appearance"].as_str().and_then(crate::theme::Appearance::from_key).unwrap_or(defaults.appearance),
+            accent: value["accent"].as_str().and_then(crate::theme::Accent::from_key).unwrap_or(defaults.accent),
+            chat_style: crate::ui::appearance::Looks::from_json(&value["chat_style"]),
         }
     }
 
     pub fn save(&self) {
-        let value = json!({
+        let path = path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, self.to_json().to_string());
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
             "auto_update": self.auto_update,
             "banners": self.banners,
             "dock_badge": self.dock_badge,
@@ -65,11 +85,58 @@ impl Prefs {
             "reduce_motion": self.reduce_motion,
             "loop_stickers": self.loop_stickers,
             "call_sounds": self.call_sounds,
+            "double_click_reacts": self.double_click_reacts,
+            "appearance": self.appearance.key(),
+            "accent": self.accent.key(),
+            "chat_style": self.chat_style.to_json(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn double_click_replies_unless_reactions_were_chosen() {
+        // Files written before the preference existed keep replying.
+        let old = json!({"twelve_hour": true});
+        assert!(!Prefs::parse(&old).double_click_reacts);
+        assert!(Prefs::parse(&old).twelve_hour);
+        assert!(!Prefs::default().double_click_reacts);
+        let chosen = Prefs { double_click_reacts: true, ..Prefs::default() };
+        assert_eq!(Prefs::parse(&chosen.to_json()), chosen);
+    }
+
+    #[test]
+    fn appearance_and_accent_persist_and_default_to_dark_blue() {
+        use crate::theme::{Accent, Appearance};
+        let old = json!({"twelve_hour": true});
+        assert_eq!((Prefs::parse(&old).appearance, Prefs::parse(&old).accent), (Appearance::Dark, Accent::Blue));
+        let unknown = json!({"appearance": "sepia", "accent": 3});
+        assert_eq!((Prefs::parse(&unknown).appearance, Prefs::parse(&unknown).accent), (Appearance::Dark, Accent::Blue));
+        let chosen = Prefs { appearance: Appearance::System, accent: Accent::Teal, ..Prefs::default() };
+        assert_eq!(chosen.to_json()["appearance"], "system");
+        assert_eq!(Prefs::parse(&chosen.to_json()), chosen);
+    }
+
+    #[test]
+    fn chat_style_persists_per_account_beside_light_and_dark() {
+        use crate::ui::appearance::{Shape, Wallpaper};
+        assert_eq!(Prefs::parse(&json!({"twelve_hour": true})).chat_style, Default::default());
+        let mut chosen = Prefs::default();
+        chosen.chat_style.edit(7, |a| {
+            a.wallpaper = Wallpaper::Meadow;
+            a.shape = Shape::Sharp;
+            a.text = 17;
+            a.chats.insert(-100, Wallpaper::Rose);
         });
-        let path = path();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, value.to_string());
+        let saved = chosen.to_json();
+        // Its own key: the light/dark choice keeps "appearance".
+        assert!(saved["appearance"].is_string());
+        let back = Prefs::parse(&saved);
+        assert_eq!(back, chosen);
+        assert_eq!(back.chat_style.look(7, -100).wallpaper, Wallpaper::Rose);
+        assert_eq!(back.chat_style.look(8, -100).wallpaper, Wallpaper::Plain);
     }
 }

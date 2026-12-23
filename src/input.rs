@@ -1216,7 +1216,7 @@ fn shape(
         let mut run = TextRun { len: end - start, ..base.clone() };
         if let Some((_, span)) = spans.iter().find(|(range, _)| range.start <= start && end <= range.end) {
             match span {
-                Span::Marker => run.color = theme::TEXT_FAINT.into(),
+                Span::Marker => run.color = theme::text_faint().into(),
                 Span::Bold => run.font.weight = gpui::FontWeight::BOLD,
                 Span::Italic => run.font.style = gpui::FontStyle::Italic,
                 Span::Strike => {
@@ -1224,10 +1224,10 @@ fn shape(
                 }
                 Span::Code => {
                     run.font.family = "Menlo".into();
-                    run.background_color = Some(theme::RAISED.into());
+                    run.background_color = Some(theme::raised().into());
                 }
-                Span::Spoiler => run.background_color = Some(theme::RAISED.into()),
-                Span::Link => run.color = theme::LINK.into(),
+                Span::Spoiler => run.background_color = Some(theme::raised().into()),
+                Span::Link => run.color = theme::link().into(),
             }
         }
         if marked.as_ref().is_some_and(|m| m.start <= start && end <= m.end) {
@@ -1309,7 +1309,7 @@ impl Element for TextElement {
         let line_height = window.line_height();
         let is_placeholder = input.content.is_empty();
         let display = if is_placeholder { input.placeholder.clone() } else { input.display_text() };
-        let color = if is_placeholder { theme::TEXT_FAINT.into() } else { window.text_style().color };
+        let color = if is_placeholder { theme::text_faint().into() } else { window.text_style().color };
         let marked = input
             .marked_range
             .as_ref()
@@ -1416,7 +1416,7 @@ impl Element for TextElement {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if focused {
                 for rect in prepaint.selection.drain(..) {
-                    window.paint_quad(fill(rect, theme::SELECTION));
+                    window.paint_quad(fill(rect, theme::selection()));
                 }
             }
             for (line, top) in laid.lines.iter().zip(&laid.tops) {
@@ -1429,7 +1429,7 @@ impl Element for TextElement {
                 let _ = line.paint(line_origin, laid.line_height, TextAlign::Left, None, window, cx);
             }
             if focused && let Some(cursor) = prepaint.cursor.take() {
-                window.paint_quad(fill(cursor, theme::ACCENT));
+                window.paint_quad(fill(cursor, theme::accent()));
             }
         });
 

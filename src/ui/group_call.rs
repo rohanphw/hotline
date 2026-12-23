@@ -785,7 +785,7 @@ impl Hotline {
                 .pl(px(14.))
                 .pr(px(5.))
                 .rounded_full()
-                .bg(theme::RAISED)
+                .bg(theme::raised())
                 .border_1()
                 .border_color(theme::hexa(0x30d158, 0.45))
                 .shadow_lg()
@@ -795,7 +795,7 @@ impl Hotline {
                 .cursor_pointer()
                 .child(icon(ic::GROUP, 15., SPEAKING))
                 .child(div().max_w(px(180.)).truncate().font_weight(FontWeight::MEDIUM).text_size(px(13.)).child(title))
-                .child(div().text_size(px(13.)).text_color(theme::TEXT_DIM).child(status))
+                .child(div().text_size(px(13.)).text_color(theme::text_dim()).child(status))
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let Some(active) = &mut this.group_call.active {
                         active.minimized = false;
@@ -825,7 +825,7 @@ impl Hotline {
                         .id("group-bar-leave")
                         .size(px(30.))
                         .rounded_full()
-                        .bg(theme::DANGER)
+                        .bg(theme::danger())
                         .flex()
                         .items_center()
                         .justify_center()
@@ -897,7 +897,7 @@ impl Hotline {
                 .items_center()
                 .gap(px(5.))
                 .text_size(px(12.5))
-                .child(icon(glyph, 13., theme::TEXT_DIM))
+                .child(icon(glyph, 13., theme::text_dim()))
                 .child(div().truncate().child(label))
         };
         let screen_tile = |frame: Option<calls::Frame>, label: SharedString| {
@@ -905,7 +905,7 @@ impl Hotline {
                 .w(px(tile_w))
                 .h(px(tile_h))
                 .rounded(px(18.))
-                .bg(theme::FIELD)
+                .bg(theme::field())
                 .border_2()
                 .border_color(theme::hexa(0xffffff, 0.04))
                 .relative()
@@ -918,7 +918,7 @@ impl Hotline {
                     Some(frame) => tile.child(
                         div().absolute().inset(px(6.)).child(surface(frame.0).size_full().object_fit(ObjectFit::Contain)),
                     ),
-                    None => tile.child(icon(SCREEN_ICON, 40., theme::TEXT_FAINT)),
+                    None => tile.child(icon(SCREEN_ICON, 40., theme::text_faint())),
                 })
                 .child(caption(label, SCREEN_ICON))
         };
@@ -953,7 +953,7 @@ impl Hotline {
                 .w(px(tile_w))
                 .h(px(tile_h))
                 .rounded(px(18.))
-                .bg(theme::FIELD)
+                .bg(theme::field())
                 .border_2()
                 .border_color(if speaking { SPEAKING } else { theme::hexa(0xffffff, 0.04) })
                 .relative()
@@ -985,7 +985,7 @@ impl Hotline {
                         .child(icon(
                             if silenced { ic::MIC_OFF } else { ic::MIC },
                             13.,
-                            if speaking { SPEAKING } else { theme::TEXT_DIM },
+                            if speaking { SPEAKING } else { theme::text_dim() },
                         ))
                         .child(div().truncate().child(name)),
                 )
@@ -1012,10 +1012,10 @@ impl Hotline {
                     .children(tiles),
             )
             .when(shown == 0, |grid| {
-                grid.child(div().text_color(theme::TEXT_FAINT).child(if active.joined { "Nobody else is here yet" } else { "Joining…" }))
+                grid.child(div().text_color(theme::text_faint()).child(if active.joined { "Nobody else is here yet" } else { "Joining…" }))
             })
             .when(more > 0, |grid| {
-                grid.child(div().text_size(px(12.5)).text_color(theme::TEXT_FAINT).child(format!("and {more} more")))
+                grid.child(div().text_size(px(12.5)).text_color(theme::text_faint()).child(format!("and {more} more")))
             });
 
         let grid = if live {
@@ -1079,7 +1079,7 @@ impl Hotline {
                         .h(px(30.))
                         .px(px(10.))
                         .rounded(px(9.))
-                        .bg(theme::FIELD)
+                        .bg(theme::field())
                         .flex()
                         .items_center()
                         .text_size(px(14.))
@@ -1104,7 +1104,7 @@ impl Hotline {
                 ),
                 None => bar.child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_size(px(15.)).child(title)),
             })
-            .child(div().flex_none().text_size(px(13.)).text_color(theme::TEXT_DIM).child(status))
+            .child(div().flex_none().text_size(px(13.)).text_color(theme::text_dim()).child(status))
             .child(div().flex_1())
             .when(sharing, |bar| {
                 bar.child(sharing_pill("group-sharing-stop", cx.listener(|this, _, _, cx| this.stop_group_screen(cx))))
@@ -1127,9 +1127,9 @@ impl Hotline {
                         .cursor_pointer()
                         .map(|pill| {
                             if armed {
-                                pill.bg(theme::DANGER).text_color(gpui::white())
+                                pill.bg(theme::danger()).text_color(gpui::white())
                             } else {
-                                pill.bg(theme::hexa(0xff5a52, 0.14)).text_color(theme::DANGER)
+                                pill.bg(theme::hexa(0xff5a52, 0.14)).text_color(theme::danger())
                             }
                         })
                         .hover(|s| s.opacity(0.85))
@@ -1153,7 +1153,7 @@ impl Hotline {
                     .top_0()
                     .left_0()
                     .size_full()
-                    .bg(theme::BG)
+                    .bg(theme::bg())
                     .flex()
                     .flex_col()
                     .child(top)

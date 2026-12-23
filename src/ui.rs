@@ -4,6 +4,7 @@ mod calendar;
 pub mod accounts;
 mod account_notifications;
 mod app_lock;
+pub(crate) mod appearance;
 mod attachments;
 mod auth;
 mod bots;
@@ -12,6 +13,7 @@ mod chat;
 mod group_call;
 mod convo;
 mod create;
+mod emoji_status;
 mod frame_log;
 mod global_search;
 mod info;
@@ -50,6 +52,8 @@ mod widgets;
 pub(crate) use convo::logic as convo_logic;
 #[cfg(test)]
 pub(crate) use topics::logic as topics_logic;
+#[cfg(test)]
+pub(crate) use emoji_status::set_request as emoji_status_request;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -596,6 +600,7 @@ pub struct Hotline {
     notice_seq: u64,
     menu: Option<Menu>,
     reactions: reactions::Choices,
+    reaction_local: reactions::Local,
     receipts: receipts::State,
     viewer: Option<SharedString>,
     drop_hover: bool,
@@ -603,6 +608,7 @@ pub struct Hotline {
     caption: Entity<TextInput>,
     schedule: schedule::State,
     alerts: chat_alerts::State,
+    emoji_status: emoji_status::State,
 
     /// The window's columns, as cached views.
     regions: region::Regions,
@@ -732,6 +738,14 @@ impl Hotline {
         motion::set_reduced(prefs.reduce_motion);
         util::set_twelve_hour(prefs.twelve_hour);
         theme::set_zoom(prefs.zoom_percent);
+        theme::apply(prefs.appearance, prefs.accent, system_light(window));
+        // Follow macOS live while the appearance is set to System.
+        subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
+            if this.account_active && this.apply_palette(window) {
+                window.refresh();
+                cx.notify();
+            }
+        }));
         if active {
             motion::set_window_active(window.is_window_active());
         }
@@ -848,6 +862,7 @@ impl Hotline {
             notice_seq: 0,
             menu: None,
             reactions: reactions::Choices::default(),
+            reaction_local: reactions::Local::default(),
             receipts: receipts::State::default(),
             viewer: None,
             drop_hover: false,
@@ -855,6 +870,7 @@ impl Hotline {
             caption,
             schedule: schedule::State::default(),
             alerts: chat_alerts::State::default(),
+            emoji_status: emoji_status::State::default(),
             regions: region::Regions::default(),
             _subscriptions: subscriptions,
         }
@@ -901,6 +917,7 @@ impl Hotline {
             self.secret_update(update, cx);
             self.stories_update(update, cx);
             self.schedule_on_update(update, cx);
+            self.privacy_rules_update(update, cx);
         }
         self.bulk_sync();
 
@@ -933,6 +950,7 @@ impl Hotline {
             }
         }
         self.fetch_custom_emoji(cx);
+        self.watch_emoji_status(cx);
         for (chat_id, topic, message_id, mention, body) in changes.notify.drain(..) {
             let Some(chat) = self.store.chats.get(&chat_id) else { continue };
             let topic = if topic == 0 && self.is_forum(chat_id) { topics::logic::GENERAL } else { topic };
@@ -1019,6 +1037,7 @@ impl Hotline {
             self.stories_reset(cx);
             self.topics.reset();
             self.saved.reset(cx);
+            self.emoji_status.reset();
             self.stop_playback(cx);
             self.recorder_cancel(cx);
         }
@@ -1308,9 +1327,9 @@ impl Hotline {
             .px(crate::theme::px(16.))
             .py(crate::theme::px(8.))
             .rounded(crate::theme::px(theme::RADIUS_TOAST))
-            .bg(theme::RAISED)
+            .bg(theme::raised())
             .border_1()
-            .border_color(theme::EDGE)
+            .border_color(theme::edge())
             .shadow_lg()
             .text_size(crate::theme::px(13.))
             .child(text);
@@ -2213,6 +2232,7 @@ impl Hotline {
             self.close_message_tools(cx);
         } else if self.convo_overlay_open() {
             self.convo_dismiss(cx);
+        } else if self.settings.open && self.emoji_status_escape(cx) {
         } else if self.settings.open {
             self.settings_escape(cx);
             if !self.settings.open {
@@ -2411,6 +2431,11 @@ fn window_is_active(cx: &App) -> bool {
     cx.active_window().is_some()
 }
 
+/// Whether macOS currently draws this window light.
+fn system_light(window: &Window) -> bool {
+    matches!(window.appearance(), gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight)
+}
+
 /// TDLib counts UTF-16 units in the trimmed text. Ignore any entity that
 /// doesn't survive trimming or no longer points to a valid byte range.
 fn emoji_text(raw: &str, emoji: &[(std::ops::Range<usize>, i64)]) -> Value {
@@ -2555,6 +2580,32 @@ impl Hotline {
         self.store.td.send(json!({"@type": "close"}));
     }
 
+    /// Install this slot's appearance and accent. True when the palette changed.
+    fn apply_palette(&self, window: &Window) -> bool {
+        theme::apply(self.prefs.appearance, self.prefs.accent, system_light(window))
+    }
+
+    /// Settings: choose an appearance and/or accent, save, share and repaint.
+    pub(in crate::ui) fn set_palette_prefs(
+        &mut self,
+        appearance: Option<theme::Appearance>,
+        accent: Option<theme::Accent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = (self.prefs.appearance, self.prefs.accent);
+        self.prefs.appearance = appearance.unwrap_or(before.0);
+        self.prefs.accent = accent.unwrap_or(before.1);
+        if (self.prefs.appearance, self.prefs.accent) == before {
+            return;
+        }
+        self.prefs.save();
+        self.share_prefs(cx);
+        self.apply_palette(window);
+        window.refresh();
+        cx.notify();
+    }
+
     /// Prefs are stored once and cloned into every slot. Push this slot's copy
     /// after the update returns so the shell can write the others without
     /// borrowing this entity (or itself) twice.
@@ -2661,6 +2712,11 @@ impl Hotline {
 impl Render for Hotline {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_account_shell(cx);
+        // Catch a palette that changed without an event (a slot switch or a
+        // shared prefs copy); the shell already painted, so redraw once more.
+        if self.account_active && self.apply_palette(window) {
+            window.on_next_frame(|window, _| window.refresh());
+        }
         if self.account_active && self.pending_focus && !self.app_lock.locked {
             self.pending_focus = false;
             window.focus(&self.focus, cx);
@@ -2686,8 +2742,8 @@ impl Render for Hotline {
         // window and refresh every cached region on mouse down and up.
         let root = div()
             .size_full()
-            .bg(theme::BG)
-            .text_color(theme::TEXT)
+            .bg(theme::bg())
+            .text_color(theme::text())
             .text_size(crate::theme::px(14.))
             .line_height(crate::theme::px(20.))
             .font_family(".SystemUIFont")

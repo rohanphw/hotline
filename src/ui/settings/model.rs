@@ -30,6 +30,7 @@ pub fn friendly_error(error: &TdError) -> String {
         "ABOUT_TOO_LONG" => "The bio is too long.".into(),
         "PRIVACY_PREMIUM_REQUIRED" => "That option needs Telegram Premium.".into(),
         "PRIVACY_VALUE_INVALID" | "PRIVACY_KEY_INVALID" => "Telegram doesn't allow that option for this setting.".into(),
+        "PRIVACY_TOO_LONG" => "That list is as long as Telegram allows. Remove someone first.".into(),
         "FRESH_RESET_AUTHORISATION_FORBIDDEN" => {
             "For security, a device that logged in recently can't end other sessions yet. Try again in a day.".into()
         }
@@ -216,7 +217,7 @@ impl Base {
 
 /// Rules that set the general audience, as opposed to exceptions for
 /// particular users, chats, bots or Premium subscribers.
-fn is_base_rule(rule: &Value) -> bool {
+pub fn is_base_rule(rule: &Value) -> bool {
     matches!(
         st(&rule["@type"]),
         "userPrivacySettingRuleAllowAll"
@@ -268,6 +269,22 @@ pub fn privacy_set(setting: &str, rules: &[Value]) -> Value {
         "setting": {"@type": setting},
         "rules": {"@type": "userPrivacySettingRules", "rules": rules},
     })
+}
+
+/// The list inside a `userPrivacySettingRules` object.
+pub fn rules_of(rules: &Value) -> Vec<Value> {
+    rules["rules"].as_array().cloned().unwrap_or_default()
+}
+
+/// The setting index and its new rules, for `updateUserPrivacySettingRules`
+/// about a setting shown here.
+pub fn privacy_update(update: &Value) -> Option<(usize, Vec<Value>)> {
+    if update["@type"] != "updateUserPrivacySettingRules" || !update["rules"].is_object() {
+        return None;
+    }
+    let setting = update["setting"]["@type"].as_str()?;
+    let ix = PRIVACY.iter().position(|(known, _)| *known == setting)?;
+    Some((ix, rules_of(&update["rules"])))
 }
 
 // ---------------------------------------------------------------------------

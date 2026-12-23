@@ -820,8 +820,8 @@ impl Hotline {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .text_color(theme::TEXT_DIM)
-                .hover(|s| s.bg(theme::hexa(0xffffff, 0.06)))
+                .text_color(theme::text_dim())
+                .hover(|s| s.bg(theme::overlay(0.06)))
                 .child("Cancel")
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let Some(bulk) = this.bulk.as_mut() {
@@ -839,14 +839,14 @@ impl Hotline {
             .w(px(320.))
             .p(px(20.))
             .rounded(px(theme::RADIUS_MENU))
-            .bg(theme::RAISED)
+            .bg(theme::raised())
             .border_1()
-            .border_color(theme::EDGE)
+            .border_color(theme::edge())
             .shadow_xl()
             .flex()
             .flex_col()
             .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(title))
-            .child(div().mt(px(6.)).text_size(px(13.)).text_color(theme::TEXT_DIM).child(detail))
+            .child(div().mt(px(6.)).text_size(px(13.)).text_color(theme::text_dim()).child(detail))
             .child(actions)
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
         Some(
@@ -860,7 +860,7 @@ impl Hotline {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(theme::SCRIM)
+                    .bg(theme::scrim())
                     .child(card),
             )
             .with_priority(3)

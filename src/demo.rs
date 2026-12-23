@@ -7,9 +7,11 @@ use serde_json::{Value, json};
 
 use crate::util::now;
 
+mod emoji_status;
 mod extra;
 mod saved;
 mod organization;
+mod privacy;
 
 const ME: i64 = 1;
 const STEP: i64 = 1_048_576;
@@ -149,6 +151,7 @@ fn me_update(account: &Value) -> Value {
     );
     update["user"]["phone_number"] = json!(MY_PHONE);
     update["user"]["usernames"] = json!({"active_usernames": if name.is_empty() { vec![] } else { vec![name] }});
+    update["user"]["emoji_status"] = account["emoji_status"].clone();
     update
 }
 
@@ -301,7 +304,12 @@ impl Demo {
                 });
                 v
             },
-            message(4, 10, ME, t - d - 3 * h + 3 * m, text("That's absurd 🔥")),
+            {
+                // Maya's reaction hasn't been seen yet.
+                let mut v = message(4, 10, ME, t - d - 3 * h + 3 * m, text("That's absurd 🔥"));
+                crate::demo_ext::reactions::mark_unread(&mut v, "❤", 2);
+                v
+            },
             message(5, 10, 2, t - 2 * h, text("Lunch tomorrow? There's a new ramen place by the canal.")),
             {
                 let mut v = message(6, 10, ME, t - 2 * h + 4 * m, text("Yes. 12:30?"));
@@ -561,6 +569,7 @@ impl Demo {
         out.extend(extra::initial_updates());
         out.extend(crate::demo_ext::topics_initial_updates());
         out.extend(saved::initial_updates(&state));
+        out.extend(crate::demo_ext::reactions::initial_updates(&state.history));
         out.push(json!({"@type": "updateChatUnreadMentionCount", "chat_id": 20, "unread_mention_count": 1}));
         out.push(json!({"@type": "updateConnectionState", "state": {"@type": "connectionStateReady"}}));
         out.push(json!({"@type": "updateAuthorizationState", "authorization_state": {"@type": "authorizationStateReady"}}));
@@ -867,6 +876,9 @@ impl Demo {
                     if let Some(read) = updates.last_mut().filter(|u| u["@type"] == "updateMessageMentionRead") {
                         read["unread_mention_count"] = json!(unread);
                     }
+                    // So does seeing a reaction to one of ours.
+                    let ids: Vec<i64> = request["message_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+                    updates.extend(crate::demo_ext::reactions::clear(chat_id, messages, Some(&ids)));
                 }
                 (ok, updates)
             }
@@ -981,8 +993,10 @@ impl Demo {
             }
             "setUserPrivacySettingRules" => {
                 let setting = request["setting"]["@type"].as_str().unwrap_or("").to_string();
-                state.account["privacy"][setting] = request["rules"]["rules"].clone();
-                (ok, vec![])
+                state.account["privacy"][&setting] = request["rules"]["rules"].clone();
+                // Telegram announces the stored rules, as it does for changes from other devices.
+                let rules = json!({"@type": "userPrivacySettingRules", "rules": state.account["privacy"][&setting]});
+                (ok, vec![json!({"@type": "updateUserPrivacySettingRules", "setting": {"@type": setting}, "rules": rules})])
             }
             "getActiveSessions" => {
                 (json!({"@type": "sessions", "sessions": state.account["sessions"], "inactive_session_ttl_days": 180}), vec![])
@@ -1104,10 +1118,16 @@ impl Demo {
                 (ok, vec![json!({"@type": "updateMessageContentOpened", "chat_id": chat_id, "message_id": message_id})])
             }
             _ => {
+                if let Some(answer) = emoji_status::handle(&mut state, request) {
+                    return answer;
+                }
                 if let Some(answer) = saved::handle(&mut state, request) {
                     return answer;
                 }
                 if let Some(answer) = organization::handle(&mut state, request) {
+                    return answer;
+                }
+                if let Some(answer) = privacy::handle(&mut state, request) {
                     return answer;
                 }
                 if let Some(answer) = extra::handle(&mut state, request) {

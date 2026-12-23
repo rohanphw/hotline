@@ -98,7 +98,8 @@ fn icon(name: &str) -> Option<&'static str> {
         "refresh" => stroke!(r#"<path d="M20 12a8 8 0 1 1-2.340-5.660"/><path d="M20 4v4h-4"/>"#),
         "folder" => solid!(r#"<path d="M4.500 4A2.500 2.500 0 0 0 2 6.500v11A2.500 2.500 0 0 0 4.500 20h15a2.500 2.500 0 0 0 2.500-2.500v-8A2.500 2.500 0 0 0 19.500 7h-6.670a1 1 0 0 1-.700-.290l-1.500-1.500A2.500 2.500 0 0 0 8.830 4Z"/>"#),
         "star" => solid!(r#"<path d="M12 2.600c.400 0 .760.230.930.600l2.380 5.080 5.480.700a1.020 1.020 0 0 1 .570 1.750l-4.040 3.830 1.040 5.530a1.020 1.020 0 0 1-1.500 1.080L12 18.500l-4.860 2.670a1.020 1.020 0 0 1-1.500-1.080l1.040-5.530-4.040-3.830a1.020 1.020 0 0 1 .570-1.750l5.480-.700L11.070 3.200c.170-.370.530-.600.930-.600Z"/>"#),
-        "verified" => solid!(r#"<path fill-rule="evenodd" d="M12 1.800l2.400 1.900 3.060-.160.800 2.960 2.560 1.680-1.100 2.860 1.100 2.860-2.560 1.680-.800 2.960-3.060-.160L12 22.200l-2.400-1.820-3.060.160-.800-2.960-2.560-1.680 1.100-2.860-1.100-2.860 2.560-1.680.800-2.960 3.060.160ZM16.300 9.700a.9.9 0 0 0-1.300-1.250l-4.100 4.250-1.900-1.900a.9.9 0 1 0-1.270 1.270l2.550 2.550a.9.9 0 0 0 1.280-.010Z"/>"#),
+        "verified" => solid!(r#"<path d="M9.541 2.824A2.463 2.463 0 0 1 14.459 2.824A2.463 2.463 0 0 1 18.718 5.282A2.463 2.463 0 0 1 21.176 9.541A2.463 2.463 0 0 1 21.176 14.459A2.463 2.463 0 0 1 18.718 18.718A2.463 2.463 0 0 1 14.459 21.176A2.463 2.463 0 0 1 9.541 21.176A2.463 2.463 0 0 1 5.282 18.718A2.463 2.463 0 0 1 2.824 14.459A2.463 2.463 0 0 1 2.824 9.541A2.463 2.463 0 0 1 5.282 5.282A2.463 2.463 0 0 1 9.541 2.824Z"/>"#),
+        "verified-check" => r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M7.4 12.3 10.5 15.4 16.7 8.6"/></svg>"#,
         "text" => stroke!(r#"<path d="M4 7V5h12v2"/><path d="M10 5v14"/><path d="M7.500 19h5"/><path d="M15 14h6"/><path d="M18 14v5"/>"#),
         "video-off" => stroke!(r#"<path d="M15.500 13.500V9a3 3 0 0 0-3-3H9"/><path d="M5 6.200A3 3 0 0 0 2.500 9v6a3 3 0 0 0 3 3h7a3 3 0 0 0 2.700-1.700"/><path d="m15.500 10.500 5-3v9l-3.200-1.900"/><path d="m3 3 18 18"/>"#),
         "mic-off" => stroke!(r#"<path d="M9 9v2a3 3 0 0 0 5.100 2.100"/><path d="M15 9.500V6a3 3 0 0 0-5.700-1.300"/><path d="M5 11a7 7 0 0 0 11.300 5.500"/><path d="M19 11a7 7 0 0 1-.400 2.300"/><path d="M12 18v3"/><path d="m3 3 18 18"/>"#),
@@ -126,6 +127,15 @@ fn pinned_list_icon_is_embedded() {
     let svg = Assets.load("icons/pin-list.svg").unwrap().unwrap();
     assert!(svg.starts_with(b"<svg") && svg.ends_with(b"</svg>"));
     assert!(Assets.load("icons/no-such-icon.svg").unwrap().is_none());
+}
+
+#[test]
+fn verified_seal_and_check_are_separate_masks() {
+    let seal = Assets.load("icons/verified.svg").unwrap().unwrap();
+    let check = Assets.load("icons/verified-check.svg").unwrap().unwrap();
+    assert!(seal.starts_with(b"<svg") && seal.ends_with(b"</svg>"));
+    assert!(check.starts_with(b"<svg") && check.ends_with(b"</svg>"));
+    assert_ne!(seal.as_ref(), check.as_ref());
 }
 
 #[test]
