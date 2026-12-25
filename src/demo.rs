@@ -719,6 +719,10 @@ impl Demo {
                     _ => extra::media_sent(&mut state.extra, content).unwrap_or_else(|| text("Message")),
                 };
                 let mut new = message(id, chat_id, ME, now(), body);
+                // View-once media keeps its self-destruct type, as in TDLib.
+                if content["self_destruct_type"].is_object() {
+                    new["self_destruct_type"] = content["self_destruct_type"].clone();
+                }
                 if let Some(id) = request["options"]["effect_id"].as_str() {
                     new["effect_id"] = json!(id);
                 }

@@ -115,6 +115,20 @@ pub(super) fn failure_banner(tag: &str, title: Option<&str>) -> Banner {
     }
 }
 
+/// A failure banner may name the chat only while this account shows banner
+/// contents and the window's session is not locked. The session lock belongs
+/// to the account on screen, so a background account's own state is not enough.
+/// It must also still be the session that took the reply: after a sign-out
+/// or a replaced client the same chat id may name someone else's chat.
+fn may_name_chat(hidden: bool, shell_locked: bool, same_session: bool) -> bool {
+    !hidden && !shell_locked && same_session
+}
+
+/// Still the account slot, client and signed-in user that took the reply.
+fn same_session(same_account: bool, same_client: bool, me: i64, user: i64) -> bool {
+    same_account && same_client && me != 0 && me == user
+}
+
 /// Reports a reply nothing could take, e.g. for an account that has closed.
 pub fn refuse(reply: &Reply) {
     native::post(failure_banner(&reply.tag, None));
@@ -188,6 +202,8 @@ fn send_request(chat_id: i64, topic: i32, message_id: i64, private: bool, text: 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Pending {
     account: u32,
+    /// The signed-in user the reply was sent as.
+    user: i64,
     chat_id: i64,
     message_id: i64,
     tag: String,
@@ -316,9 +332,12 @@ impl Hotline {
         })
     }
 
+    /// `shell_locked` is the window's lock as the shell saw it. The shared
+    /// policy is read here too, so a check made after an await still sees the
+    /// account on screen locking while this one sat in the background.
     fn quick_reply_gate(&self, reply: &Reply, shell_locked: bool) -> Gate {
         Gate {
-            locked: shell_locked || self.app_lock.locked,
+            locked: shell_locked || self.app_lock.locked || app_lock::session_locked(),
             redacted: self.app_lock.enabled || app_lock::notifications_redacted(),
             same_account: reply.account == self.account_id,
             same_user: self.store.me != 0 && reply.user == self.store.me,
@@ -326,8 +345,17 @@ impl Hotline {
         }
     }
 
-    fn quick_reply_failed(&self, tag: &str, chat_id: i64) {
-        let title = if self.quick_reply_hidden() { None } else { self.store.chats.get(&chat_id).map(|chat| chat.title.to_string()) };
+    /// Reports a reply that wasn't sent. `same_client` is whether the TDLib
+    /// client that took the reply is still this account's; the lock and
+    /// redaction are read now, however late the failure is.
+    fn quick_reply_failed(&self, tag: &str, chat_id: i64, account: u32, user: i64, same_client: bool, shell_locked: bool) {
+        let session = same_session(account == self.account_id, same_client, self.store.me, user);
+        let shell_locked = shell_locked || app_lock::session_locked();
+        let title = if may_name_chat(self.quick_reply_hidden(), shell_locked, session) {
+            self.store.chats.get(&chat_id).map(|chat| chat.title.to_string())
+        } else {
+            None
+        };
         native::post(failure_banner(tag, title.as_deref()));
     }
 
@@ -335,7 +363,7 @@ impl Hotline {
     /// window, switches accounts or touches the composer.
     pub(super) fn quick_reply(&mut self, reply: Reply, shell_locked: bool, cx: &mut Context<Self>) {
         if !self.quick_reply_gate(&reply, shell_locked).allows() {
-            self.quick_reply_failed(&reply.tag, reply.chat_id);
+            self.quick_reply_failed(&reply.tag, reply.chat_id, reply.account, reply.user, true, shell_locked);
             return;
         }
         let td = self.store.td.clone();
@@ -344,15 +372,16 @@ impl Hotline {
             let found = lookup.await.ok();
             let sent = this.update(cx, |this, _| {
                 // Re-evaluated now, after however long the lookup took: App
-                // Lock and redaction, account and user, and whether this
-                // account may still write there (membership, role, permissions).
+                // Lock (this account's and the window's) and redaction,
+                // account and user, and whether this account may still write
+                // there (membership, role, permissions).
                 let gate = this.quick_reply_gate(&reply, false);
                 let found = found
                     .as_ref()
                     .is_some_and(|message| belongs(message, reply.chat_id, reply.message_id, reply.topic));
                 let same_client = Arc::ptr_eq(&td, &this.store.td);
                 if !may_send(gate, same_client, reply.topic, this.is_forum(reply.chat_id), found) {
-                    this.quick_reply_failed(&reply.tag, reply.chat_id);
+                    this.quick_reply_failed(&reply.tag, reply.chat_id, reply.account, reply.user, same_client, false);
                     return None;
                 }
                 let private = this
@@ -370,13 +399,27 @@ impl Hotline {
                 Err(_) => return refuse(&reply),
             };
             let failed = match sent.await.as_ref().map(answer) {
-                Ok(Answer::Pending(message_id)) => {
-                    track(Pending { account, chat_id: reply.chat_id, message_id, tag: reply.tag.clone() }).is_some()
-                }
+                Ok(Answer::Pending(message_id)) => track(Pending {
+                    account,
+                    user: reply.user,
+                    chat_id: reply.chat_id,
+                    message_id,
+                    tag: reply.tag.clone(),
+                })
+                .is_some(),
                 Ok(Answer::Done) => false,
                 Ok(Answer::Failed) | Err(_) => true,
             };
-            if failed && this.update(cx, |this, _| this.quick_reply_failed(&reply.tag, reply.chat_id)).is_err() {
+            // Named only if the same client and user are still signed in and
+            // nothing locked or redacted banners meanwhile.
+            if failed
+                && this
+                    .update(cx, |this, _| {
+                        let same_client = Arc::ptr_eq(&td, &this.store.td);
+                        this.quick_reply_failed(&reply.tag, reply.chat_id, reply.account, reply.user, same_client, false);
+                    })
+                    .is_err()
+            {
                 refuse(&reply);
             }
         })
@@ -393,7 +436,9 @@ impl Hotline {
         let chat_id = int(&update["message"]["chat_id"]);
         let Some(entry) = settle(self.account_id, chat_id, int(&update["old_message_id"]), failed) else { return };
         if failed {
-            self.quick_reply_failed(&entry.tag, chat_id);
+            // The entry's user, not today's: a slot signed out and back in
+            // as someone else must not name this chat.
+            self.quick_reply_failed(&entry.tag, chat_id, entry.account, entry.user, true, false);
         }
     }
 }
@@ -759,6 +804,70 @@ mod tests {
     }
 
     #[test]
+    fn replies_route_to_the_slot_that_posted_them_and_never_fall_back_to_slot_zero() {
+        // Each account's own banner comes back to that account, chat and topic.
+        for account in [0, 1, 3, 17] {
+            for (chat, topic) in [(5, 0), (-100, 8), (-100, super::super::topics::logic::GENERAL)] {
+                let got = reply(&account_notifications::message_tag(account, chat, topic));
+                assert_eq!((got.account, got.chat_id, got.topic), (account, chat, topic));
+            }
+        }
+        // Prefixes that are not a real slot are unreadable, never slot 0's chat.
+        for tag in ["a0:chat-5", "ab:chat-5", "a:chat-5", "a-2:chat-5", "a2:", "a2:call-9", "a99999999999:chat-5", "a2:chat-5:x"] {
+            assert_eq!(decode(tag, ACTION, Some("42"), Some("7"), Some("hi")), Decoded::Unreadable(tag.into()), "{tag}");
+        }
+    }
+
+    #[test]
+    fn failure_banners_never_name_the_chat_behind_a_lock() {
+        assert!(may_name_chat(false, false, true));
+        assert!(!may_name_chat(true, false, true));
+        // The window's lock belongs to the account on screen; a background
+        // account replying while it is locked stays anonymous too.
+        assert!(!may_name_chat(false, true, true));
+        assert!(!may_name_chat(true, true, true));
+        // A later failure for a session that has since gone stays anonymous.
+        assert!(!may_name_chat(false, false, false));
+    }
+
+    #[test]
+    fn late_failures_name_the_chat_only_for_the_session_that_sent() {
+        assert!(same_session(true, true, 7, 7));
+        // Signed out, signed in as someone else, client replaced, or another slot.
+        assert!(!same_session(true, true, 0, 7));
+        assert!(!same_session(true, true, 8, 7));
+        assert!(!same_session(true, false, 7, 7));
+        assert!(!same_session(false, true, 7, 7));
+        // Even unlocked and unredacted, a stale session never names the chat.
+        assert!(!may_name_chat(false, false, same_session(true, false, 7, 7)));
+    }
+
+    #[test]
+    fn a_lookup_that_outlives_a_lock_or_app_lock_being_enabled_never_sends() {
+        // What the gate reads after the lookup: the window locking from
+        // another account, or App Lock being turned on, refuses the send.
+        let open = Gate { locked: false, redacted: false, same_account: true, same_user: true, writable: true };
+        let window_locked_meanwhile = Gate { locked: true, ..open };
+        assert!(!may_send(window_locked_meanwhile, true, 0, false, true));
+        let enabled_meanwhile = Gate { redacted: true, ..open };
+        assert!(!may_send(enabled_meanwhile, true, 0, false, true));
+        // Its failure banner is anonymous either way.
+        assert!(!may_name_chat(true, false, true));
+        assert!(!may_name_chat(false, true, true));
+    }
+
+    #[test]
+    fn banners_carry_only_identifiers_beside_the_visible_text() {
+        // The redacted banner is what reaches Notification Center under App Lock.
+        let (title, body) = account_notifications::message_banner(true, "Ada", "secret plans");
+        let banner = Banner { tag: account_notifications::message_tag(2, 5, 0), title, body, reply: None };
+        assert_eq!((banner.title.as_str(), banner.body.as_str()), ("Hotline", "New message"));
+        assert!(!format!("{banner:?}").contains("Ada") && !format!("{banner:?}").contains("secret"));
+        // Reply is never offered with a redacted banner, so no message id rides along.
+        assert!(!offered(true, false, true, 7, 3));
+    }
+
+    #[test]
     fn reply_is_offered_only_when_banners_may_show_contents() {
         assert!(offered(false, false, true, 7, 3));
         assert!(!offered(true, false, true, 7, 3));
@@ -859,13 +968,17 @@ mod tests {
     fn pending_sends_settle_per_account_and_stay_bounded() {
         let chat = i64::MIN + 77;
         // One test owns the shared ledger, so parallel tests never race on it.
-        let entry = |account, message_id| Pending { account, chat_id: chat, message_id, tag: "chat-x".into() };
+        let entry = |account, message_id| Pending { account, user: 7, chat_id: chat, message_id, tag: "chat-x".into() };
         assert_eq!(track(entry(1, 10)), None);
         assert_eq!(track(entry(2, 10)), None);
         assert_eq!(settle(3, chat, 10, false), None);
         assert_eq!(settle(2, chat, 10, true), Some(entry(2, 10)));
         assert_eq!(settle(2, chat, 10, true), None);
         assert_eq!(settle(1, chat, 10, false), Some(entry(1, 10)));
+        // The settled entry keeps the user it was sent as, so a slot signed in
+        // as someone else meanwhile reports the failure anonymously.
+        assert_eq!(entry(1, 10).user, 7);
+        assert!(!same_session(true, true, 8, entry(1, 10).user));
 
         // A failure handled before the send's answer is still reported, once,
         // and only for its own account.

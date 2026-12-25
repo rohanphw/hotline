@@ -272,7 +272,7 @@ fn snippet(content: &Value, telegram_service: bool) -> String {
         }
         "messageAnimatedEmoji" => content["emoji"].as_str().unwrap_or("Emoji").to_string(),
         "messagePoll" => format!("Poll: {}", crate::store::formatted_preview(&content["poll"]["question"], telegram_service)),
-        "messageLocation" | "messageVenue" => "Location".to_string(),
+        "messageLocation" | "messageLiveLocation" | "messageVenue" => crate::location::label(content).to_string(),
         "messageContact" => format!(
             "Contact: {} {}",
             content["contact"]["first_name"].as_str().unwrap_or(""),
@@ -437,6 +437,19 @@ mod tests {
             message["topic_id"] = json!({"@type": "messageTopicForum", "forum_topic_id": topic});
         }
         message
+    }
+
+    #[test]
+    fn live_locations_are_labelled_live() {
+        let live = json!({"@type": "messageLiveLocation",
+                          "location": {"@type": "liveLocation", "location": {"@type": "location", "latitude": 1.0, "longitude": 2.0},
+                                       "live_period": 900, "heading": 0, "proximity_alert_radius": 0},
+                          "expires_in": 600});
+        assert_eq!(snippet(&live, false), "Live Location");
+        assert_eq!(snippet(&json!({"@type": "messageLocation", "location": {"@type": "location"}}), false), "Location");
+        let flat = json!({"@type": "messageLocation", "location": {}, "live_period": 900, "expires_in": 600});
+        assert_eq!(snippet(&flat, false), "Location", "messageLocation is still only");
+        assert_eq!(snippet(&json!({"@type": "messageVenue", "venue": {}}), false), "Location");
     }
 
     #[test]

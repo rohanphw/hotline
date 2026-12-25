@@ -5,7 +5,9 @@ use crate::theme::px;
 use gpui::{AnyElement, FontWeight, MouseButton, MouseDownEvent, ObjectFit, img};
 use widgets::{ic, icon, icon_button, primary_button, tab_button};
 
-#[derive(PartialEq)]
+mod edits;
+
+#[derive(Clone, Debug, PartialEq)]
 struct File {
     path: PathBuf,
     bytes: u64,
@@ -24,6 +26,55 @@ impl File {
 
     fn kind(&self) -> AttachmentKind {
         attachment_kind(&self.path)
+    }
+
+    /// Still the same file on disk as when it was chosen.
+    fn unchanged(&self) -> bool {
+        File::read(self.path.clone()).as_ref() == Some(self)
+    }
+}
+
+/// One entry of the selection: the file as chosen, how it is changed before
+/// sending, and its own sending options.
+struct Item {
+    /// Tells this entry apart through reordering, removal and replacement.
+    key: u64,
+    /// As chosen; never written to. Edits always start again from here.
+    file: File,
+    picture: edits::Picture,
+    /// The edited copy sent in place of `file`, once written.
+    edited: Option<File>,
+    /// An edited copy is being written; sending waits for it.
+    pending: Option<u64>,
+    options: edits::Options,
+}
+
+impl Item {
+    fn new(file: File) -> Self {
+        Self {
+            key: next_id(),
+            file,
+            picture: edits::Picture::default(),
+            edited: None,
+            pending: None,
+            options: edits::Options::default(),
+        }
+    }
+
+    /// What goes to Telegram.
+    fn sent(&self) -> &File {
+        self.edited.as_ref().unwrap_or(&self.file)
+    }
+
+    fn kind(&self) -> AttachmentKind {
+        self.file.kind()
+    }
+
+    /// Every file this entry reads is as it was.
+    fn unchanged(&self) -> bool {
+        self.file.unchanged()
+            && self.edited.as_ref().is_none_or(File::unchanged)
+            && self.options.cover.as_ref().is_none_or(File::unchanged)
     }
 }
 
@@ -47,7 +98,8 @@ struct Temp(Vec<PathBuf>);
 impl Temp {
     /// These files were handed to TDLib, which may read them again when it
     /// retries an upload: they stay until `sweep_pasted` finds them old.
-    fn keep_sent(&mut self, sent: &[File]) {
+    fn keep_sent<'a>(&mut self, sent: impl IntoIterator<Item = &'a File>) {
+        let sent: Vec<&File> = sent.into_iter().collect();
         self.0.retain(|path| !sent.iter().any(|file| file.path == *path));
     }
 }
@@ -56,6 +108,13 @@ impl Drop for Temp {
     fn drop(&mut self) {
         for path in &self.0 {
             std::fs::remove_file(path).ok();
+            // Edited pictures sit in a folder of their own: remove it too
+            // (only ever when empty).
+            if let Some(folder) = path.parent()
+                && folder.file_name().is_some_and(|name| name.to_string_lossy().starts_with(PASTED_PREFIX))
+            {
+                std::fs::remove_dir(folder).ok();
+            }
         }
     }
 }
@@ -111,7 +170,12 @@ fn sweep_pasted(directory: &std::path::Path, days: u64) {
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age > limit);
         if old && entry.file_name().to_string_lossy().starts_with(PASTED_PREFIX) {
-            std::fs::remove_file(entry.path()).ok();
+            // Edited pictures are folders of one file, named alike.
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                std::fs::remove_dir_all(entry.path()).ok();
+            } else {
+                std::fs::remove_file(entry.path()).ok();
+            }
         }
     }
 }
@@ -124,17 +188,52 @@ pub(super) struct Preview {
     topic: Option<i32>,
     reply: Option<i64>,
     quote: Option<Value>,
-    files: Vec<File>,
+    files: Vec<Item>,
     temp: Temp,
     /// Send everything as plain documents, media included.
     as_files: bool,
     /// Group neighbouring photos and videos into albums.
     album: bool,
+    /// Show the caption above the media rather than below.
+    caption_above: bool,
+    /// A secret chat: no spoilers or video covers there.
+    secret: bool,
+    /// One picture open for editing, in place of the list.
+    editor: Option<edits::Editor>,
     /// Requests are out; wait for their answers before sending again.
     pub(super) sending: bool,
 }
 
 impl Preview {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        chat: i64,
+        epoch: u64,
+        topic: Option<i32>,
+        reply: Option<i64>,
+        quote: Option<Value>,
+        files: Vec<File>,
+        temp: Temp,
+        secret: bool,
+    ) -> Self {
+        Self {
+            id: next_id(),
+            chat,
+            epoch,
+            topic,
+            reply,
+            quote,
+            files: files.into_iter().map(Item::new).collect(),
+            temp,
+            as_files: false,
+            album: true,
+            caption_above: false,
+            secret,
+            editor: None,
+            sending: false,
+        }
+    }
+
     pub(super) fn id(&self) -> u64 {
         self.id
     }
@@ -143,8 +242,84 @@ impl Preview {
         if self.sending {
             return;
         }
-        self.files.extend(files);
+        self.files.extend(files.into_iter().map(Item::new));
         self.temp.0.append(&mut temp.0);
+    }
+
+    /// The selection can change: nothing is on its way.
+    fn idle(&self) -> bool {
+        !self.sending
+    }
+
+    /// Edited pictures are still being written.
+    fn preparing(&self) -> bool {
+        self.files.iter().any(|item| item.pending.is_some())
+    }
+
+    fn position(&self, key: u64) -> Option<usize> {
+        self.files.iter().position(|item| item.key == key)
+    }
+
+    /// Move an entry one place up (`-1`) or down (`1`). The caption and the
+    /// reply follow whatever ends up first.
+    fn shift(&mut self, key: u64, by: isize) -> bool {
+        let Some(from) = self.position(key) else { return false };
+        let Some(to) = from.checked_add_signed(by).filter(|to| *to < self.files.len()) else { return false };
+        if !self.idle() {
+            return false;
+        }
+        self.files.swap(from, to);
+        true
+    }
+
+    fn remove(&mut self, key: u64) -> bool {
+        match self.position(key) {
+            Some(ix) if self.idle() && self.files.len() > 1 => {
+                self.files.remove(ix);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Put another file in an entry's place, starting it afresh.
+    fn replace(&mut self, key: u64, file: File) -> bool {
+        match self.position(key) {
+            Some(ix) if self.idle() => {
+                self.files[ix] = Item::new(file);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Show `photo` before the entry's video plays.
+    fn set_cover(&mut self, key: u64, photo: File) -> bool {
+        match self.position(key) {
+            Some(ix) if self.idle() && self.can_cover(&self.files[ix]) && photo.kind() == AttachmentKind::Photo => {
+                self.files[ix].options.cover = Some(photo);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Spoilers hide photos, videos and GIFs sent as media.
+    fn can_spoiler(&self, item: &Item) -> bool {
+        !self.as_files && !self.secret && matches!(item.kind(), AttachmentKind::Photo | AttachmentKind::Video | AttachmentKind::Animation)
+    }
+
+    fn can_cover(&self, item: &Item) -> bool {
+        !self.as_files && !self.secret && item.kind() == AttachmentKind::Video
+    }
+
+    /// Some caption would be shown with media, above or below it.
+    fn can_place_caption(&self) -> bool {
+        !self.as_files
+            && self
+                .files
+                .iter()
+                .any(|item| matches!(item.kind(), AttachmentKind::Photo | AttachmentKind::Video | AttachmentKind::Animation))
     }
 
 
@@ -161,9 +336,7 @@ impl Preview {
     }
 
     fn files_unchanged(&self) -> bool {
-        self.files
-            .iter()
-            .all(|file| File::read(file.path.clone()).as_ref() == Some(file))
+        self.files.iter().all(Item::unchanged)
     }
 
     /// Something here would go as media unless sent as files.
@@ -198,8 +371,18 @@ impl Preview {
         groups
     }
 
-    fn content(&self, file: &File, caption: Value) -> Value {
-        if self.as_files { document_content(&file.path, caption) } else { attachment_content(&file.path, caption) }
+    /// The edited copy if there is one, with the entry's own options.
+    fn content(&self, item: &Item, caption: Value) -> Value {
+        let path = &item.sent().path;
+        if self.as_files {
+            return document_content(path, caption);
+        }
+        let mut content = attachment_content(path, caption);
+        // Secret chats take neither spoilers nor covers: never ask.
+        let none = edits::Options::default();
+        let options = if self.secret { &none } else { &item.options };
+        edits::decorate(&mut content, options, self.caption_above);
+        content
     }
 
     /// One request per group, with the files it carries. The caption goes on
@@ -257,8 +440,21 @@ impl Preview {
     }
 }
 
+/// What `view_once` needs to know about a selection.
+impl Preview {
+    pub(super) fn chat_id(&self) -> i64 {
+        self.chat
+    }
+
+    /// One photo or video, sent as media.
+    pub(super) fn single_media(&self) -> bool {
+        !self.as_files
+            && matches!(self.files.as_slice(), [file] if matches!(file.kind(), AttachmentKind::Photo | AttachmentKind::Video))
+    }
+}
+
 /// A labelled checkbox for one of the sending options.
-fn option_row(id: &'static str, label: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
+pub(super) fn option_row(id: &'static str, label: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .map(tab_button)
@@ -310,9 +506,7 @@ impl Hotline {
             }
         } else if self.navigation_blocked() || !self.accepts_files() {
             // No attachments here (editing a message, say): paste as before.
-            if let Some(text) = item.text() {
-                self.composer.update(cx, |input, cx| input.paste_text(&text, window, cx));
-            }
+            self.composer.update(cx, |input, cx| input.paste_item(&item, window, cx));
             return;
         }
         let mut paths = Vec::new();
@@ -366,25 +560,22 @@ impl Hotline {
             return;
         }
         let Some(open) = &self.store.open else { return };
-        self.attachments = Some(Preview {
-            id: next_id(),
-            chat: open.chat_id,
-            epoch: open.epoch,
-            topic: open.thread.as_ref().map(|t| t.topic),
-            reply: self.reply_to,
-            quote: self.reply_quote.clone(),
+        let secret = self
+            .store
+            .chats
+            .get(&open.chat_id)
+            .is_some_and(|chat| matches!(chat.kind, crate::store::ChatKind::Secret { .. }));
+        self.attachments = Some(Preview::new(
+            open.chat_id,
+            open.epoch,
+            open.thread.as_ref().map(|t| t.topic),
+            self.reply_to,
+            self.reply_quote.clone(),
             files,
             temp,
-            as_files: false,
-            album: true,
-            sending: false,
-        });
-        let input = self.composer.read(cx);
-        let draft = crate::store::RichText {
-            text: input.text().clone(),
-            custom_emoji: input.custom_emoji().to_vec(),
-            ..Default::default()
-        };
+            secret,
+        ));
+        let draft = self.composer.read(cx).rich_text();
         self.caption.update(cx, |input, cx| input.set_draft(draft, cx));
         cx.notify();
     }
@@ -396,15 +587,28 @@ impl Hotline {
         }
     }
 
+    /// Escape and clicks outside: leave the picture editor if it is open,
+    /// otherwise close the whole selection.
+    pub(super) fn dismiss_attachments(&mut self, cx: &mut Context<Self>) {
+        if !self.close_editor(cx) {
+            self.cancel_attachments(cx);
+        }
+    }
+
     pub(super) fn confirm_attachments(&mut self, cx: &mut Context<Self>) {
         self.send_attachments(schedule::Delivery::now(), cx);
     }
 
     pub(super) fn send_attachments(&mut self, delivery: schedule::Delivery, cx: &mut Context<Self>) {
         let Some(preview) = &self.attachments else { return };
-        // Already on its way: a second press must not send it twice.
-        if preview.sending {
+        // Already on its way: a second press must not send it twice. While
+        // a picture is open in the editor, or an edit is still being
+        // written, the selection isn't final yet.
+        if preview.sending || preview.editor.is_some() {
             return;
+        }
+        if preview.preparing() {
+            return self.show_notice("Still saving your edits. Try again in a moment.", cx);
         }
         if !preview.matches(&self.store, self.reply_to, self.reply_quote.as_ref()) || !self.accepts_files() {
             self.cancel_attachments(cx);
@@ -417,7 +621,16 @@ impl Hotline {
             return;
         }
         let input = self.caption.read(cx);
-        let batches = preview.batches(emoji_text(input.text(), input.custom_emoji()));
+        let mut batches = preview.batches(input.formatted());
+        // View-once is never dropped quietly: refuse to send instead.
+        if let Err(text) = self.mark_view_once_attachments(preview, &mut batches) {
+            return self.show_notice(text, cx);
+        }
+        // TDLib takes no cover on self-destructing media: ask rather than
+        // drop the cover or the protection.
+        if batches.iter().any(|(_, request)| edits::cover_with_self_destruct(request)) {
+            return self.show_notice("A video sent to view once can't have a cover. Remove the cover to send.", cx);
+        }
         let id = preview.id;
         // All requests go out now, in order; the answers say which to keep.
         let pending: Vec<_> = batches
@@ -429,7 +642,7 @@ impl Hotline {
             .collect();
         if let Some(preview) = &mut self.attachments {
             preview.sending = true;
-            preview.temp.keep_sent(&preview.files);
+            preview.temp.keep_sent(preview.files.iter().map(Item::sent));
         }
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -489,6 +702,10 @@ impl Hotline {
     pub(super) fn render_attachments(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let preview = self.attachments.as_ref()?;
         let chat = self.store.chats.get(&preview.chat)?;
+        if let Some(editor) = &preview.editor {
+            let card = self.render_editor(editor, window, cx);
+            return Some(self.dialog("attachment-preview", card, |this, _, cx| this.dismiss_attachments(cx), cx));
+        }
         let destination = match preview.topic {
             Some(id) => {
                 let topic = self
@@ -513,8 +730,11 @@ impl Hotline {
             .min_h_0()
             .max_h(px(height))
             .overflow_y_scroll();
-        for (ix, file) in preview.files.iter().enumerate() {
-            let name = file.path.file_name()?.to_string_lossy().into_owned();
+        let idle = preview.idle();
+        for (ix, item) in preview.files.iter().enumerate() {
+            let key = item.key;
+            let file = item.sent();
+            let name = item.file.path.file_name()?.to_string_lossy().into_owned();
             let photo = matches!(
                 util::extension(&name).as_str(),
                 "jpg" | "jpeg" | "png" | "webp" | "heic" | "gif"
@@ -545,11 +765,58 @@ impl Hotline {
                         .child(picture().size_full()),
                 );
             }
+            let mut facts = vec![util::file_size(file.bytes as i64)];
+            if item.pending.is_some() {
+                facts.push("Saving edits…".into());
+            } else if item.edited.is_some() {
+                facts.push("Edited".into());
+            }
+            let spoiler = preview.can_spoiler(item);
+            let cover = preview.can_cover(item);
+            if spoiler && item.options.spoiler {
+                facts.push("Spoiler".into());
+            }
+            if cover && let Some(chosen) = &item.options.cover {
+                facts.push(format!("Cover: {}", chosen.path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()));
+            }
+            let mut actions = div().flex().flex_wrap().gap_x(px(12.)).text_size(px(12.));
+            if idle {
+                if edits::editable(&item.file.path) && item.pending.is_none() {
+                    actions = actions.child(
+                        chip(("edit-file", key as usize), "Edit", false)
+                            .on_click(cx.listener(move |this, _, _, cx| this.open_editor(key, cx))),
+                    );
+                }
+                actions = actions.child(
+                    chip(("replace-file", key as usize), "Replace", false)
+                        .on_click(cx.listener(move |this, _, _, cx| this.pick_attachment_file(key, false, cx))),
+                );
+                if spoiler {
+                    actions = actions.child(
+                        chip(("spoiler-file", key as usize), "Spoiler", item.options.spoiler)
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_spoiler(key, cx))),
+                    );
+                }
+                if cover {
+                    let label = if item.options.cover.is_some() { "Change cover" } else { "Add cover" };
+                    actions = actions.child(
+                        chip(("cover-file", key as usize), label, false)
+                            .on_click(cx.listener(move |this, _, _, cx| this.pick_attachment_file(key, true, cx))),
+                    );
+                    if item.options.cover.is_some() {
+                        actions = actions.child(
+                            chip(("uncover-file", key as usize), "Remove cover", false)
+                                .on_click(cx.listener(move |this, _, _, cx| this.remove_cover(key, cx))),
+                        );
+                    }
+                }
+            }
             let row = div()
                 .flex()
                 .items_center()
                 .gap(px(12.))
-                .h(px(60.))
+                .min_h(px(60.))
+                .py(px(6.))
                 .flex_none()
                 .when(!large, |row| {
                     let thumb = div()
@@ -573,20 +840,25 @@ impl Hotline {
                         .child(div().truncate().font_weight(FontWeight::MEDIUM).child(name))
                         .child(
                             div()
+                                .truncate()
                                 .text_size(px(12.))
                                 .text_color(theme::text_dim())
-                                .child(util::file_size(file.bytes as i64)),
-                        ),
+                                .child(facts.join(" · ")),
+                        )
+                        .child(actions),
                 )
-                .when(count > 1, |row| {
+                .when(count > 1 && idle, |row| {
                     row.child(
-                        icon_button(("remove-file", ix), ic::CLOSE, 28.).on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(p) = &mut this.attachments
-                                && !p.sending
-                                && p.files.len() > 1
-                                && ix < p.files.len()
-                            {
-                                p.files.remove(ix);
+                        arrow(("up-file", key as usize), "↑", ix > 0)
+                            .on_click(cx.listener(move |this, _, _, cx| this.shift_attachment(key, -1, cx))),
+                    )
+                    .child(
+                        arrow(("down-file", key as usize), "↓", ix + 1 < count)
+                            .on_click(cx.listener(move |this, _, _, cx| this.shift_attachment(key, 1, cx))),
+                    )
+                    .child(
+                        icon_button(("remove-file", key as usize), ic::CLOSE, 28.).on_click(cx.listener(move |this, _, _, cx| {
+                            if this.attachments.as_mut().is_some_and(|p| p.remove(key)) {
                                 cx.notify();
                             }
                         })),
@@ -650,6 +922,19 @@ impl Hotline {
                     },
                 )))
             })
+            .when(preview.can_place_caption(), |card| {
+                card.child(option_row("caption-above", "Show caption above media", preview.caption_above).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(p) = &mut this.attachments
+                            && p.idle()
+                        {
+                            p.caption_above = !p.caption_above;
+                            cx.notify();
+                        }
+                    }),
+                ))
+            })
+            .children(self.render_view_once_option(preview, cx))
             .child(
                 div()
                     .flex_none()
@@ -682,7 +967,17 @@ impl Hotline {
                     )
                     .child(
                         div().w(px(108.)).child(
-                            primary_button("send-files", if preview.sending { "Sending…" } else { "Send" }, preview.sending)
+                            primary_button(
+                                "send-files",
+                                if preview.sending {
+                                    "Sending…"
+                                } else if preview.preparing() {
+                                    "Saving…"
+                                } else {
+                                    "Send"
+                                },
+                                preview.sending || preview.preparing(),
+                            )
                                 .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, _, cx| {
                                     cx.stop_propagation();
                                     this.open_send_menu(schedule::Target::Files, cx);
@@ -691,8 +986,106 @@ impl Hotline {
                         ),
                     ),
             );
-        Some(self.dialog("attachment-preview", card, |this, _, cx| this.cancel_attachments(cx), cx))
+        Some(self.dialog("attachment-preview", card, |this, _, cx| this.dismiss_attachments(cx), cx))
     }
+
+    fn shift_attachment(&mut self, key: u64, by: isize, cx: &mut Context<Self>) {
+        if self.attachments.as_mut().is_some_and(|p| p.shift(key, by)) {
+            cx.notify();
+        }
+    }
+
+    fn toggle_spoiler(&mut self, key: u64, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.attachments
+            && p.idle()
+            && let Some(ix) = p.position(key)
+            && p.can_spoiler(&p.files[ix])
+        {
+            p.files[ix].options.spoiler = !p.files[ix].options.spoiler;
+            cx.notify();
+        }
+    }
+
+    fn remove_cover(&mut self, key: u64, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.attachments
+            && p.idle()
+            && let Some(ix) = p.position(key)
+        {
+            p.files[ix].options.cover = None;
+            cx.notify();
+        }
+    }
+
+    /// Choose a file to take an entry's place, or (`cover`) a photo to show
+    /// before its video plays.
+    fn pick_attachment_file(&mut self, key: u64, cover: bool, cx: &mut Context<Self>) {
+        let Some(preview) = self.attachments.as_ref().filter(|p| p.idle()) else { return };
+        let id = preview.id;
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(if cover { "Use as Cover" } else { "Replace" }.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = paths.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                this.update(cx, |this, cx| this.picked_attachment_file(id, key, cover, path, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Only the selection and entry it was chosen for take the file; anything
+    /// closed, removed or sent meanwhile drops it.
+    fn picked_attachment_file(&mut self, id: u64, key: u64, cover: bool, path: PathBuf, cx: &mut Context<Self>) {
+        if !self.attachments.as_ref().is_some_and(|p| p.id == id && p.idle() && p.position(key).is_some()) {
+            return;
+        }
+        let Some(file) = File::read(path) else {
+            return self.show_notice("Select a regular file that is available on this Mac.", cx);
+        };
+        if cover && file.kind() != AttachmentKind::Photo {
+            return self.show_notice("Choose a photo for the cover.", cx);
+        }
+        let Some(preview) = &mut self.attachments else { return };
+        let changed = if cover { preview.set_cover(key, file) } else { preview.replace(key, file) };
+        if changed {
+            cx.notify();
+        }
+    }
+}
+
+/// A small text action under an entry's name.
+fn chip(id: impl Into<gpui::ElementId>, label: &'static str, on: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .map(tab_button)
+        .flex_none()
+        .cursor_pointer()
+        .text_color(if on { theme::accent() } else { theme::text_dim() })
+        .hover(|s| s.text_color(theme::accent()))
+        .child(if on { format!("✓ {label}") } else { label.to_owned() })
+}
+
+/// Move an entry up or down the selection.
+fn arrow(id: impl Into<gpui::ElementId>, glyph: &'static str, enabled: bool) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .size(px(24.))
+        .flex_none()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(14.))
+        .text_color(theme::text_dim())
+        .when(enabled, |b| {
+            tab_button(b).cursor_pointer().hover(|s| s.bg(theme::overlay(0.07)).text_color(theme::text()))
+        })
+        .when(!enabled, |b| b.opacity(0.3))
+        .child(glyph)
 }
 
 #[cfg(test)]
@@ -708,22 +1101,8 @@ mod tests {
             .into_iter()
             .map(|path| File::read(path.into()).unwrap())
             .collect();
-        (
-            store,
-            Preview {
-                id: next_id(),
-                chat: -100,
-                epoch,
-                topic: Some(7),
-                reply: Some(41),
-                quote: Some(json!({"@type":"inputTextQuote","text":emoji_text("hello", &[]),"position":3})),
-                files,
-                temp: Temp::default(),
-                as_files: false,
-                album: true,
-                sending: false,
-            },
-        )
+        let quote = json!({"@type":"inputTextQuote","text":emoji_text("hello", &[]),"position":3});
+        (store, Preview::new(-100, epoch, Some(7), Some(41), Some(quote), files, Temp::default(), false))
     }
 
     /// The selection replaced by files of these names (the demo photo's
@@ -733,9 +1112,17 @@ mod tests {
         let sample = File::read("assets/demo/clip.jpg".into()).unwrap();
         preview.files = names
             .iter()
-            .map(|name| File { path: name.into(), bytes: sample.bytes, modified: sample.modified })
+            .map(|name| Item::new(File { path: name.into(), bytes: sample.bytes, modified: sample.modified }))
             .collect();
         preview
+    }
+
+    fn keys(preview: &Preview) -> Vec<u64> {
+        preview.files.iter().map(|item| item.key).collect()
+    }
+
+    fn contents(request: &Value) -> Vec<Value> {
+        request["input_message_contents"].as_array().cloned().unwrap_or_else(|| vec![request["input_message_content"].clone()])
     }
 
     fn paths(request: &Value) -> Vec<String> {
@@ -984,6 +1371,7 @@ mod tests {
         let sent = [File::read(paths[0].clone()).unwrap(), File::read(paths[2].clone()).unwrap()];
         temp.keep_sent(&sent);
         drop(temp);
+        assert!(folder.exists(), "the shared folder is never removed");
         assert!(paths[0].exists() && !paths[1].exists() && paths[2].exists());
 
         // A cancelled selection leaves nothing.
@@ -1014,11 +1402,174 @@ mod tests {
     fn changed_or_missing_file_invalidates_whole_batch() {
         let (_, mut preview) = selection();
         let temp = tempfile::NamedTempFile::new().unwrap();
-        preview.files.push(File::read(temp.path().into()).unwrap());
+        preview.files.push(Item::new(File::read(temp.path().into()).unwrap()));
         assert!(preview.files_unchanged());
         std::fs::write(temp.path(), "changed").unwrap();
         assert!(!preview.files_unchanged());
         drop(temp);
         assert!(!preview.files_unchanged());
+
+        // An edited copy or a cover that changes counts too.
+        let (_, mut preview) = selection();
+        let edited = tempfile::NamedTempFile::new().unwrap();
+        let cover = tempfile::NamedTempFile::new().unwrap();
+        preview.files[0].edited = File::read(edited.path().into());
+        preview.files[0].options.cover = File::read(cover.path().into());
+        assert!(preview.files_unchanged());
+        std::fs::write(cover.path(), "changed").unwrap();
+        assert!(!preview.files_unchanged());
+        preview.files[0].options.cover = None;
+        assert!(preview.files_unchanged());
+        drop(edited);
+        assert!(!preview.files_unchanged());
+    }
+
+    #[test]
+    fn reordering_moves_caption_reply_and_albums_with_the_new_order() {
+        let mut preview = named(&["a.jpg", "report.pdf", "b.jpg", "c.mp4"]);
+        let [a, pdf, b, c] = keys(&preview)[..] else { unreachable!() };
+        // Out of range or past the ends: nothing moves.
+        assert!(!preview.shift(a, -1) && !preview.shift(c, 1) && !preview.shift(9_999_999, 1));
+        assert!(preview.shift(pdf, 1));
+        assert_eq!(keys(&preview), [a, b, pdf, c]);
+        assert!(preview.shift(pdf, 1));
+        assert!(preview.shift(c, -1));
+        assert!(preview.shift(c, -1));
+        assert_eq!(keys(&preview), [c, a, b, pdf]);
+        let caption = emoji_text("hello", &[]);
+        let batch = preview.requests(caption.clone());
+        // The video now leads an album of three, with the caption and reply.
+        assert_eq!(batch.len(), 2);
+        assert_eq!(paths(&batch[0]), ["c.mp4", "a.jpg", "b.jpg"]);
+        assert_eq!(batch[0]["input_message_contents"][0]["caption"], caption);
+        assert_eq!(batch[0]["reply_to"]["message_id"], 41);
+        assert!(batch[1]["reply_to"].is_null());
+        // Removing by key, never below one entry, and nothing while sending.
+        assert!(preview.remove(a));
+        assert_eq!(keys(&preview), [c, b, pdf]);
+        preview.sending = true;
+        assert!(!preview.shift(b, -1) && !preview.remove(b));
+        preview.sending = false;
+        assert!(preview.remove(b) && preview.remove(c));
+        assert!(!preview.remove(pdf));
+        assert_eq!(keys(&preview), [pdf]);
+    }
+
+    #[test]
+    fn replacing_starts_the_entry_afresh_in_the_same_place() {
+        let mut preview = named(&["a.jpg", "b.mp4", "c.jpg"]);
+        let [a, video, c] = keys(&preview)[..] else { unreachable!() };
+        preview.files[1].options.spoiler = true;
+        preview.files[1].options.cover = Some(preview.files[0].file.clone());
+        preview.files[1].pending = Some(5);
+        let replacement = File { path: "new.png".into(), ..preview.files[0].file.clone() };
+        assert!(preview.replace(video, replacement));
+        let item = &preview.files[1];
+        assert_eq!(item.file.path, PathBuf::from("new.png"));
+        assert_ne!(item.key, video, "a render for the old file must not land on the new one");
+        assert!(item.options == edits::Options::default() && item.picture.is_original());
+        assert!(item.edited.is_none() && item.pending.is_none());
+        assert_eq!(preview.files[0].key, a);
+        assert_eq!(preview.files[2].key, c);
+        assert!(!preview.replace(video, File { path: "x.jpg".into(), ..preview.files[0].file.clone() }));
+        preview.sending = true;
+        assert!(!preview.replace(a, File { path: "x.jpg".into(), ..preview.files[0].file.clone() }));
+    }
+
+    #[test]
+    fn edits_spoilers_covers_and_caption_position_reach_the_requests() {
+        let mut preview = named(&["a.jpg", "b.mp4", "loop.gif", "song.mp3", "report.pdf"]);
+        let [_, video, gif, _, _] = keys(&preview)[..] else { unreachable!() };
+        // The edited copy goes in place of the original, with its options.
+        preview.files[0].edited = Some(File { path: "/tmp/pasted-edit-1/a.jpg".into(), bytes: 1, modified: None });
+        preview.files[0].options.spoiler = true;
+        let photo = File { path: "cover.jpg".into(), bytes: 1, modified: None };
+        assert!(preview.set_cover(video, photo.clone()));
+        assert!(!preview.set_cover(gif, photo.clone()), "only videos have covers");
+        assert!(!preview.set_cover(video, File { path: "cover.pdf".into(), ..photo.clone() }));
+        assert!(preview.can_spoiler(&preview.files[2]) && !preview.can_spoiler(&preview.files[3]));
+        assert!(!preview.can_cover(&preview.files[0]));
+        assert!(preview.can_place_caption());
+        preview.caption_above = true;
+        let caption = emoji_text("hello", &[]);
+        let batch = preview.requests(caption.clone());
+        assert_eq!(batch.len(), 4);
+        let album = contents(&batch[0]);
+        assert_eq!(paths(&batch[0]), ["/tmp/pasted-edit-1/a.jpg", "b.mp4"]);
+        assert_eq!(album[0]["has_spoiler"], true);
+        assert_eq!(album[0]["caption"], caption);
+        assert_eq!(album[1]["has_spoiler"], false);
+        assert_eq!(album[1]["video"]["cover"], json!({"@type": "inputFileLocal", "path": "cover.jpg"}));
+        assert!(album.iter().all(|content| content["show_caption_above_media"] == true));
+        assert_eq!(batch[1]["input_message_content"]["show_caption_above_media"], true);
+        assert!(batch[2]["input_message_content"].get("show_caption_above_media").is_none());
+        assert_eq!(batch[3]["input_message_content"]["@type"], "inputMessageDocument");
+        assert!(!batch.iter().any(edits::cover_with_self_destruct));
+        let mut once = batch[0].clone();
+        once["input_message_contents"][1]["self_destruct_type"] = json!({"@type": "messageSelfDestructTypeImmediately"});
+        assert!(edits::cover_with_self_destruct(&once));
+
+        // Sent as files: the edit stays, the media options don't apply.
+        preview.as_files = true;
+        assert!(!preview.can_place_caption() && !preview.can_spoiler(&preview.files[0]) && !preview.can_cover(&preview.files[1]));
+        let files = preview.requests(caption.clone());
+        assert_eq!(files[0]["input_message_content"]["document"]["document"]["path"], "/tmp/pasted-edit-1/a.jpg");
+        assert!(files.iter().all(|r| r["input_message_content"].get("has_spoiler").is_none()));
+
+        // Secret chats: no spoilers or covers, whatever was chosen before.
+        preview.as_files = false;
+        preview.secret = true;
+        assert!(!preview.can_spoiler(&preview.files[0]) && !preview.can_cover(&preview.files[1]));
+        let secret = preview.requests(caption);
+        let album = contents(&secret[0]);
+        assert_eq!(album[0]["has_spoiler"], false);
+        assert!(album[1]["video"].get("cover").is_none());
+    }
+
+    #[test]
+    fn retry_keeps_the_edits_and_options_of_what_failed() {
+        let mut preview = named(&["a.jpg", "b.jpg", "c.mp4"]);
+        preview.album = false;
+        preview.files[1].edited = Some(File { path: "/tmp/pasted-edit-2/b.jpg".into(), bytes: 1, modified: None });
+        preview.files[1].picture.turn_left();
+        preview.files[2].options.spoiler = true;
+        preview.caption_above = true;
+        let batch = preview.batches(emoji_text("hello", &[]));
+        assert!(preview.keep_failed(&[batch[1].0.clone(), batch[2].0.clone()]));
+        assert_eq!(preview.files.len(), 2);
+        assert_eq!(preview.files[0].sent().path, PathBuf::from("/tmp/pasted-edit-2/b.jpg"));
+        assert!(!preview.files[0].picture.is_original());
+        let retry = preview.requests(emoji_text("", &[]));
+        assert_eq!(paths(&retry[0]), ["/tmp/pasted-edit-2/b.jpg"]);
+        assert_eq!(retry[1]["input_message_content"]["has_spoiler"], true);
+        assert!(retry.iter().all(|r| r["input_message_content"]["show_caption_above_media"] == true));
+    }
+
+    #[test]
+    fn sending_waits_for_edits_and_keeps_sent_copies() {
+        let (_, mut preview) = selection();
+        assert!(!preview.preparing());
+        preview.files[0].pending = Some(1);
+        assert!(preview.preparing());
+        preview.files[0].pending = None;
+
+        // Edited copies belong to the selection until sent; their folder
+        // goes with them.
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.png");
+        image::RgbImage::from_pixel(8, 4, image::Rgb([1, 2, 3])).save(&source).unwrap();
+        let picture = edits::Picture { turns: 1, ..Default::default() };
+        let first = edits::render(&source, &picture, dir.path(), None).unwrap();
+        let second = edits::render(&source, &picture, dir.path(), None).unwrap();
+        let mut temp = Temp(vec![first.path.clone(), second.path.clone()]);
+        temp.keep_sent([&File::read(second.path.clone()).unwrap()]);
+        drop(temp);
+        assert!(!first.path.exists() && !first.path.parent().unwrap().exists());
+        assert!(second.path.exists());
+        // Sent copies go with the sweep, folder and all.
+        std::thread::sleep(Duration::from_millis(20));
+        sweep_pasted(dir.path(), 0);
+        assert!(!second.path.parent().unwrap().exists());
+        assert!(source.exists(), "the original is not ours to delete");
     }
 }

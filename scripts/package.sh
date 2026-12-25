@@ -38,7 +38,7 @@ tiffutil -cathidpicheck assets/dmg-background.png assets/dmg-background@2x.png -
 
 rm -f "$dmg"
 "$dmgbuild" -s scripts/dmg_settings.py -D app="$app" -D background="$background" \
-  -D icon="$app/Contents/Resources/Hotline.icns" "Hotline" "$dmg"
+  -D icon="$app/Contents/Resources/HotlineGhost.icns" "Hotline" "$dmg"
 rm -f "$background"
 
 codesign --force --timestamp --sign "$identity" "$dmg"

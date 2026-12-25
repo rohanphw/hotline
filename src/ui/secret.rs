@@ -346,6 +346,8 @@ impl Hotline {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(path, logic::prefs_json(self.secret.link_previews));
+        // Turned off: drop the bar and any preview in hand for this chat.
+        self.compose_links_refresh(cx);
         cx.notify();
     }
 }

@@ -10,8 +10,10 @@ use gpui::{
     SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
     actions, div, fill, point, prelude::*, px, relative, size,
 };
+use serde_json::{Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::store::{Entity as Format, RichText};
 use crate::theme;
 
 actions!(
@@ -50,6 +52,10 @@ actions!(
         FormatStrike,
         FormatCode,
         FormatSpoiler,
+        FormatUnderline,
+        FormatQuote,
+        FormatLink,
+        ClearFormatting,
         Undo,
         Redo,
     ]
@@ -96,6 +102,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-x", FormatStrike, c),
         KeyBinding::new("cmd-shift-m", FormatCode, c),
         KeyBinding::new("cmd-shift-p", FormatSpoiler, c),
+        KeyBinding::new("cmd-u", FormatUnderline, c),
+        KeyBinding::new("cmd-shift-.", FormatQuote, c),
+        KeyBinding::new("cmd->", FormatQuote, c),
+        // ⌘K stays global search; links take ⇧⌘K.
+        KeyBinding::new("cmd-shift-k", FormatLink, c),
+        KeyBinding::new("cmd-shift-n", ClearFormatting, c),
         KeyBinding::new("cmd-z", Undo, c),
         KeyBinding::new("cmd-shift-z", Redo, c),
     ]);
@@ -110,13 +122,324 @@ pub fn has_files(item: &ClipboardItem) -> bool {
     paths || (image && item.text().is_none_or(|text| text.is_empty()))
 }
 
+/// Clipboard metadata key for Telegram entities of copied text, with UTF-16
+/// offsets relative to that text. Plain text goes along for other apps.
+const CLIPBOARD_ENTITIES: &str = "hotline_entities";
+
+/// Copied text with its formatting and custom emoji, for pasting back into
+/// a composer; anywhere else it is plain text.
+pub fn clipboard_item(rich: &RichText) -> ClipboardItem {
+    let text = rich.text.to_string();
+    let formatted = formatted_text(&text, &rich.custom_emoji, &rich.entities, false);
+    match formatted["entities"].as_array().filter(|list| !list.is_empty()) {
+        Some(list) => {
+            let mut metadata = serde_json::Map::new();
+            metadata.insert(CLIPBOARD_ENTITIES.to_string(), Value::Array(list.clone()));
+            ClipboardItem::new_string_with_json_metadata(text, Value::Object(metadata))
+        }
+        None => ClipboardItem::new_string(text),
+    }
+}
+
+/// The formatting copied with the clipboard's text, if any.
+pub fn clipboard_rich(item: &ClipboardItem) -> Option<RichText> {
+    let text = item.text()?;
+    let metadata = item.entries().iter().find_map(|entry| match entry {
+        ClipboardEntry::String(string) => string.metadata_json::<Value>(),
+        _ => None,
+    })?;
+    let entities = metadata.get(CLIPBOARD_ENTITIES)?.as_array()?.clone();
+    let rich = RichText::parse(&json!({"text": text, "entities": entities}));
+    Some(RichText { entities: composable(&rich.text, rich.entities), ..rich })
+}
+
+/// Part of a text with the styles cut to it and the custom emoji wholly in it.
+pub fn slice_rich(rich: &RichText, range: Range<usize>) -> Option<RichText> {
+    let text = rich.text.get(range.clone())?.to_string();
+    let entities = rich
+        .entities
+        .iter()
+        .filter_map(|(span, entity)| {
+            let start = span.start.max(range.start);
+            let end = span.end.min(range.end);
+            (start < end).then(|| (start - range.start..end - range.start, entity.clone()))
+        })
+        .collect();
+    let custom_emoji = rich
+        .custom_emoji
+        .iter()
+        .filter(|(span, _)| span.start >= range.start && span.end <= range.end)
+        .map(|(span, id)| (span.start - range.start..span.end - range.start, *id))
+        .collect();
+    Some(RichText { text: text.into(), entities, custom_emoji })
+}
+
+/// Whether two texts read the same in a composer: same characters, custom
+/// emoji and kept styles. Links Telegram detects by itself don't count.
+pub fn same_styles(a: &RichText, b: &RichText) -> bool {
+    a.text == b.text
+        && a.custom_emoji == b.custom_emoji
+        && composable(&a.text, a.entities.clone()) == composable(&b.text, b.entities.clone())
+}
+
+/// The styles a composer keeps as entities. Links, mentions, e-mails and
+/// phone numbers Telegram finds by itself are left to it, as are hashtags
+/// and dates, which TDLib's markdown parser would refuse alongside.
+fn composable_entity(text: &str, range: &Range<usize>, entity: &Format) -> bool {
+    let Some(slice) = text.get(range.clone()).filter(|slice| !slice.is_empty()) else { return false };
+    match entity {
+        Format::Accent | Format::DateTime(_) => false,
+        Format::Link(url) => {
+            let url = url.as_ref();
+            !(url == slice
+                || url.strip_prefix("https://") == Some(slice)
+                || url.strip_prefix("http://") == Some(slice)
+                || url.starts_with("mailto:")
+                || url.starts_with("tel:")
+                || (slice.starts_with('@') && url.starts_with("https://t.me/")))
+        }
+        _ => true,
+    }
+}
+
+fn composable(text: &str, entities: Vec<(Range<usize>, Format)>) -> Vec<(Range<usize>, Format)> {
+    let mut kept: Vec<_> = entities.into_iter().filter(|(range, entity)| composable_entity(text, range, entity)).collect();
+    // A full order, so the same styles always compare equal.
+    kept.sort_by(|(a, x), (b, y)| {
+        (a.start, a.end).cmp(&(b.start, b.end)).then_with(|| format!("{x:?}").cmp(&format!("{y:?}")))
+    });
+    kept
+}
+
+/// TDLib's type for a composer style.
+fn entity_type(entity: &Format) -> Option<Value> {
+    Some(match entity {
+        Format::Bold => json!({"@type": "textEntityTypeBold"}),
+        Format::Italic => json!({"@type": "textEntityTypeItalic"}),
+        Format::Underline => json!({"@type": "textEntityTypeUnderline"}),
+        Format::Strike => json!({"@type": "textEntityTypeStrikethrough"}),
+        Format::Code => json!({"@type": "textEntityTypeCode"}),
+        Format::Pre => json!({"@type": "textEntityTypePre"}),
+        Format::Spoiler => json!({"@type": "textEntityTypeSpoiler"}),
+        Format::Quote => json!({"@type": "textEntityTypeBlockQuote"}),
+        Format::Link(url) => match url.strip_prefix("tg://user?id=").and_then(|id| id.parse::<i64>().ok()) {
+            Some(user_id) => json!({"@type": "textEntityTypeMentionName", "user_id": user_id}),
+            None => json!({"@type": "textEntityTypeTextUrl", "url": url.as_ref()}),
+        },
+        Format::DateTime(_) | Format::Accent => return None,
+    })
+}
+
+/// `raw` as a `formattedText`, trimmed when `trim` is set. TDLib counts
+/// UTF-16 units in the text it gets: styles are cut to what survives
+/// trimming, and custom emoji that don't survive whole are dropped.
+pub fn formatted_text(
+    raw: &str,
+    emoji: &[(Range<usize>, i64)],
+    entities: &[(Range<usize>, Format)],
+    trim: bool,
+) -> Value {
+    let text = if trim { raw.trim() } else { raw };
+    let start = if trim { raw.len() - raw.trim_start().len() } else { 0 };
+    let end = start + text.len();
+    let mut formatted = json!({"@type": "formattedText", "text": text});
+    if emoji.is_empty() && entities.is_empty() {
+        return formatted;
+    }
+    let units = |range: Range<usize>| raw.get(range).map(|s| s.encode_utf16().count());
+    let mut list = Vec::new();
+    for (span, id) in emoji {
+        if span.is_empty() || span.end > end {
+            continue;
+        }
+        let (Some(offset), Some(length)) = (units(start..span.start), units(span.clone())) else { continue };
+        list.push(json!({"@type": "textEntity", "offset": offset, "length": length,
+            "type": {"@type": "textEntityTypeCustomEmoji", "custom_emoji_id": id.to_string()}}));
+    }
+    for (span, entity) in entities {
+        let clipped = span.start.max(start)..span.end.min(end);
+        if clipped.start >= clipped.end {
+            continue;
+        }
+        let Some(kind) = entity_type(entity) else { continue };
+        let (Some(offset), Some(length)) = (units(start..clipped.start), units(clipped)) else { continue };
+        list.push(json!({"@type": "textEntity", "offset": offset, "length": length, "type": kind}));
+    }
+    formatted["entities"] = json!(list);
+    formatted
+}
+
+/// Follow an edit with the styles around it: text typed inside a style
+/// takes it, text typed at either edge does not.
+fn edit_entities(entities: &mut Vec<(Range<usize>, Format)>, edit: Range<usize>, inserted: usize) {
+    let moved = |at: usize| at - edit.len() + inserted;
+    entities.retain_mut(|(span, _)| {
+        let start = if span.start < edit.start {
+            span.start
+        } else if span.start >= edit.end {
+            moved(span.start)
+        } else {
+            edit.start + inserted
+        };
+        let end = if span.end <= edit.start {
+            span.end
+        } else if span.end >= edit.end {
+            moved(span.end)
+        } else {
+            edit.start
+        };
+        *span = start..end;
+        start < end
+    });
+}
+
+/// Take the styles matching `which` off `range`, keeping what lies outside.
+fn clip_entities(entities: &mut Vec<(Range<usize>, Format)>, range: &Range<usize>, which: impl Fn(&Format) -> bool) {
+    let mut kept = Vec::with_capacity(entities.len());
+    for (span, entity) in entities.drain(..) {
+        if !which(&entity) || span.end <= range.start || span.start >= range.end {
+            kept.push((span, entity));
+            continue;
+        }
+        if span.start < range.start {
+            kept.push((span.start..range.start, entity.clone()));
+        }
+        if span.end > range.end {
+            kept.push((range.end..span.end, entity));
+        }
+    }
+    kept.sort_by_key(|(span, _)| span.start);
+    *entities = kept;
+}
+
+/// Whether `range` is styled with `format` throughout.
+fn covered(entities: &[(Range<usize>, Format)], range: &Range<usize>, format: &Format) -> bool {
+    let mut spans: Vec<_> = entities.iter().filter(|(_, e)| e == format).map(|(span, _)| span.clone()).collect();
+    spans.sort_by_key(|span| span.start);
+    let mut reached = range.start;
+    for span in spans {
+        if span.start > reached {
+            break;
+        }
+        reached = reached.max(span.end);
+    }
+    reached >= range.end
+}
+
+/// Style `range`, joining any same style it overlaps or touches.
+fn add_entity(entities: &mut Vec<(Range<usize>, Format)>, range: Range<usize>, format: Format) {
+    let mut joined = range;
+    // A join can reach styles that only touch the widened range.
+    let mut again = true;
+    while again {
+        again = false;
+        entities.retain(|(span, entity)| {
+            let touches = *entity == format && span.start <= joined.end && joined.start <= span.end;
+            if touches {
+                joined = joined.start.min(span.start)..joined.end.max(span.end);
+                again = true;
+            }
+            !touches
+        });
+    }
+    entities.push((joined, format));
+    entities.sort_by_key(|(span, _)| span.start);
+}
+
+/// Turn a style on over `range`, or off where it already covers all of it.
+fn toggle_entity(entities: &mut Vec<(Range<usize>, Format)>, range: Range<usize>, format: Format) {
+    if covered(entities, &range, &format) {
+        clip_entities(entities, &range, |entity| *entity == format);
+    } else {
+        add_entity(entities, range, format);
+    }
+}
+
+/// What the link editor makes of a typed address: None removes the link.
+pub fn link_target(typed: &str) -> Result<Option<String>, &'static str> {
+    let typed = typed.trim();
+    if typed.is_empty() {
+        return Ok(None);
+    }
+    if typed.chars().any(char::is_whitespace) {
+        return Err("A link can't contain spaces.");
+    }
+    if typed.contains("://") || ["tg:", "mailto:", "tel:"].iter().any(|scheme| typed.starts_with(scheme)) {
+        return Ok(Some(typed.to_string()));
+    }
+    if let Some(name) = typed.strip_prefix('@').filter(|name| !name.is_empty()) {
+        return Ok(Some(format!("https://t.me/{name}")));
+    }
+    if !typed.contains('.') {
+        return Err("Enter a web address, such as example.com.");
+    }
+    Ok(Some(format!("https://{typed}")))
+}
+
+/// Asked of the parent view: edit the link over `range` of `text`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkRequest {
+    pub range: Range<usize>,
+    pub url: Option<SharedString>,
+    /// The text the range belongs to; a changed text voids the request.
+    pub text: SharedString,
+}
+
 /// Everything an edit can change, as it was at one moment.
 #[derive(Clone, Debug, PartialEq)]
 struct Snapshot {
     content: SharedString,
     custom_emoji: Vec<(Range<usize>, i64)>,
+    entities: Vec<(Range<usize>, Format)>,
     selected_range: Range<usize>,
     selection_reversed: bool,
+}
+
+/// Move an offset over the removal of `cut`.
+fn past_cut(at: usize, cut: &Range<usize>) -> usize {
+    if at <= cut.start {
+        at
+    } else if at >= cut.end {
+        at - cut.len()
+    } else {
+        cut.start
+    }
+}
+
+/// Clear formatting over `range` (the whole text when empty): styles and,
+/// with markdown on, the markers of any markdown it touches. False when
+/// there was nothing to clear.
+fn clear_styles(state: &mut Snapshot, range: Range<usize>, markdown: bool) -> bool {
+    let range = if range.is_empty() { 0..state.content.len() } else { range };
+    let mut cuts: Vec<Range<usize>> = Vec::new();
+    if markdown {
+        for triple in markdown_spans(&state.content).chunks(3) {
+            if let [(open, _), (body, _), (close, _)] = triple
+                && body.start < range.end
+                && range.start < body.end
+            {
+                cuts.push(open.clone());
+                cuts.push(close.clone());
+            }
+        }
+    }
+    let styled = state.entities.iter().any(|(span, _)| span.start < range.end && range.start < span.end);
+    if cuts.is_empty() && !styled {
+        return false;
+    }
+    clip_entities(&mut state.entities, &range, |_| true);
+    cuts.sort_by_key(|cut| std::cmp::Reverse(cut.start));
+    let mut text = state.content.to_string();
+    let mut selected = state.selected_range.clone();
+    for cut in cuts {
+        text.replace_range(cut.clone(), "");
+        edit_emoji(&mut state.custom_emoji, cut.clone(), 0);
+        edit_entities(&mut state.entities, cut.clone(), 0);
+        selected = past_cut(selected.start, &cut)..past_cut(selected.end, &cut);
+    }
+    state.content = text.into();
+    state.selected_range = selected;
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -195,6 +518,13 @@ pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
     custom_emoji: Vec<(Range<usize>, i64)>,
+    /// Styles held as Telegram entities rather than markdown: pasted,
+    /// applied with a shortcut, or kept from an edited message.
+    entities: Vec<(Range<usize>, Format)>,
+    /// Keeps entities at all; other inputs stay plain.
+    rich: bool,
+    /// Where ⇧⌘K goes: the parent's link editor, run after this input's update.
+    on_link: Option<std::rc::Rc<dyn Fn(LinkRequest, &mut Window, &mut App)>>,
     placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -309,12 +639,21 @@ impl TextInput {
     }
 
     pub fn set_draft(&mut self, draft: crate::store::RichText, cx: &mut Context<Self>) {
+        let entities = if self.rich { composable(&draft.text, draft.entities) } else { Vec::new() };
         self.set_text(draft.text, cx);
         self.custom_emoji = draft.custom_emoji;
+        self.entities = entities;
     }
 
-    pub fn custom_emoji(&self) -> &[(Range<usize>, i64)] {
-        &self.custom_emoji
+    /// The text, custom emoji and styles, as one value to keep or compare.
+    pub fn rich_text(&self) -> RichText {
+        RichText { text: self.content.clone(), entities: self.entities.clone(), custom_emoji: self.custom_emoji.clone() }
+    }
+
+    /// The trimmed text with its custom emoji and styles, for TDLib. Markdown
+    /// is still to be parsed.
+    pub fn formatted(&self) -> Value {
+        formatted_text(&self.content, &self.custom_emoji, &self.entities, true)
     }
 
     pub fn new(cx: &mut Context<Self>, placeholder: impl Into<SharedString>) -> Self {
@@ -322,6 +661,9 @@ impl TextInput {
             focus_handle: cx.focus_handle().tab_stop(true),
             content: SharedString::default(),
             custom_emoji: Vec::new(),
+            entities: Vec::new(),
+            rich: false,
+            on_link: None,
             placeholder: placeholder.into(),
             selected_range: 0..0,
             selection_reversed: false,
@@ -344,10 +686,22 @@ impl TextInput {
         self
     }
 
+    /// Keep formatting as entities: pasted styles, underline, quotes, links.
+    pub fn rich(mut self) -> Self {
+        self.rich = true;
+        self
+    }
+
+    /// Let ⇧⌘K open a link editor; without one links can only be pasted.
+    pub fn on_link_request(&mut self, handler: impl Fn(LinkRequest, &mut Window, &mut App) + 'static) {
+        self.on_link = Some(std::rc::Rc::new(handler));
+    }
+
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             content: self.content.clone(),
             custom_emoji: self.custom_emoji.clone(),
+            entities: self.entities.clone(),
             selected_range: self.selected_range.clone(),
             selection_reversed: self.selection_reversed,
         }
@@ -384,6 +738,7 @@ impl TextInput {
     fn restore(&mut self, snapshot: Snapshot, window: &mut Window, cx: &mut Context<Self>) {
         self.content = snapshot.content;
         self.custom_emoji = snapshot.custom_emoji;
+        self.entities = snapshot.entities;
         self.selected_range = snapshot.selected_range;
         self.selection_reversed = snapshot.selection_reversed;
         self.marked_range = None;
@@ -423,6 +778,7 @@ impl TextInput {
             self.record(&range, &new_text);
         }
         edit_emoji(&mut self.custom_emoji, range.clone(), new_text.len());
+        edit_entities(&mut self.entities, range.clone(), new_text.len());
 
         self.content =
             (self.content[0..range.start].to_owned() + &new_text + &self.content[range.end..]).into();
@@ -450,6 +806,103 @@ impl TextInput {
     pub fn paste_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = if self.multiline { text.replace("\r\n", "\n") } else { text.replace(['\n', '\r'], " ") };
         self.replace_text_in_range(None, &text, window, cx);
+    }
+
+    /// Paste the clipboard's text, with the formatting and custom emoji
+    /// copied along with it when this input keeps them.
+    pub fn paste_item(&mut self, item: &ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = item.text() else { return };
+        let rich = if self.rich && self.multiline && !self.masked { clipboard_rich(item) } else { None };
+        // Offsets hold only for the text exactly as copied.
+        let Some(rich) = rich.filter(|rich| &*rich.text == text.as_str() && !text.contains('\r')) else {
+            self.paste_text(&text, window, cx);
+            return;
+        };
+        let at = self.marked_range.clone().unwrap_or(self.selected_range.clone()).start;
+        self.replace_text_in_range(None, &text, window, cx);
+        if self.content.get(at..at + text.len()) != Some(text.as_str()) {
+            return;
+        }
+        let shift = |span: &Range<usize>| span.start + at..span.end + at;
+        for (span, entity) in rich.entities {
+            add_entity(&mut self.entities, shift(&span), entity);
+        }
+        self.custom_emoji.extend(rich.custom_emoji.iter().map(|(span, id)| (shift(span), *id)));
+        self.custom_emoji.sort_by_key(|(span, _)| span.start);
+        cx.notify();
+    }
+
+    /// The selected text with the styles and custom emoji inside it.
+    fn selected_rich(&self) -> RichText {
+        slice_rich(&self.rich_text(), self.selected_range.clone()).unwrap_or_default()
+    }
+
+    fn style_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.emit(InputEvent::Changed);
+        cx.notify();
+    }
+
+    /// Save an undo step for a change that is not typing.
+    fn push_step(&mut self) {
+        let before = self.snapshot();
+        self.history.push(before);
+        self.history.last = None;
+    }
+
+    /// Toggle a style held as an entity. Quotes take whole lines.
+    fn toggle_style(&mut self, format: Format, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.rich || self.masked || self.marked_range.is_some() {
+            return;
+        }
+        let mut range = self.selected_range.clone();
+        if format == Format::Quote {
+            range = self.line_start(range.start)..self.line_end(range.end);
+        }
+        if range.is_empty() {
+            return;
+        }
+        self.push_step();
+        toggle_entity(&mut self.entities, range, format);
+        self.style_changed(window, cx);
+    }
+
+    /// Link the text in a request from `FormatLink`, or unlink it when `url`
+    /// is None. With nothing selected the address itself is inserted. False
+    /// when the text has changed since.
+    pub fn set_link(&mut self, request: &LinkRequest, url: Option<String>, cx: &mut Context<Self>) -> bool {
+        let len = self.content.len();
+        if self.content != request.text
+            || request.range.end > len
+            || !self.content.is_char_boundary(request.range.start)
+            || !self.content.is_char_boundary(request.range.end)
+        {
+            return false;
+        }
+        let mut range = request.range.clone();
+        if range.is_empty() && url.is_none() {
+            return true;
+        }
+        self.push_step();
+        if range.is_empty()
+            && let Some(url) = &url
+        {
+            let at = range.start;
+            edit_emoji(&mut self.custom_emoji, at..at, url.len());
+            edit_entities(&mut self.entities, at..at, url.len());
+            self.content = format!("{}{}{}", &self.content[..at], url, &self.content[at..]).into();
+            range = at..at + url.len();
+        }
+        clip_entities(&mut self.entities, &range, |entity| matches!(entity, Format::Link(_)));
+        if let Some(url) = url {
+            add_entity(&mut self.entities, range.clone(), Format::Link(url.into()));
+        }
+        self.selected_range = range.end..range.end;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        cx.emit(InputEvent::Changed);
+        cx.notify();
+        true
     }
 
     pub fn multiline(mut self, max_lines: usize) -> Self {
@@ -503,14 +956,21 @@ impl TextInput {
                 range.start + n..range.end + n,
             )
         };
-        if wrapped_outside || wrapped_inside {
-            let start = new_range.start;
-            let end = new_range.end + 2 * n;
-            edit_emoji(&mut self.custom_emoji, end - n..end, 0);
-            edit_emoji(&mut self.custom_emoji, start..start + n, 0);
+        if wrapped_outside {
+            for cut in [range.end..range.end + n, range.start - n..range.start] {
+                edit_emoji(&mut self.custom_emoji, cut.clone(), 0);
+                edit_entities(&mut self.entities, cut, 0);
+            }
+        } else if wrapped_inside {
+            for cut in [range.end - n..range.end, range.start..range.start + n] {
+                edit_emoji(&mut self.custom_emoji, cut.clone(), 0);
+                edit_entities(&mut self.entities, cut, 0);
+            }
         } else {
-            edit_emoji(&mut self.custom_emoji, range.end..range.end, n);
-            edit_emoji(&mut self.custom_emoji, range.start..range.start, n);
+            for at in [range.end, range.start] {
+                edit_emoji(&mut self.custom_emoji, at..at, n);
+                edit_entities(&mut self.entities, at..at, n);
+            }
         }
         self.content = new_text.into();
         self.selected_range = new_range;
@@ -533,6 +993,7 @@ impl TextInput {
         // Whatever was typed before belongs to another draft.
         self.history.clear();
         self.custom_emoji.clear();
+        self.entities.clear();
         self.content = text.into();
         let end = self.content.len();
         self.selected_range = end..end;
@@ -567,6 +1028,7 @@ impl TextInput {
         self.record(&(start..end), text);
         self.history.last = None;
         edit_emoji(&mut self.custom_emoji, start..end, text.len());
+        edit_entities(&mut self.entities, start..end, text.len());
         self.content = format!("{}{}{}", &self.content[..start], text, &self.content[end..]).into();
         let caret = start + text.len();
         self.selected_range = caret..caret;
@@ -818,24 +1280,91 @@ impl TextInput {
         }
     }
 
+    /// A style markdown can spell: removed if the selection already has it
+    /// as an entity (pasted, say), otherwise wrapped in markers. Inputs
+    /// without markdown keep it as an entity.
+    fn format(&mut self, marker: &str, format: Format, window: &mut Window, cx: &mut Context<Self>) {
+        let range = self.selected_range.clone();
+        let as_entity = self.rich
+            && !range.is_empty()
+            && (!self.markdown || covered(&self.entities, &range, &format));
+        if as_entity {
+            self.toggle_style(format, window, cx);
+        } else {
+            self.toggle_wrap(marker, window, cx);
+        }
+    }
+
     fn format_bold(&mut self, _: &FormatBold, window: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_wrap("**", window, cx);
+        self.format("**", Format::Bold, window, cx);
     }
 
     fn format_italic(&mut self, _: &FormatItalic, window: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_wrap("__", window, cx);
+        self.format("__", Format::Italic, window, cx);
     }
 
     fn format_strike(&mut self, _: &FormatStrike, window: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_wrap("~~", window, cx);
+        self.format("~~", Format::Strike, window, cx);
     }
 
     fn format_code(&mut self, _: &FormatCode, window: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_wrap("`", window, cx);
+        self.format("`", Format::Code, window, cx);
     }
 
     fn format_spoiler(&mut self, _: &FormatSpoiler, window: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_wrap("||", window, cx);
+        self.format("||", Format::Spoiler, window, cx);
+    }
+
+    fn format_underline(&mut self, _: &FormatUnderline, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_style(Format::Underline, window, cx);
+    }
+
+    fn format_quote(&mut self, _: &FormatQuote, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_style(Format::Quote, window, cx);
+    }
+
+    /// Ask the parent for an address: the selection's, or the link at the caret.
+    fn format_link(&mut self, _: &FormatLink, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(handler) = self.on_link.clone() else { return };
+        if !self.rich || self.masked || self.marked_range.is_some() {
+            return;
+        }
+        let caret = self.cursor_offset();
+        let at_caret = |span: &Range<usize>| span.start <= caret && caret <= span.end;
+        let range = if self.selected_range.is_empty() {
+            self.entities
+                .iter()
+                .find(|(span, entity)| matches!(entity, Format::Link(_)) && at_caret(span))
+                .map(|(span, _)| span.clone())
+                .unwrap_or(caret..caret)
+        } else {
+            self.selected_range.clone()
+        };
+        let url = self.entities.iter().find_map(|(span, entity)| match entity {
+            Format::Link(url) if (span.start < range.end && range.start < span.end) || (range.is_empty() && at_caret(span)) => {
+                Some(url.clone())
+            }
+            _ => None,
+        });
+        let request = LinkRequest { range, url, text: self.content.clone() };
+        // Not now: the editor reads this input, which is busy until we return.
+        window.defer(cx, move |window, cx| handler(request, window, cx));
+    }
+
+    fn clear_formatting(&mut self, _: &ClearFormatting, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.rich || self.masked || self.marked_range.is_some() {
+            return;
+        }
+        let mut state = self.snapshot();
+        if !clear_styles(&mut state, self.selected_range.clone(), self.markdown) {
+            return;
+        }
+        self.push_step();
+        self.content = state.content;
+        self.custom_emoji = state.custom_emoji;
+        self.entities = state.entities;
+        self.selected_range = state.selected_range;
+        self.style_changed(window, cx);
     }
 
     fn escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
@@ -854,24 +1383,27 @@ impl TextInput {
             cx.propagate();
             return;
         }
-        if let Some(text) = item.text() {
-            self.paste_text(&text, window, cx);
+        self.paste_item(&item, window, cx);
+    }
+
+    /// The selection for the clipboard, with its styles when this input keeps them.
+    fn selection_item(&self) -> ClipboardItem {
+        if self.rich {
+            clipboard_item(&self.selected_rich())
+        } else {
+            ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string())
         }
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() && !self.masked {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+            cx.write_to_clipboard(self.selection_item());
         }
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() && !self.masked {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+            cx.write_to_clipboard(self.selection_item());
             self.replace_text_in_range(None, "", window, cx)
         }
     }
@@ -1037,6 +1569,7 @@ impl EntityInputHandler for TextInput {
         }
         self.history.last = None;
         edit_emoji(&mut self.custom_emoji, range.clone(), new_text.len());
+        edit_entities(&mut self.entities, range.clone(), new_text.len());
 
         self.content =
             (self.content[0..range.start].to_owned() + &new_text + &self.content[range.end..]).into();
@@ -1186,6 +1719,7 @@ fn shape(
     color: Hsla,
     marked: Option<Range<usize>>,
     markdown: bool,
+    entities: &[(Range<usize>, Format)],
     wrap_width: Option<Pixels>,
     window: &mut Window,
 ) -> Vec<WrappedLine> {
@@ -1202,10 +1736,20 @@ fn shape(
 
     let spans = if markdown { markdown_spans(display) } else { Vec::new() };
     let marked = marked.filter(|m| m.end <= display.len() && m.start < m.end);
+    let entities: Vec<_> = entities
+        .iter()
+        .filter(|(range, _)| {
+            range.start < range.end
+                && range.end <= display.len()
+                && display.is_char_boundary(range.start)
+                && display.is_char_boundary(range.end)
+        })
+        .collect();
 
     // Cut the text wherever a style starts or stops, then style each piece.
     let mut cuts: Vec<usize> = vec![0, display.len()];
     cuts.extend(spans.iter().flat_map(|(range, _)| [range.start, range.end]));
+    cuts.extend(entities.iter().flat_map(|(range, _)| [range.start, range.end]));
     cuts.extend(marked.iter().flat_map(|range| [range.start, range.end]));
     cuts.sort_unstable();
     cuts.dedup();
@@ -1228,6 +1772,28 @@ fn shape(
                 }
                 Span::Spoiler => run.background_color = Some(theme::raised().into()),
                 Span::Link => run.color = theme::link().into(),
+            }
+        }
+        for (_, format) in entities.iter().filter(|(range, _)| range.start <= start && end <= range.end) {
+            match format {
+                Format::Bold => run.font.weight = gpui::FontWeight::BOLD,
+                Format::Italic => run.font.style = gpui::FontStyle::Italic,
+                Format::Underline | Format::Link(_) => {
+                    run.underline = Some(UnderlineStyle { color: None, thickness: px(1.), wavy: false });
+                    if matches!(format, Format::Link(_)) {
+                        run.color = theme::link().into();
+                    }
+                }
+                Format::Strike => {
+                    run.strikethrough = Some(gpui::StrikethroughStyle { thickness: px(1.), color: None })
+                }
+                Format::Code | Format::Pre => {
+                    run.font.family = "Menlo".into();
+                    run.background_color = Some(theme::raised().into());
+                }
+                Format::Spoiler => run.background_color = Some(theme::raised().into()),
+                Format::Quote => run.background_color = Some(theme::accent_alpha(0.12).into()),
+                Format::DateTime(_) | Format::Accent => {}
             }
         }
         if marked.as_ref().is_some_and(|m| m.start <= start && end <= m.end) {
@@ -1279,12 +1845,13 @@ impl Element for TextElement {
         let display = if input.content.is_empty() { input.placeholder.clone() } else { input.display_text() };
         let max_lines = input.max_lines;
         let markdown = input.markdown && !input.content.is_empty();
+        let entities = if input.masked || input.content.is_empty() { Vec::new() } else { input.entities.clone() };
         let id = window.request_measured_layout(style, move |known, available, window, _cx| {
             let width = known.width.or(match available.width {
                 gpui::AvailableSpace::Definite(width) => Some(width),
                 _ => None,
             });
-            let lines = shape(&display, Hsla::default(), None, markdown, width, window);
+            let lines = shape(&display, Hsla::default(), None, markdown, &entities, width, window);
             let height: Pixels = lines
                 .iter()
                 .map(|line| line.size(line_height).height)
@@ -1318,7 +1885,8 @@ impl Element for TextElement {
         let wrap_width = input.multiline.then_some(bounds.size.width);
 
         let markdown = input.markdown && !is_placeholder;
-        let lines = shape(&display, color, marked, markdown, wrap_width, window);
+        let entities: &[(Range<usize>, Format)] = if input.masked || is_placeholder { &[] } else { &input.entities };
+        let lines = shape(&display, color, marked, markdown, entities, wrap_width, window);
         let mut starts = Vec::with_capacity(lines.len());
         let mut tops = Vec::with_capacity(lines.len());
         let (mut offset, mut top) = (0, px(0.));
@@ -1494,6 +2062,10 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::format_strike))
             .on_action(cx.listener(Self::format_code))
             .on_action(cx.listener(Self::format_spoiler))
+            .on_action(cx.listener(Self::format_underline))
+            .on_action(cx.listener(Self::format_quote))
+            .on_action(cx.listener(Self::format_link))
+            .on_action(cx.listener(Self::clear_formatting))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -1544,9 +2116,133 @@ mod tests {
         Snapshot {
             content: text.to_owned().into(),
             custom_emoji: emoji.to_vec(),
+            entities: Vec::new(),
             selected_range: selected,
             selection_reversed: false,
         }
+    }
+
+    fn link(url: &str) -> Format {
+        Format::Link(url.to_string().into())
+    }
+
+    #[test]
+    fn styles_follow_typing_inside_but_not_at_their_edges() {
+        let mut entities = vec![(2..6, Format::Bold)];
+        edit_entities(&mut entities, 4..4, 3);
+        assert_eq!(entities, vec![(2..9, Format::Bold)]);
+        edit_entities(&mut entities, 9..9, 1);
+        edit_entities(&mut entities, 2..2, 1);
+        assert_eq!(entities, vec![(3..10, Format::Bold)]);
+        // Replacing the head keeps the rest; replacing all of it drops it.
+        edit_entities(&mut entities, 1..5, 1);
+        assert_eq!(entities, vec![(2..7, Format::Bold)]);
+        edit_entities(&mut entities, 0..8, 2);
+        assert!(entities.is_empty());
+    }
+
+    #[test]
+    fn toggling_a_style_adds_joins_and_removes_it() {
+        let mut entities = Vec::new();
+        toggle_entity(&mut entities, 0..4, Format::Underline);
+        toggle_entity(&mut entities, 4..8, Format::Underline);
+        assert_eq!(entities, vec![(0..8, Format::Underline)]);
+        toggle_entity(&mut entities, 2..4, Format::Underline);
+        assert_eq!(entities, vec![(0..2, Format::Underline), (4..8, Format::Underline)]);
+        // Partly styled: the whole range takes it.
+        toggle_entity(&mut entities, 1..6, Format::Underline);
+        assert_eq!(entities, vec![(0..8, Format::Underline)]);
+        clip_entities(&mut entities, &(0..8), |e| matches!(e, Format::Underline));
+        assert!(entities.is_empty());
+    }
+
+    #[test]
+    fn formatted_text_counts_utf16_after_trimming() {
+        // "😀" is two UTF-16 units and four bytes.
+        let raw = "  😀 bold\n> quote ";
+        let bold = raw.find("bold").unwrap();
+        let quote = raw.find("> quote").unwrap();
+        let entities = vec![
+            (bold..bold + 4, Format::Bold),
+            (quote..raw.len(), Format::Quote),
+            (0..2, Format::Italic),
+            (bold..bold + 4, link("tg://user?id=12")),
+            (bold..bold + 4, Format::Accent),
+        ];
+        let text = formatted_text(raw, &[(2..6, 9)], &entities, true);
+        assert_eq!(text["text"], "😀 bold\n> quote");
+        let list = text["entities"].as_array().unwrap();
+        assert_eq!(list.len(), 4, "whitespace-only italics and hashtags are dropped");
+        assert_eq!((&list[0]["offset"], &list[0]["length"]), (&json!(0), &json!(2)));
+        assert_eq!(list[0]["type"]["custom_emoji_id"], "9");
+        assert_eq!((&list[1]["offset"], &list[1]["length"]), (&json!(3), &json!(4)));
+        assert_eq!(list[1]["type"]["@type"], "textEntityTypeBold");
+        assert_eq!((&list[2]["offset"], &list[2]["length"]), (&json!(8), &json!(7)), "trailing space cut off");
+        assert_eq!(list[2]["type"]["@type"], "textEntityTypeBlockQuote");
+        assert_eq!(list[3]["type"], json!({"@type": "textEntityTypeMentionName", "user_id": 12}));
+        // Nothing to add: plain text, as before.
+        assert!(formatted_text(" hi ", &[], &[], true).get("entities").is_none());
+    }
+
+    #[test]
+    fn rich_copies_keep_styles_emoji_and_text_links() {
+        let rich = RichText {
+            text: "😀 see docs".into(),
+            entities: vec![(5..8, Format::Underline), (9..13, link("https://example.com/docs"))],
+            custom_emoji: vec![(0..4, 7)],
+        };
+        let item = clipboard_item(&rich);
+        assert_eq!(item.text().as_deref(), Some("😀 see docs"));
+        assert_eq!(clipboard_rich(&item), Some(rich));
+        // Plain text needs no metadata, and other apps' text has none.
+        assert_eq!(clipboard_rich(&clipboard_item(&RichText::plain("hi"))), None);
+        assert_eq!(clipboard_rich(&ClipboardItem::new_string("hi".into())), None);
+    }
+
+    #[test]
+    fn detected_links_are_left_to_telegram() {
+        let text = "example.com @sam https://x.io label";
+        let entities = vec![
+            (0..11, link("https://example.com")),
+            (12..16, link("https://t.me/sam")),
+            (17..29, link("https://x.io")),
+            (30..35, link("https://x.io/label")),
+            (30..35, Format::DateTime(json!({"@type": "textEntityTypeDateTime"}))),
+        ];
+        assert_eq!(&text[30..35], "label");
+        assert_eq!(composable(text, entities), vec![(30..35, link("https://x.io/label"))]);
+    }
+
+    #[test]
+    fn clearing_removes_styles_and_markdown_markers_in_range() {
+        let text = "a **bold** [docs](https://x.io) ~~s~~";
+        let mut s = state_with(text, 0..0, vec![(0..1, Format::Underline), (32..37, Format::Underline)]);
+        assert!(clear_styles(&mut s, 0..text.len(), true));
+        assert_eq!(s.content.as_ref(), "a bold docs s");
+        assert!(s.entities.is_empty());
+        assert!(!clear_styles(&mut s, 0..0, true), "nothing left to clear");
+
+        // Only what the selection touches.
+        let mut s = state_with("**a** **b**", 8..9, vec![(0..2, Format::Quote)]);
+        assert!(clear_styles(&mut s, 8..9, true));
+        assert_eq!(s.content.as_ref(), "**a** b");
+        assert_eq!(s.entities, vec![(0..2, Format::Quote)]);
+        assert_eq!(s.selected_range, 6..7);
+    }
+
+    fn state_with(text: &str, selected: Range<usize>, entities: Vec<(Range<usize>, Format)>) -> Snapshot {
+        Snapshot { entities, ..state(text, &[], selected) }
+    }
+
+    #[test]
+    fn typed_link_addresses() {
+        assert_eq!(link_target(" example.com/a "), Ok(Some("https://example.com/a".into())));
+        assert_eq!(link_target("http://x.io"), Ok(Some("http://x.io".into())));
+        assert_eq!(link_target("@hotline"), Ok(Some("https://t.me/hotline".into())));
+        assert_eq!(link_target("tg://user?id=5"), Ok(Some("tg://user?id=5".into())));
+        assert_eq!(link_target("  "), Ok(None));
+        assert!(link_target("two words.com").is_err());
+        assert!(link_target("nodot").is_err());
     }
 
     #[test]

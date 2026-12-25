@@ -8,7 +8,9 @@ mod calls;
 mod demo;
 mod demo_ext;
 mod input;
+mod launch_services;
 mod local_auth;
+mod location;
 mod media;
 mod prefs;
 mod store;
@@ -48,6 +50,9 @@ fn main() {
     if log::set_logger(&StderrLogger).is_ok() {
         log::set_max_level(log::LevelFilter::Info);
     }
+    // Before Cocoa starts, so Launch Services has this bundle's current icon
+    // record before any notification is posted.
+    launch_services::register_running_app();
 
     let app = application().with_assets(assets::Assets);
     // Clicking the Dock icon while the window is closed brings it back.

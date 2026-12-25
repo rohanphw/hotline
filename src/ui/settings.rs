@@ -4,6 +4,7 @@
 //! holds the pure logic (request building, privacy-rule merging, parsing).
 
 mod call_devices;
+mod downloads;
 mod folders;
 mod model;
 mod privacy;
@@ -218,6 +219,7 @@ pub struct State {
     privacy_edit: privacy::State,
     folders: folders::State,
     call_devices: call_devices::State,
+    downloads: downloads::State,
 
     confirm: Option<Confirm>,
     confirm_seq: u64,
@@ -273,6 +275,7 @@ impl State {
             privacy_edit: privacy::State::new(window, cx),
             folders: folders::State::new(window, cx),
             call_devices: Default::default(),
+            downloads: Default::default(),
             confirm: None,
             confirm_seq: 0,
             toggled: None,

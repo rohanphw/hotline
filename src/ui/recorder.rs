@@ -88,11 +88,16 @@ impl Recorded {
         thread: Option<(i64, i32)>,
         reply: Option<i64>,
         quote: Option<&Value>,
+        view_once: bool,
     ) -> (Value, &'static str) {
-        let (content, uploading) = match self {
+        let (mut content, uploading) = match self {
             Recorded::Voice(note) => (voice_content(note), "chatActionUploadingVoiceNote"),
             Recorded::Video(note) => (video_content(note), "chatActionUploadingVideoNote"),
         };
+        if view_once {
+            // Voice and video note contents always take it.
+            super::view_once::mark(&mut content);
+        }
         let mut request = json!({"@type": "sendMessage", "chat_id": chat_id, "input_message_content": content});
         if let Some(reply) = reply {
             request["reply_to"] = super::reply_target(reply, quote);
@@ -134,6 +139,8 @@ struct Active {
     levels: Vec<f32>,
     paused: bool,
     last_action: Option<Instant>,
+    /// Send it to open once. Off for every new recording.
+    view_once: bool,
 }
 
 fn recording_destination(store: &crate::store::Store, chat_id: i64, thread: Option<(i64, i32)>) -> bool {
@@ -546,6 +553,7 @@ impl Hotline {
             levels: Vec::new(),
             paused: false,
             last_action: None,
+            view_once: false,
         });
         self.menu = None;
         self.recorder_focus(true, cx);
@@ -703,6 +711,23 @@ impl Hotline {
         cx.notify();
     }
 
+    /// View-once can be offered for a recording in this chat.
+    fn recorder_view_once_allowed(&self, chat_id: i64) -> bool {
+        self.store.chats.get(&chat_id).is_some_and(|chat| super::view_once::eligible(&self.store, chat))
+    }
+
+    /// Switch view-once for the recording in progress. Fixed once sending.
+    fn recorder_toggle_view_once(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = self.recorder.active.as_ref() else { return };
+        if active.phase == Phase::Sending || !self.recorder_view_once_allowed(active.chat_id) {
+            return;
+        }
+        if let Some(active) = self.recorder.active.as_mut() {
+            active.view_once = !active.view_once;
+        }
+        cx.notify();
+    }
+
     /// Stop recording and send what was recorded.
     pub(super) fn recorder_finish(&mut self, cx: &mut Context<Self>) {
         let Some(active) = self.recorder.active.as_mut() else { return };
@@ -754,7 +779,7 @@ impl Hotline {
             }
             return;
         }
-        let (mode, chat_id, thread) = (active.mode, active.chat_id, active.thread);
+        let (mode, chat_id, thread, view_once) = (active.mode, active.chat_id, active.thread, active.view_once);
         self.recorder_ended(active, cx);
         let recorded = match result {
             Ok(recorded) => recorded,
@@ -764,7 +789,12 @@ impl Hotline {
             recorded.delete();
             return self.show_notice("That was too short to send.", cx);
         }
-        let (request, uploading) = recorded.send_request(chat_id, thread, reply, quote.as_ref());
+        // Never send it without the protection that was asked for.
+        if view_once && !self.recorder_view_once_allowed(chat_id) {
+            recorded.delete();
+            return self.show_notice("View once isn't available in this chat, so nothing was sent.", cx);
+        }
+        let (request, uploading) = recorded.send_request(chat_id, thread, reply, quote.as_ref(), view_once);
         if self.reply_to == reply && self.reply_quote == quote {
             self.reply_to = None;
             self.reply_quote = None;
@@ -922,7 +952,14 @@ impl Hotline {
             .child(icon(ic::SEND, 18., gpui::white()))
             .on_click(cx.listener(|this, _, _, cx| this.recorder_finish(cx)));
 
-        let row = div().flex().items_center().gap(px(8.)).child(cancel).child(pill).children(pause).child(send);
+        // Opt-in for each recording, in private chats with a person.
+        let once = self.recorder_view_once_allowed(active.chat_id).then(|| {
+            super::view_once::recording_switch(active.view_once, active.phase != Phase::Sending)
+                .on_click(cx.listener(|this, _, _, cx| this.recorder_toggle_view_once(cx)))
+        });
+
+        let row =
+            div().flex().items_center().gap(px(8.)).child(cancel).child(pill).children(pause).children(once).child(send);
         let bar = div()
             .flex_none()
             .px(px(12.))
@@ -1058,7 +1095,8 @@ mod tests {
         let video = Recorded::Video(VideoNote { path: "/tmp/a.mp4".into(), thumbnail: None, millis: 12_300 });
         for (note, kind) in [(voice, "inputMessageVoiceNote"), (video, "inputMessageVideoNote")] {
             let quote = json!({"@type":"inputTextQuote","text":super::super::emoji_text("hi", &[]),"position":2});
-            let (quoted, _) = note.send_request(-100, Some((7, 0)), Some(42), Some(&quote));
+            let (quoted, _) = note.send_request(-100, Some((7, 0)), Some(42), Some(&quote), false);
+            assert!(quoted["input_message_content"]["self_destruct_type"].is_null(), "view-once is opt-in");
             assert_eq!(quoted["reply_to"]["message_id"], 42);
             assert_eq!(quoted["reply_to"]["quote"], quote);
             for (thread, reply, expected_reply) in [
@@ -1067,7 +1105,7 @@ mod tests {
                 ((7, 0), None, Some(7)),
                 ((7, 0), Some(42), Some(42)),
             ] {
-                let (request, _) = note.send_request(-100, Some(thread), reply, None);
+                let (request, _) = note.send_request(-100, Some(thread), reply, None, false);
                 assert_eq!(request["@type"], "sendMessage");
                 assert_eq!(request["chat_id"], -100);
                 assert_eq!(request["input_message_content"]["@type"], kind);
@@ -1083,6 +1121,19 @@ mod tests {
                     assert!(request.get("reply_to").is_none());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn view_once_recordings_open_once_and_keep_their_destination() {
+        let voice = Recorded::Voice(VoiceNote { path: "/tmp/a.ogg".into(), millis: 7_600, waveform: vec![] });
+        let video = Recorded::Video(VideoNote { path: "/tmp/a.mp4".into(), thumbnail: None, millis: 12_300 });
+        for (note, kind) in [(voice, "inputMessageVoiceNote"), (video, "inputMessageVideoNote")] {
+            let (request, _) = note.send_request(5, None, Some(42), None, true);
+            let content = &request["input_message_content"];
+            assert_eq!(content["@type"], kind);
+            assert_eq!(content["self_destruct_type"], json!({"@type": "messageSelfDestructTypeImmediately"}));
+            assert_eq!((&request["chat_id"], &request["reply_to"]["message_id"]), (&json!(5), &json!(42)));
         }
     }
 

@@ -350,7 +350,11 @@ impl Hotline {
             Page::Notifications => self.notifications_page(cx),
             Page::Privacy => self.privacy_page(cx),
             Page::Devices => self.devices_page(cx),
-            Page::Storage => self.storage_page(cx),
+            Page::Storage => {
+                let mut sections = self.storage_page(cx);
+                sections.extend(self.download_sections(cx));
+                sections
+            }
             Page::Account => self.account_page(cx),
             Page::Blocked => self.blocked_page(cx),
             Page::Password => self.password_page(cx),

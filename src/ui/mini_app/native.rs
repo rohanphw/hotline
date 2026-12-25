@@ -16,6 +16,8 @@ use std::{
     collections::HashMap,
     ffi::{CStr, c_char},
     ptr::null_mut,
+    rc::Rc,
+    time::{Duration, Instant},
 };
 
 use block2::{DynBlock, RcBlock};
@@ -253,7 +255,8 @@ pub(super) struct Native {
     controller: Retained<AnyObject>,
     button: Retained<AnyObject>,
     bridge: Retained<Bridge>,
-    monitor: Option<Retained<AnyObject>>,
+    /// Local event monitors: shortcuts and the person's own input.
+    monitors: Vec<Retained<AnyObject>>,
 }
 
 impl Native {
@@ -345,10 +348,11 @@ impl Native {
             let _: () = msg_send![&*controller, addScriptMessageHandler: &*bridge, name: &*handler];
             let _: Option<Retained<AnyObject>> = msg_send![&*web, loadRequest: &*request];
 
-            let monitor = key_monitor(&window);
+            let input = Input { tx: bridge.ivars().tx.clone(), last: Rc::new(Cell::new(None)) };
+            let monitors = [key_monitor(&window, input.clone()), pointer_monitor(&window, input)].into_iter().flatten().collect();
             let _: () = msg_send![&*window, center];
             let _: () = msg_send![&*window, makeKeyAndOrderFront: null_mut::<AnyObject>()];
-            Some(Native { window, web, controller, button, bridge, monitor })
+            Some(Native { window, web, controller, button, bridge, monitors })
         }
     }
 
@@ -452,7 +456,7 @@ impl Drop for Native {
     fn drop(&mut self) {
         let nil = null_mut::<AnyObject>();
         unsafe {
-            if let Some(monitor) = self.monitor.take() {
+            for monitor in self.monitors.drain(..) {
                 let _: () = msg_send![class!(NSEvent), removeMonitor: &*monitor];
             }
             // Silence the page first: no message, navigation or window
@@ -570,16 +574,77 @@ unsafe fn confirm_close(window: *mut AnyObject) {
     }
 }
 
+/// `NSEventMaskKeyDown`.
+const KEY_MASK: u64 = 1 << 10;
+/// `NSEventMask` for left, right and other mouse down and scroll wheel.
+const POINTER_MASK: u64 = 1 << 1 | 1 << 3 | 1 << 25 | 1 << 22;
+/// At most one activity report this often, however fast input arrives.
+const ACTIVITY_EVERY: Duration = Duration::from_secs(1);
+
+/// Whether input at `now` should be reported, given the last report.
+fn activity_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= ACTIVITY_EVERY)
+}
+
+/// Reports the person's own keys, clicks and scrolling in the Mini App
+/// window or its sheets. Events only AppKit delivers count: nothing a page
+/// scripts or posts over the bridge reaches these monitors.
+#[derive(Clone)]
+struct Input {
+    tx: async_channel::Sender<Event>,
+    last: Rc<Cell<Option<Instant>>>,
+}
+
+impl Input {
+    fn report(&self) {
+        let now = Instant::now();
+        if activity_due(self.last.get(), now) {
+            self.last.set(Some(now));
+            let _ = self.tx.try_send(Event::Activity);
+        }
+    }
+}
+
 /// Standard editing and closing shortcuts for the web view and its sheets.
 /// Hotline's menu would otherwise send them to the main window (⌘W would
-/// hide it).
-unsafe fn key_monitor(window: &AnyObject) -> Option<Retained<AnyObject>> {
+/// hide it). Every key press there also counts as activity.
+unsafe fn key_monitor(window: &AnyObject, input: Input) -> Option<Retained<AnyObject>> {
     let target = window as *const AnyObject as usize;
     let block = RcBlock::new(move |event: *mut AnyObject| -> *mut AnyObject {
-        if unsafe { shortcut(event, target) } { null_mut() } else { event }
+        let Some((source, sheet)) = (unsafe { event_window(event, target) }) else { return event };
+        input.report();
+        if unsafe { shortcut(event, source, sheet) } { null_mut() } else { event }
     });
-    // NSEventMaskKeyDown.
-    unsafe { msg_send![class!(NSEvent), addLocalMonitorForEventsMatchingMask: 1_u64 << 10, handler: &*block] }
+    unsafe { msg_send![class!(NSEvent), addLocalMonitorForEventsMatchingMask: KEY_MASK, handler: &*block] }
+}
+
+/// Clicks and scrolling in the Mini App window or its sheets, passed on
+/// unchanged after counting as activity.
+unsafe fn pointer_monitor(window: &AnyObject, input: Input) -> Option<Retained<AnyObject>> {
+    let target = window as *const AnyObject as usize;
+    let block = RcBlock::new(move |event: *mut AnyObject| -> *mut AnyObject {
+        if unsafe { event_window(event, target) }.is_some() {
+            input.report();
+        }
+        event
+    });
+    unsafe { msg_send![class!(NSEvent), addLocalMonitorForEventsMatchingMask: POINTER_MASK, handler: &*block] }
+}
+
+/// The window an event belongs to, if it is the Mini App window (`false`)
+/// or a popup or confirmation sheet on it (`true`).
+unsafe fn event_window(event: *mut AnyObject, window: usize) -> Option<(*mut AnyObject, bool)> {
+    unsafe {
+        let event = event.as_ref()?;
+        let source: *mut AnyObject = msg_send![event, window];
+        let source_ref = source.as_ref()?;
+        let main = source as usize == window;
+        let sheet = !main && {
+            let parent: *mut AnyObject = msg_send![source_ref, sheetParent];
+            parent as usize == window
+        };
+        (main || sheet).then_some((source, sheet))
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -610,20 +675,11 @@ fn shortcut_for(key: &str, flags: usize) -> Shortcut {
     }
 }
 
-unsafe fn shortcut(event: *mut AnyObject, window: usize) -> bool {
+/// A key down in `source`, the Mini App window or (`sheet`) a sheet on it.
+unsafe fn shortcut(event: *mut AnyObject, source: *mut AnyObject, sheet: bool) -> bool {
     unsafe {
         let Some(event) = event.as_ref() else { return false };
-        let source: *mut AnyObject = msg_send![event, window];
         let Some(source) = source.as_ref() else { return false };
-        let main = source as *const AnyObject as usize == window;
-        // A popup or confirmation sheet on the Mini App window.
-        let sheet = !main && {
-            let parent: *mut AnyObject = msg_send![source, sheetParent];
-            parent as usize == window
-        };
-        if !main && !sheet {
-            return false;
-        }
         let flags: usize = msg_send![event, modifierFlags];
         let keys: *mut AnyObject = msg_send![event, charactersIgnoringModifiers];
         let Some(key) = text(keys) else { return false };
@@ -739,6 +795,41 @@ mod tests {
         // A quote in the host can't break out of the comparison.
         let odd = Origin { host: "x".into(), port: 443, serialized: "https://x\"); alert(1); (\"".into() };
         assert!(bridge_source(&odd).starts_with(r#"if (window.location.origin === "https://x\"); alert(1); (\"") "#));
+    }
+
+    #[test]
+    fn only_appkit_input_is_watched_and_reports_are_throttled() {
+        // Keys, mouse downs and scrolling only: no moves, drags or key ups.
+        assert_eq!(KEY_MASK, 1 << 10);
+        for kind in [1, 3, 22, 25] {
+            assert_ne!(POINTER_MASK & 1 << kind, 0, "{kind}");
+        }
+        for kind in [2, 4, 5, 6, 10, 11, 12] {
+            assert_eq!(POINTER_MASK & 1 << kind, 0, "{kind}");
+        }
+        let start = Instant::now();
+        assert!(activity_due(None, start));
+        assert!(!activity_due(Some(start), start));
+        assert!(!activity_due(Some(start), start + Duration::from_millis(999)));
+        assert!(activity_due(Some(start), start + ACTIVITY_EVERY));
+        // A clock that appears to run backwards never floods reports.
+        assert!(!activity_due(Some(start + ACTIVITY_EVERY), start));
+    }
+
+    #[test]
+    fn input_reports_reach_the_channel_at_most_once_a_second() {
+        let (tx, rx) = async_channel::unbounded();
+        let input = Input { tx, last: Rc::new(Cell::new(None)) };
+        let other = input.clone();
+        input.report();
+        other.report();
+        input.report();
+        assert!(matches!(rx.try_recv(), Ok(Event::Activity)));
+        assert!(rx.try_recv().is_err());
+        // Shared between the key and pointer monitors.
+        other.last.set(Some(Instant::now() - ACTIVITY_EVERY));
+        input.report();
+        assert!(matches!(rx.try_recv(), Ok(Event::Activity)));
     }
 
     #[test]

@@ -291,6 +291,15 @@ impl Hotline {
 
     /// Show a message of the open chat in the viewer (replacing what it shows).
     fn show_in_media_viewer(&mut self, message_id: i64, cx: &mut Context<Self>) {
+        // Showing a photo asks for it, past the automatic download rules
+        // (and past a spoiler, even one already on disk).
+        let held = match self.store.find_message(message_id).map(|m| &m.content) {
+            Some(Content::Photo { picture: Some(picture), .. }) => Some(picture.file),
+            _ => None,
+        };
+        if let Some(file) = held.filter(|file| self.store.file_path(*file).is_none()) {
+            self.store.download_asked(file, 32);
+        }
         let Some(message) = self.store.find_message(message_id) else { return };
         let chat_id = message.chat_id;
         let video = match &message.content {

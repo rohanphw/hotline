@@ -2859,6 +2859,9 @@ impl Hotline {
             input.set_draft(draft, cx);
             input.set_placeholder(placeholder, cx);
         });
+        // The thread's draft starts with preview defaults of its own.
+        self.compose_links_reset();
+        self.compose_links_refresh(cx);
         if let Some(open) = &self.store.open {
             let this = cx.weak_entity();
             open.list.set_scroll_handler(move |event, _window, cx| {
