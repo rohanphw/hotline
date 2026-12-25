@@ -14,6 +14,8 @@ use serde_json::{Value, json};
 
 use crate::td::Td;
 
+pub mod downloads;
+
 // ---------------------------------------------------------------------------
 // JSON helpers
 // ---------------------------------------------------------------------------
@@ -427,9 +429,15 @@ impl RichText {
     pub fn to_markdown(&self) -> RichText {
         // (byte offset, is_close, order, marker)
         let mut inserts: Vec<(usize, bool, usize, String)> = Vec::new();
+        // Styles markdown cannot spell stay entities of the composer.
+        let mut carried: Vec<(Range<usize>, Entity)> = Vec::new();
         for (order, (range, entity)) in self.entities.iter().enumerate() {
             let slice = &self.text[range.clone()];
             let (open, close) = match entity {
+                Entity::Underline | Entity::Quote => {
+                    carried.push((range.clone(), entity.clone()));
+                    continue;
+                }
                 Entity::Bold => ("**".to_string(), "**".to_string()),
                 Entity::Italic => ("__".to_string(), "__".to_string()),
                 Entity::Strike => ("~~".to_string(), "~~".to_string()),
@@ -461,6 +469,15 @@ impl RichText {
                 (false, false) => b.2.cmp(&a.2),
             })
         });
+        // A marker opening at a carried style's start goes inside it, one
+        // closing at its end too, so nested styles stay nested.
+        let shift = |at: usize, inserts: &[(usize, bool, usize, String)]| -> usize {
+            at + inserts.iter().filter(|(offset, close, _, _)| *offset < at || (*offset == at && *close)).map(|(_, _, _, m)| m.len()).sum::<usize>()
+        };
+        let entities = carried
+            .into_iter()
+            .map(|(range, entity)| (shift(range.start, &inserts)..shift(range.end, &inserts), entity))
+            .collect();
         let mut out = self.text.to_string();
         let mut custom_emoji = self.custom_emoji.clone();
         for (offset, _, _, marker) in inserts {
@@ -475,7 +492,7 @@ impl RichText {
                 }
             });
         }
-        RichText { custom_emoji, ..RichText::plain(out) }
+        RichText { custom_emoji, entities, ..RichText::plain(out) }
     }
 
     pub fn parse(v: &Value) -> RichText {
@@ -595,6 +612,16 @@ fn host_of(url: &str) -> &str {
     host.strip_prefix("www.").unwrap_or(host)
 }
 
+/// The `linkPreviewOptions` a text message was sent with; Null otherwise.
+fn link_options(content: &Value) -> Value {
+    let options = &content["link_preview_options"];
+    if st(&content["@type"]) == "messageText" && st(&options["@type"]) == "linkPreviewOptions" {
+        options.clone()
+    } else {
+        Value::Null
+    }
+}
+
 /// The card Telegram builds for a link in a message: site, title,
 /// description and, when the page has one, its preview image.
 #[derive(Clone, Debug)]
@@ -649,7 +676,7 @@ pub enum Content {
         waveform: Arc<[u8]>,
         listened: bool,
     },
-    Location,
+    Location(crate::location::Place),
     Contact { name: SharedString, phone: SharedString },
     Poll {
         question: SharedString,
@@ -732,6 +759,9 @@ pub struct Message {
     pub channel_post: bool,
     pub content: Content,
     pub preview: Option<Arc<LinkPreview>>,
+    /// A text message's `linkPreviewOptions` as sent, or Null for
+    /// Telegram's defaults; an edit keeps them.
+    pub link_options: Value,
     pub reply: Option<Reply>,
     pub forwarded_from: SharedString,
     pub forward_origin: Origin,
@@ -1130,6 +1160,10 @@ pub struct Store {
     /// written, for playing videos as they arrive.
     partial: HashMap<i32, Partial>,
     requested_files: RefCell<HashSet<i32>>,
+    /// Downloads listed in Settings, and which message media rules hold back.
+    pub downloads: downloads::Downloads,
+    /// The automatic download rules, copied from the preferences.
+    pub auto_download: downloads::AutoDownload,
     lists: HashMap<ListKey, Vec<i64>>,
     dirty_lists: HashSet<ListKey>,
     /// Unix expiry per `Scope` (private, group, channel). `0` is unmuted.
@@ -1192,6 +1226,8 @@ impl Store {
             download_progress: HashMap::new(),
             partial: HashMap::new(),
             requested_files: RefCell::new(HashSet::new()),
+            downloads: Default::default(),
+            auto_download: Default::default(),
             lists: HashMap::new(),
             dirty_lists: HashSet::new(),
             scope_mute_for: [0; 3],
@@ -1237,9 +1273,14 @@ impl Store {
             return None;
         }
         if let Some(path) = self.files.get(&file_id) {
-            return Some(path.clone());
+            // A spoiler stays hidden until clicked, even when already on disk.
+            return (!self.downloads.hides(file_id)).then(|| path.clone());
         }
-        self.download(file_id, 8);
+        // A photo the download rules (or a spoiler) hold until it is clicked,
+        // or a video or file: those never start just by being shown.
+        if !self.downloads.holds(file_id, &self.auto_download) {
+            self.download(file_id, 8);
+        }
         None
     }
 
@@ -1429,7 +1470,8 @@ impl Store {
     /// Stop a download nothing needs any more (what has arrived is kept, and
     /// asking for the file again carries on from there).
     pub fn cancel_download(&mut self, file_id: i32) {
-        if file_id == 0 || self.files.contains_key(&file_id) {
+        // A download the user asked for is still needed.
+        if file_id == 0 || self.files.contains_key(&file_id) || self.downloads.wanted(file_id) {
             return;
         }
         if self.requested_files.get_mut().remove(&file_id) {
@@ -2067,7 +2109,7 @@ impl Store {
                     .unwrap_or_default();
             }
             "updateFile" => {
-                changes.repaint = self.note_file(&update["file"]);
+                changes.repaint = self.note_file(&update["file"]) | self.downloads.note_file(&update["file"]);
             }
             "updateNewMessage" => {
                 if !scheduled(&update["message"]) {
@@ -2102,13 +2144,22 @@ impl Store {
             }
             "updateMessageContent" => {
                 // Also how a link's preview arrives: shortly after sending.
-                let content = self.parse_content(&update["new_content"]);
+                let secret = self.chats.get(&int(&update["chat_id"])).is_some_and(|c| matches!(c.kind, ChatKind::Secret { .. }));
+                let content = crate::ui::view_once::incoming(&Value::Null, &update["new_content"], secret)
+                    .unwrap_or_else(|| self.parse_content(&update["new_content"]));
                 let preview = self.parse_preview(&update["new_content"]);
+                let options = link_options(&update["new_content"]);
                 let caption_above = boolean(&update["new_content"]["show_caption_above_media"]);
                 let thumb = self.sidebar_media(&update["new_content"], &content);
+                self.auto_download_edit(int(&update["chat_id"]), int(&update["message_id"]), &content, &update["new_content"]);
                 self.with_open_message(update, |message| {
+                    // View-once media stays a placeholder until it expires.
+                    if crate::ui::view_once::keeps_placeholder(&message.content, &content) {
+                        return;
+                    }
                     message.content = content;
                     message.preview = preview;
+                    message.link_options = options;
                     message.caption_above = caption_above;
                     message.thumb = thumb;
                 });
@@ -2839,7 +2890,11 @@ impl Store {
             _ => Origin::Unknown,
         };
         let raw_content = &v["content"];
-        let parsed = self.parse_content(raw_content);
+        // Self-destructing media is never opened or saved here (`view_once`).
+        let secret_chat = self.chats.get(&int(&v["chat_id"])).is_some_and(|c| matches!(c.kind, ChatKind::Secret { .. }));
+        let placeholder = crate::ui::view_once::incoming(v, raw_content, secret_chat);
+        let view_once = placeholder.is_some();
+        let parsed = placeholder.unwrap_or_else(|| self.parse_content(raw_content));
         let thumb = self.sidebar_media(raw_content, &parsed);
         let content = raw_content;
         let effect_id = int(&v["effect_id"]);
@@ -2868,6 +2923,7 @@ impl Store {
             channel_post: boolean(&v["is_channel_post"]),
             content: parsed,
             preview: self.parse_preview(raw_content),
+            link_options: link_options(raw_content),
             reply,
             forwarded_from,
             forward_origin,
@@ -2895,7 +2951,7 @@ impl Store {
             topic: if st(&v["topic_id"]["@type"]) == "messageTopicForum" { int(&v["topic_id"]["forum_topic_id"]) as i32 } else { 0 },
             pin_target: if st(&content["@type"]) == "messagePinMessage" { int(&content["message_id"]) } else { 0 },
             // Absent only in backends that never protect content.
-            can_be_saved: v["can_be_saved"].as_bool().unwrap_or(true),
+            can_be_saved: !view_once && v["can_be_saved"].as_bool().unwrap_or(true),
             effect_id,
             big_emoji,
             caption_above: boolean(&content["show_caption_above_media"]),
@@ -2909,6 +2965,7 @@ impl Store {
         if let Some(line) = actor_service_line(content, &self.short_name(actor), secret) {
             message.content = Content::Service(line.into());
         }
+        self.auto_download_for(&message, v);
         message
     }
 
@@ -3118,7 +3175,7 @@ impl Store {
                     listened: boolean(&c["is_listened"]),
                 }
             }
-            "messageLocation" | "messageVenue" => Content::Location,
+            "messageLocation" | "messageLiveLocation" | "messageVenue" => Content::Location(crate::location::Place::parse(c, crate::util::now())),
             // Title, description and price; the product photo when there is one.
             "messageInvoice" => {
                 let text = crate::ui::payments::invoice_text(c);
@@ -3222,6 +3279,8 @@ impl Store {
             }
             "messageExpiredPhoto" => Content::Service("Photo expired".into()),
             "messageExpiredVideo" => Content::Service("Video expired".into()),
+            "messageExpiredVideoNote" => Content::Service("Video message expired".into()),
+            "messageExpiredVoiceNote" => Content::Service("Voice message expired".into()),
             "messageChatSetTheme" => Content::Service("Chat theme changed".into()),
             "messageChatSetBackground" => Content::Service("Chat wallpaper changed".into()),
             "messageChatBoost" => Content::Service("Boosted the group".into()),
@@ -3587,7 +3646,7 @@ fn preview_line(content: &Content, telegram_service: bool) -> SharedString {
         Content::Document { name, caption, .. } => with_caption(name, caption, telegram_service),
         Content::Audio { title, caption, .. } => with_caption(title, caption, telegram_service),
         Content::Voice { caption, .. } => with_caption("Voice message", caption, telegram_service),
-        Content::Location => "Location".into(),
+        Content::Location(place) => place.kind_label().into(),
         Content::Contact { name, .. } => format!("Contact: {name}").into(),
         Content::Poll { question, .. } => format!("Poll: {question}").into(),
         Content::Call { video: true, .. } => "Video call".into(),
@@ -3635,6 +3694,21 @@ mod tests {
 
     fn entity(offset: usize, length: usize, kind: &str) -> Value {
         json!({"offset": offset, "length": length, "type": {"@type": kind}})
+    }
+
+    #[test]
+    fn edits_keep_underline_and_quotes_markdown_cannot_spell() {
+        let text = RichText::parse(&json!({"text": "say hi now", "entities": [
+            entity(0, 10, "textEntityTypeBlockQuote"),
+            entity(0, 3, "textEntityTypeBold"),
+            entity(4, 2, "textEntityTypeBold"),
+            entity(7, 3, "textEntityTypeUnderline"),
+        ]}));
+        let source = text.to_markdown();
+        assert_eq!(source.text.as_ref(), "**say** **hi** now");
+        // The quote still holds the bold opening at its start.
+        assert_eq!(source.entities, vec![(0..18, Entity::Quote), (15..18, Entity::Underline)]);
+        assert_eq!(&source.text[15..18], "now");
     }
 
     #[test]
@@ -4737,6 +4811,30 @@ mod tests {
         moved["show_caption_above_media"] = json!(false);
         apply(&mut store, json!({"@type": "updateMessageContent", "chat_id": 5, "message_id": 10, "new_content": moved}));
         assert!(!store.chats[&5].last.as_ref().unwrap().caption_above);
+    }
+
+    #[test]
+    fn link_preview_options_are_kept_for_edits() {
+        let mut store = store();
+        let off = json!({"@type": "linkPreviewOptions", "is_disabled": true});
+        let text = json!({"@type": "messageText", "text": {"text": "see x.io"}, "link_preview_options": off});
+        let message = store.parse_message(&json!({"id": 7, "chat_id": 5, "is_outgoing": true, "content": text}));
+        assert_eq!(message.link_options, off);
+        let plain = store.parse_message(&json!({"id": 8, "chat_id": 5, "content": {"@type": "messageText", "text": {"text": "x.io"}}}));
+        assert!(plain.link_options.is_null());
+        // Captions carry no preview.
+        let photo = json!({"@type": "messagePhoto", "photo": {"sizes": []}, "caption": {"text": "x.io"}, "link_preview_options": off});
+        assert!(store.parse_message(&json!({"id": 9, "chat_id": 5, "content": photo})).link_options.is_null());
+
+        // An edit made elsewhere brings its own options.
+        store.apply_new_chat(&json!({"id": 5, "type": {"@type": "chatTypePrivate", "user_id": 5},
+            "last_message": {"chat_id": 5, "id": 10, "is_outgoing": true, "content": text}}));
+        assert_eq!(store.chats[&5].last.as_ref().unwrap().link_options, off);
+        let above = json!({"@type": "linkPreviewOptions", "is_disabled": false, "url": "", "show_above_text": true});
+        let mut edited = text;
+        edited["link_preview_options"] = above.clone();
+        apply(&mut store, json!({"@type": "updateMessageContent", "chat_id": 5, "message_id": 10, "new_content": edited}));
+        assert_eq!(store.chats[&5].last.as_ref().unwrap().link_options, above);
     }
 
     #[test]

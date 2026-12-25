@@ -432,7 +432,7 @@ fn message_preview(v: &Value, saved_from_telegram: bool) -> String {
         "messageVideoNote" => "Video message".to_string(),
         "messageSticker" => "Sticker".to_string(),
         "messagePoll" => "Poll".to_string(),
-        "messageLocation" => "Location".to_string(),
+        "messageLocation" | "messageLiveLocation" | "messageVenue" => crate::location::label(content).to_string(),
         _ if kind.is_empty() => String::new(),
         _ => "Message".to_string(),
     };
@@ -496,6 +496,21 @@ mod tests {
 
     fn topic(id: i64, source: Source, pinned: bool, order: i64) -> Topic {
         Topic { id, source, pinned, order, preview: String::new() }
+    }
+
+    #[test]
+    fn saved_previews_label_live_locations_and_venues() {
+        let message = |content: Value| json!({"@type": "message", "content": content});
+        // An ended live location is still labelled live.
+        let live = message(json!({"@type": "messageLiveLocation",
+                                  "location": {"@type": "liveLocation", "location": {"@type": "location", "latitude": 1.0, "longitude": 2.0},
+                                               "live_period": 900, "heading": 0, "proximity_alert_radius": 0},
+                                  "expires_in": 0}));
+        assert_eq!(message_preview(&live, false), "Live Location");
+        assert_eq!(message_preview(&message(json!({"@type": "messageLocation", "location": {"@type": "location"}})), false), "Location");
+        let flat = message(json!({"@type": "messageLocation", "location": {}, "live_period": 900, "expires_in": 0}));
+        assert_eq!(message_preview(&flat, false), "Location", "messageLocation is still only");
+        assert_eq!(message_preview(&message(json!({"@type": "messageVenue", "venue": {}})), false), "Location");
     }
 
     #[test]

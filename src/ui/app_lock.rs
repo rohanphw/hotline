@@ -41,6 +41,13 @@ pub(super) fn current_policy() -> Option<Policy> {
     *POLICY.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Whether the window's session is locked right now, as the account on screen
+/// last published it. Readable from a background account without borrowing
+/// the shell or the visible account.
+pub(super) fn session_locked() -> bool {
+    current_policy().is_some_and(|policy| policy.locked)
+}
+
 pub(super) fn publish_policy(state: &State) {
     let policy = Policy { enabled: state.enabled, minutes: state.minutes, locked: state.enabled && state.locked };
     *POLICY.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(policy);
@@ -201,6 +208,8 @@ impl Hotline {
         self.close_mini_app(cx);
         // Bot dialogs may hold a typed password or a pending share.
         self.close_bot_request(cx);
+        // A shown position or phone number; live locations pause until unlock.
+        self.close_sharing(cx);
         // Recent calls list who was called; in-flight replies are dropped.
         self.close_call_history();
         // An unsaved background choice is dropped too.

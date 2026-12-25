@@ -337,7 +337,15 @@ fn install(dmg: &Path, bundle: &Path, version: &str) -> Result<(), String> {
     if !is_newer(version, &current_version()) {
         return Err("The update isn't newer than this version, so it was not installed".into());
     }
-    swap(&staged, bundle)
+    swap(&staged, bundle)?;
+    // The swap exchanges two directories under one path without Launch
+    // Services seeing it, so its record can keep the previous icon. A failure
+    // only risks the old icon; the relaunched app registers again too.
+    if let Err(status) = crate::launch_services::register(bundle) {
+        // The path names the user's folders, so only the status is logged.
+        log::warn!("Launch Services did not refresh the updated app ({status}); its old icon may linger.");
+    }
+    Ok(())
 }
 
 /// Check the copy that is about to be installed, not the disk image it came
@@ -440,6 +448,71 @@ mod tests {
         super::with_mounted_app(&dmg, |app| super::verify(app, &release.version))?;
         eprintln!("Verified {} ({} bytes)", release.url, release.size);
         Ok(())
+    }
+
+    /// The PNG `iconutil` stored for one icon size, by its four-letter type.
+    fn icns_png<'a>(icns: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+        if icns.get(..4)? != b"icns" {
+            return None;
+        }
+        let mut at = 8;
+        while at + 8 <= icns.len() {
+            let len = u32::from_be_bytes(icns[at + 4..at + 8].try_into().ok()?) as usize;
+            if len < 8 || at + len > icns.len() {
+                return None;
+            }
+            if &icns[at..at + 4] == kind {
+                return Some(&icns[at + 8..at + len]);
+            }
+            at += len;
+        }
+        None
+    }
+
+    /// Notification Center draws the bundle's icon file, never the runtime
+    /// Dock image, so a stale icon resource would show old art on banners
+    /// while the Dock of a `cargo run` build looked right. The bundle, its
+    /// Info.plist and the DMG volume icon all name `HotlineGhost.icns`.
+    #[test]
+    fn bundled_icon_is_the_winking_ghost() {
+        let script = include_str!("../scripts/bundle.sh");
+        assert!(script.contains(r#"cp assets/Hotline.icns "$app/Contents/Resources/HotlineGhost.icns""#));
+        assert!(script.contains("<key>CFBundleIconFile</key><string>HotlineGhost</string>"));
+        assert!(script.contains("<key>CFBundleIdentifier</key><string>app.hotline.mac</string>"));
+        assert!(script.contains(r#"rm -rf "$app""#), "a rebuilt bundle must not keep old resources");
+        assert!(!script.contains("Resources/Hotline.icns"));
+        let package = include_str!("../scripts/package.sh");
+        assert!(package.contains(r#"-D icon="$app/Contents/Resources/HotlineGhost.icns""#));
+        assert!(!package.contains("Resources/Hotline.icns"));
+
+        let icns = include_bytes!("../assets/Hotline.icns");
+        let png = [b"ic10", b"ic14", b"ic09"]
+            .into_iter()
+            .find_map(|kind| icns_png(icns, kind))
+            .expect("Hotline.icns has a large PNG rendition");
+        let packaged = image::load_from_memory(png).expect("readable icns PNG").to_rgba8();
+        let source = image::load_from_memory(include_bytes!("../assets/icon.png")).expect("readable icon.png").to_rgba8();
+        let source = if source.dimensions() == packaged.dimensions() {
+            source
+        } else {
+            image::imageops::resize(&source, packaged.width(), packaged.height(), image::imageops::FilterType::Lanczos3)
+        };
+        let premultiplied = |p: &image::Rgba<u8>| {
+            let alpha = p[3] as f64 / 255.0;
+            [p[0] as f64 * alpha, p[1] as f64 * alpha, p[2] as f64 * alpha, p[3] as f64]
+        };
+        let (mut diff, mut tinted) = (0.0, 0usize);
+        for (packed, wanted) in packaged.pixels().zip(source.pixels()) {
+            let (a, b) = (premultiplied(packed), premultiplied(wanted));
+            diff += a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f64>();
+            // The ghost is black and white; the retired art was blue.
+            if packed[3] > 128 && (packed[2] as i32 - packed[0] as i32).abs() > 40 {
+                tinted += 1;
+            }
+        }
+        let mean = diff / (packaged.width() as f64 * packaged.height() as f64 * 4.0);
+        assert!(mean < 2.0, "Hotline.icns differs from icon.png (mean {mean:.2}); rerun scripts/make_art.py");
+        assert_eq!(tinted, 0, "Hotline.icns has coloured pixels; the app icon is black and white");
     }
 
     #[test]

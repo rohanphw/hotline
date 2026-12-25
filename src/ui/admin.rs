@@ -381,7 +381,7 @@ fn snippet(message: &Value) -> String {
         "messageVideoNote" => "Video message",
         "messageSticker" => "Sticker",
         "messagePoll" => "Poll",
-        "messageLocation" | "messageVenue" => "Location",
+        "messageLocation" | "messageLiveLocation" | "messageVenue" => crate::location::label(content),
         "messageContact" => "Contact",
         _ => "Message",
     }
@@ -1772,6 +1772,19 @@ mod tests {
             Sender::Chat(30) => "News".into(),
             _ => String::new(),
         }
+    }
+
+    #[test]
+    fn logged_live_locations_are_labelled_live() {
+        let live = json!({"content": {"@type": "messageLiveLocation",
+                                      "location": {"@type": "liveLocation", "location": {"@type": "location", "latitude": 1.0, "longitude": 2.0},
+                                                   "live_period": 900, "heading": 0, "proximity_alert_radius": 0},
+                                      "expires_in": 600}});
+        assert_eq!(snippet(&live), "Live Location");
+        assert_eq!(snippet(&json!({"content": {"@type": "messageLocation", "location": {"@type": "location"}}})), "Location");
+        let flat = json!({"content": {"@type": "messageLocation", "location": {}, "live_period": 900, "expires_in": 600}});
+        assert_eq!(snippet(&flat), "Location", "messageLocation is still only");
+        assert_eq!(snippet(&json!({"content": {"@type": "messageVenue", "venue": {}}})), "Location");
     }
 
     #[test]

@@ -13,7 +13,8 @@ version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "target/$profile/hotline" "$app/Contents/MacOS/Hotline"
-cp assets/Hotline.icns "$app/Contents/Resources/Hotline.icns"
+# A resource name the retired art never used, so no cached icon path matches it.
+cp assets/Hotline.icns "$app/Contents/Resources/HotlineGhost.icns"
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -24,7 +25,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>Hotline</string>
   <key>CFBundleIdentifier</key><string>app.hotline.mac</string>
   <key>CFBundleExecutable</key><string>Hotline</string>
-  <key>CFBundleIconFile</key><string>Hotline</string>
+  <key>CFBundleIconFile</key><string>HotlineGhost</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${version}</string>
   <key>CFBundleVersion</key><string>${version}</string>
@@ -34,6 +35,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Hotline uses the microphone for calls and to record voice and video messages.</string>
   <key>NSCameraUsageDescription</key><string>Hotline uses the camera for video calls and to record video messages.</string>
+  <key>NSLocationUsageDescription</key><string>Hotline uses your location only when you choose to send it or share it live in a chat.</string>
+  <key>NSLocationWhenInUseUsageDescription</key><string>Hotline uses your location only when you choose to send it or share it live in a chat.</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>

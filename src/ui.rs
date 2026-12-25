@@ -13,6 +13,7 @@ mod bot_requests;
 mod call;
 mod call_history;
 mod chat;
+mod compose_links;
 mod group_call;
 mod convo;
 mod create;
@@ -44,6 +45,7 @@ mod keyboard;
 mod saved;
 mod schedule;
 mod secret;
+mod sharing;
 mod region;
 mod chat_alerts;
 pub(crate) mod payments;
@@ -55,6 +57,7 @@ mod stickers;
 mod stories;
 mod topics;
 mod updater;
+pub(crate) mod view_once;
 mod widgets;
 
 #[cfg(test)]
@@ -100,6 +103,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-l", LockApp, None),
         KeyBinding::new("cmd-l", FocusChats, None),
         KeyBinding::new("cmd-j", FocusComposer, None),
+        KeyBinding::new("cmd-up", keyboard::ReplyPrevious, None),
+        KeyBinding::new("cmd-down", keyboard::ReplyNext, None),
         // macOS delivers shifted punctuation as the resulting character.
         KeyBinding::new("cmd-}", NextFolder, None),
         KeyBinding::new("cmd-{", PreviousFolder, None),
@@ -483,6 +488,36 @@ mod tests {
         }
         assert_eq!(fired, 2);
     }
+
+    #[test]
+    fn outgoing_markdown_keeps_pasted_styles_in_utf16() {
+        use crate::store::Entity;
+        // Styles as pasted or picked, beside markdown TDLib still has to parse.
+        let raw = "  😀 **b** under link\nquoted ";
+        let at = |word: &str| raw.find(word).unwrap()..raw.find(word).unwrap() + word.len();
+        let styles = [
+            (at("under"), Entity::Underline),
+            (at("link"), Entity::Link("https://x.io".into())),
+            (at("quoted"), Entity::Quote),
+        ];
+        let parsed = parse_outgoing(crate::input::formatted_text(raw, &[], &styles, true));
+        assert_eq!(parsed["@type"], "formattedText");
+        let text = parsed["text"].as_str().unwrap();
+        assert!(!text.contains("**"), "markdown left unparsed: {text}");
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let span = |kind: &str| {
+            let entity = parsed["entities"].as_array().unwrap().iter().find(|e| e["type"]["@type"] == kind).unwrap_or_else(|| panic!("no {kind} in {parsed}"));
+            let start = entity["offset"].as_u64().unwrap() as usize;
+            (String::from_utf16_lossy(&units[start..start + entity["length"].as_u64().unwrap() as usize]), entity["type"].clone())
+        };
+        // "😀" is two UTF-16 units: every style still covers its own word.
+        assert_eq!(span("textEntityTypeBold").0, "b");
+        assert_eq!(span("textEntityTypeUnderline").0, "under");
+        assert_eq!(span("textEntityTypeBlockQuote").0, "quoted");
+        let (word, link) = span("textEntityTypeTextUrl");
+        assert_eq!(word, "link");
+        assert!(link["url"].as_str().unwrap().starts_with("https://x.io"));
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -564,6 +599,8 @@ pub struct Hotline {
     menu_request: u64,
     editing: Option<i64>,
     edit: EditState,
+    /// The composer's link preview choices and link editor.
+    compose_links: compose_links::ComposeLinks,
     at_bottom: bool,
     last_typing_sent: Option<Instant>,
     typing_timer: bool,
@@ -597,6 +634,8 @@ pub struct Hotline {
     message_tools: message_tools::State,
     /// Bot keys and buttons that ask for a location, people, a chat or a password.
     bot_requests: bot_requests::State,
+    /// Contacts and locations from the paperclip, and live locations.
+    sharing: sharing::State,
     /// Admin log, banning and restricting, and reporting a group or channel.
     admin: admin::State,
 
@@ -621,6 +660,8 @@ pub struct Hotline {
     viewer: Option<SharedString>,
     drop_hover: bool,
     attachments: Option<attachments::Preview>,
+    /// View-once choices for attachments (recordings keep their own).
+    view_once: view_once::State,
     caption: Entity<TextInput>,
     schedule: schedule::State,
     alerts: chat_alerts::State,
@@ -659,9 +700,15 @@ impl Hotline {
         let first_name = input(cx, "First name");
         let last_name = input(cx, "Last name (optional)");
         let search = input(cx, "Search");
-        let composer = cx.new(|cx| TextInput::new(cx, "Message").multiline(10).markdown().files());
+        let composer = cx.new(|cx| TextInput::new(cx, "Message").multiline(10).markdown().rich().files());
+        let links = cx.weak_entity();
+        composer.update(cx, |input, _| {
+            input.on_link_request(move |request, window, cx| {
+                links.update(cx, |this, cx| this.open_link_editor(request, window, cx)).ok();
+            })
+        });
 
-        let caption = cx.new(|cx| TextInput::new(cx, "Add a caption").multiline(3).files());
+        let caption = cx.new(|cx| TextInput::new(cx, "Add a caption").multiline(3).rich().files());
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe_in(&caption, window, |this, _, event, window, cx| match event {
             InputEvent::Submit => {
@@ -783,6 +830,7 @@ impl Hotline {
         let saved = saved::State::new(window, cx);
         let message_tools = message_tools::State::new(cx);
         let bot_requests = bot_requests::State::new(window, cx);
+        let sharing = sharing::State::new(window, cx);
         let admin = admin::State::new(window, cx);
         subscriptions.push(cx.subscribe_in(&message_tools.note, window, |this, _, event, _, cx| match event {
             InputEvent::Submit => this.confirm_message_tool(cx),
@@ -809,7 +857,11 @@ impl Hotline {
         }
 
         Hotline {
-            store: Store::new(td),
+            store: {
+                let mut store = Store::new(td);
+                store.auto_download = prefs.auto_download;
+                store
+            },
             app_lock: app_lock::State::new(demo),
             config: Config::load(),
             demo,
@@ -854,6 +906,7 @@ impl Hotline {
             menu_request: 0,
             editing: None,
             edit: EditState::default(),
+            compose_links: Default::default(),
             at_bottom: true,
             last_typing_sent: None,
             typing_timer: false,
@@ -878,6 +931,7 @@ impl Hotline {
             chat_selection: chat_selection::State::default(),
             message_tools,
             bot_requests,
+            sharing,
             admin,
             prefs,
             settings,
@@ -894,6 +948,7 @@ impl Hotline {
             viewer: None,
             drop_hover: false,
             attachments: None,
+            view_once: view_once::State::default(),
             caption,
             schedule: schedule::State::default(),
             alerts: chat_alerts::State::default(),
@@ -943,6 +998,7 @@ impl Hotline {
             self.convo_update(update, cx);
             self.topics_update(update, cx);
             self.polls_update(update);
+            self.sharing_update(update, cx);
             self.saved_update(update, cx);
             self.recorder_update(update, cx);
             self.secret_update(update, cx);
@@ -1075,6 +1131,8 @@ impl Hotline {
             self.stories_reset(cx);
             self.topics.reset();
             self.polls.reset();
+            // Live locations end with the session that shared them.
+            self.sharing_reset(cx);
             self.saved.reset(cx);
             self.emoji_status.reset();
             self.reset_mini_apps(cx);
@@ -1288,11 +1346,11 @@ impl Hotline {
         }
         if let Some(back) = self.swipe.feed(f32::from(delta.x), f32::from(delta.y), started, Instant::now()) {
             let over_sidebar = event.position.x < theme::px(theme::GAP * 3. + theme::RAIL_WIDTH + theme::SIDEBAR_WIDTH);
-            self.swiped(back, over_sidebar, window, cx);
+            self.swiped(back, over_sidebar, event.position, window, cx);
         }
     }
 
-    fn swiped(&mut self, back: bool, over_sidebar: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn swiped(&mut self, back: bool, over_sidebar: bool, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         if self.store.auth != Auth::Ready {
             return;
         }
@@ -1315,7 +1373,7 @@ impl Hotline {
             if back {
                 self.dismiss(window, cx);
             }
-        } else if self.payments_open() || self.chat_alerts_open() || self.call_history_open() || self.colour_picker_open() || self.attachments.is_some() || self.create.open || self.convo_overlay_open() || self.topics_overlay_open() || self.polls_open() || self.message_tools_open() || self.bot_request_open() || self.admin_open() || self.schedule_open() || self.saved_open() {
+        } else if self.payments_open() || self.chat_alerts_open() || self.call_history_open() || self.colour_picker_open() || self.attachments.is_some() || self.create.open || self.convo_overlay_open() || self.topics_overlay_open() || self.polls_open() || self.message_tools_open() || self.bot_request_open() || self.sharing_open() || self.admin_open() || self.schedule_open() || self.saved_open() {
             // A dialog is in front: the swipe is not for what is behind it.
         } else if self.settings.open {
             if back {
@@ -1325,6 +1383,8 @@ impl Hotline {
             // A swipe must never discard a recording.
         } else if over_sidebar {
             self.step_folder(back, window, cx);
+        } else if !back && self.swipe_reply(at, window, cx) {
+            // Swiped left over a message: replying to it.
         } else if back && self.manage.open.is_some() {
             // A side panel is showing: back means one step back in it.
             self.close_manage(cx);
@@ -1629,6 +1689,10 @@ impl Hotline {
             input.set_draft(draft, cx);
             input.set_placeholder(placeholder, cx);
         });
+        // The restored draft starts with Telegram's preview defaults, never
+        // the choices last made in this chat or another.
+        self.compose_links_reset();
+        self.compose_links_refresh(cx);
 
         // Notify on scroll so we can page in history and toggle the jump button.
         if let Some(open) = &self.store.open {
@@ -1713,6 +1777,7 @@ impl Hotline {
         self.bulk = None;
         self.editing = None;
         self.composer.update(cx, |input, cx| input.clear(cx));
+        self.compose_links_reset();
         cx.notify();
     }
 
@@ -1727,11 +1792,10 @@ impl Hotline {
             return;
         }
         let chat_id = open.chat_id;
-        let input = self.composer.read(cx);
-        let text = emoji_text(input.text(), input.custom_emoji());
+        let text = self.composer.read(cx).formatted();
         let draft = crate::store::RichText::parse(&text);
         if let Some(chat) = self.store.chats.get_mut(&chat_id) {
-            if chat.draft.text == draft.text && chat.draft.custom_emoji == draft.custom_emoji {
+            if crate::input::same_styles(&chat.draft, &draft) {
                 return;
             }
             chat.draft = draft;
@@ -1800,6 +1864,7 @@ impl Hotline {
 
     fn composer_changed(&mut self, cx: &mut Context<Self>) {
         self.inline_bot_refresh(cx);
+        self.compose_links_refresh(cx);
         // The command list follows the input, including when the slash is erased.
         let Some(open) = &self.store.open else { return };
         if let Some(crate::store::ChatKind::Private { user_id }) = self.store.chats.get(&open.chat_id).map(|c| c.kind)
@@ -1845,12 +1910,16 @@ impl Hotline {
         if input.text().trim().is_empty() {
             return;
         }
-        let formatted = format_with_emoji(input.text(), input.custom_emoji());
-        let content = json!({
+        let formatted = parse_outgoing(input.formatted());
+        let mut content = json!({
             "@type": "inputMessageText",
             "text": self.convo_outgoing_text(formatted),
             "clear_draft": true,
         });
+        // The preview as arranged in the bar; a secret chat may still turn it off.
+        if let Some(options) = self.compose_links_options() {
+            content["link_preview_options"] = options;
+        }
 
         let mut request = json!({
             "@type": "sendMessage", "chat_id": chat_id, "input_message_content": content,
@@ -1870,6 +1939,7 @@ impl Hotline {
         }
         self.last_typing_sent = None;
         self.composer.update(cx, |input, cx| input.clear(cx));
+        self.compose_links_reset();
         cx.notify();
     }
 
@@ -1877,15 +1947,12 @@ impl Hotline {
     /// Telegram accepts it: a refused one can be fixed and sent again.
     fn submit_edit(&mut self, message_id: i64, cx: &mut Context<Self>) {
         let Some((chat_id, epoch)) = self.store.open.as_ref().map(|o| (o.chat_id, o.epoch)) else { return };
-        let (raw, emoji) = {
-            let input = self.composer.read(cx);
-            (input.text().clone(), input.custom_emoji().to_vec())
-        };
+        let rich = self.composer.read(cx).rich_text();
+        // Seeded from the message, so a disabled or arranged preview stays
+        // as it was unless changed in the bar.
+        let preview = self.compose_links_options();
         let unchanged = match self.store.find_message(message_id) {
-            Some(message) => {
-                let source = message.markdown_source();
-                source.text == raw && source.custom_emoji == emoji
-            }
+            Some(message) => !self.compose_links_changed() && crate::input::same_styles(&message.markdown_source(), &rich),
             None => {
                 self.show_notice("That message is no longer available.", cx);
                 return;
@@ -1897,8 +1964,12 @@ impl Hotline {
             cx.notify();
             return;
         }
-        let text = self.convo_edited_text(format_with_emoji(&raw, &emoji));
-        let Some(request) = self.store.find_message(message_id).and_then(|m| m.edit_request(text)) else { return };
+        let formatted = crate::input::formatted_text(&rich.text, &rich.custom_emoji, &rich.entities, true);
+        let text = self.convo_edited_text(parse_outgoing(formatted));
+        let Some(mut request) = self.store.find_message(message_id).and_then(|m| m.edit_request(text)) else { return };
+        if let Some(options) = preview.filter(|_| request["@type"] == "editMessageText") {
+            request["input_message_content"]["link_preview_options"] = options;
+        }
         // One answer at a time: a second Enter must not send the edit twice.
         let Some(ticket) = self.edit.submit() else { return };
         let td = self.store.td.clone();
@@ -1914,8 +1985,7 @@ impl Hotline {
                     && this.store.window_is(chat_id, epoch);
                 match result {
                     // Typed on while it was sent: that is a further edit.
-                    Ok(_) if current && *this.composer.read(cx).text() == raw
-                        && this.composer.read(cx).custom_emoji() == emoji => {
+                    Ok(_) if current && this.composer.read(cx).rich_text() == rich => {
                         this.end_edit(cx);
                         cx.notify();
                     }
@@ -1939,6 +2009,7 @@ impl Hotline {
         self.reply_quote = unsent.reply_quote;
         self.composer.update(cx, |input, cx| input.set_draft(unsent.draft, cx));
         self.convo_restore_mentions(unsent.mentions);
+        self.compose_links_refresh(cx);
     }
 
     fn pick_files(&mut self, cx: &mut Context<Self>) {
@@ -2018,11 +2089,7 @@ impl Hotline {
         let unsent = self.editing.is_none().then(|| {
             // Telegram keeps the draft too, in case the edit is never left.
             self.save_draft(cx);
-            let input = self.composer.read(cx);
-            let draft = crate::store::RichText {
-                custom_emoji: input.custom_emoji().to_vec(),
-                ..crate::store::RichText::plain(input.text().clone())
-            };
+            let draft = self.composer.read(cx).rich_text();
             Unsent {
                 draft,
                 reply_to: self.reply_to.take(),
@@ -2034,6 +2101,7 @@ impl Hotline {
         self.selection = None;
         self.editing = Some(message_id);
         self.composer.update(cx, |input, cx| input.set_draft(text, cx));
+        self.compose_links_refresh(cx);
         self.focus_composer(window, cx);
         cx.notify();
     }
@@ -2091,10 +2159,26 @@ impl Hotline {
     fn copy_message(&mut self, message_id: i64, cx: &mut Context<Self>) {
         self.menu = None;
         if let Some(message) = self.store.find_message(message_id).filter(|m| self.message_props(m).copy) {
+            use crate::store::Content;
             let text = message.copy_text();
-            let range = self.selected_range(message_id);
-            if let Some(slice) = text.get(range.unwrap_or(0..text.len())) {
-                cx.write_to_clipboard(ClipboardItem::new_string(slice.to_string()));
+            let range = self.selected_range(message_id).unwrap_or(0..text.len());
+            // Formatting goes along, for pasting into a composer.
+            let rich = match &message.content {
+                Content::Text(rich) => Some(rich),
+                Content::Photo { caption, .. }
+                | Content::Video { caption, .. }
+                | Content::Document { caption, .. }
+                | Content::Audio { caption, .. }
+                | Content::Voice { caption, .. } => Some(caption),
+                _ => None,
+            };
+            match rich.filter(|rich| rich.text == text).and_then(|rich| crate::input::slice_rich(rich, range.clone())) {
+                Some(slice) => cx.write_to_clipboard(crate::input::clipboard_item(&slice)),
+                None => {
+                    if let Some(slice) = text.get(range) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(slice.to_string()));
+                    }
+                }
             }
         }
         cx.notify();
@@ -2121,7 +2205,8 @@ impl Hotline {
         match self.store.file_path(file_id) {
             Some(path) => cx.open_with_system(std::path::Path::new(path.as_ref())),
             None => {
-                self.store.download(file_id, 32);
+                // Listed under Data and Storage as the user's own download.
+                self.store.download_asked(file_id, 32);
                 self.open_when_ready.insert(file_id);
             }
         }
@@ -2275,7 +2360,7 @@ impl Hotline {
             cx.notify();
         } else if self.schedule_dismiss(cx) {
         } else if self.attachments.is_some() {
-            self.cancel_attachments(cx);
+            self.dismiss_attachments(cx);
         } else if self.secret_dismiss(cx) {
         } else if self.create.open {
             self.close_create(cx);
@@ -2287,6 +2372,9 @@ impl Hotline {
             self.close_message_tools(cx);
         } else if self.bot_request_open() {
             self.close_bot_request(cx);
+        } else if self.sharing_open() {
+            self.close_sharing(cx);
+            self.focus_composer(window, cx);
         } else if self.convo_overlay_open() {
             self.convo_dismiss(cx);
         } else if self.settings.open && self.emoji_status_escape(cx) {
@@ -2496,22 +2584,7 @@ fn system_light(window: &Window) -> bool {
 /// TDLib counts UTF-16 units in the trimmed text. Ignore any entity that
 /// doesn't survive trimming or no longer points to a valid byte range.
 fn emoji_text(raw: &str, emoji: &[(std::ops::Range<usize>, i64)]) -> Value {
-    let text = raw.trim();
-    let start = raw.len() - raw.trim_start().len();
-    let mut plain = json!({"@type": "formattedText", "text": text});
-    if !emoji.is_empty() {
-        let entities: Vec<_> = emoji.iter().filter_map(|(span, id)| {
-            if span.is_empty() || span.end > start + text.len() {
-                return None;
-            }
-            let offset = raw.get(start..span.start)?.encode_utf16().count();
-            let length = raw.get(span.clone())?.encode_utf16().count();
-            Some(json!({"@type": "textEntity", "offset": offset, "length": length,
-                "type": {"@type": "textEntityTypeCustomEmoji", "custom_emoji_id": id.to_string()}}))
-        }).collect();
-        plain["entities"] = json!(entities);
-    }
-    plain
+    crate::input::formatted_text(raw, emoji, &[], true)
 }
 
 /// Apply Telegram markdown (**bold**, __italic__, `code`, links) via TDLib's
@@ -2521,7 +2594,12 @@ fn format_outgoing(text: &str) -> Value {
 }
 
 fn format_with_emoji(raw: &str, emoji: &[(std::ops::Range<usize>, i64)]) -> Value {
-    let plain = emoji_text(raw, emoji);
+    parse_outgoing(emoji_text(raw, emoji))
+}
+
+/// Parse the markdown in a `formattedText` that may already carry entities
+/// (custom emoji, pasted or shortcut styles); TDLib moves them past the markers.
+fn parse_outgoing(plain: Value) -> Value {
     match td::execute(&json!({"@type": "parseMarkdown", "text": plain})) {
         Some(parsed) if parsed["@type"] == "formattedText" => parsed,
         _ => plain,
@@ -2627,6 +2705,8 @@ impl Hotline {
             self.close_mini_app(cx);
             // So are bot dialogs, which may hold a typed password.
             self.close_bot_request(cx);
+            // And a contact or location about to be sent; live locations go on.
+            self.close_sharing(cx);
             // Moderation dialogs and their armed confirmations too.
             self.close_admin(cx);
             // And the recent calls sheet, with any page or clear in flight.
@@ -2691,6 +2771,7 @@ impl Hotline {
             return;
         }
         self.prefs = prefs;
+        self.store.auto_download = self.prefs.auto_download;
         self.refresh_dock_badge();
         cx.notify();
     }
@@ -2851,6 +2932,8 @@ impl Render for Hotline {
                 this.focus_chats(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusComposer, window, cx| this.focus_composer(window, cx)))
+            .on_action(cx.listener(|this, _: &keyboard::ReplyPrevious, window, cx| this.step_reply(true, window, cx)))
+            .on_action(cx.listener(|this, _: &keyboard::ReplyNext, window, cx| this.step_reply(false, window, cx)))
             .on_action(cx.listener(|this, _: &NextFolder, window, cx| this.step_folder(false, window, cx)))
             .on_action(cx.listener(|this, _: &PreviousFolder, window, cx| this.step_folder(true, window, cx)))
             .on_action(cx.listener(|this, _: &ChatMenu, window, cx| this.chat_menu(window, cx)))
@@ -2948,6 +3031,7 @@ impl Render for Hotline {
             .children(self.render_admin(window, cx))
             .children(self.render_topics_overlay(window, cx))
             .children(self.render_polls(window, cx))
+            .children(self.render_sharing(window, cx))
             .children(self.render_saved(window, cx))
             .children(self.render_create(window, cx))
             .children(self.render_secret_sheet(cx))

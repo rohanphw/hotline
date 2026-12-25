@@ -67,6 +67,8 @@ enum Event {
     /// A link the page asked to leave for.
     External(String),
     Closed,
+    /// The person's own input in the window: it became key, or AppKit
+    /// delivered a key, click or scroll to it or a sheet on it (throttled).
     Activity,
     Resized,
     MainButton,
@@ -133,6 +135,13 @@ fn launched(response: &Value) -> Option<Opened> {
         _ => return None,
     };
     Some(Opened { launch, url: url["url"].as_str()?.to_owned() })
+}
+
+/// Whether an event keeps App Lock's idle timer awake. Only input AppKit
+/// delivered from the person counts; a page can post bridge messages, ask
+/// for links or resize itself on a timer without anyone there.
+fn user_activity(event: &Event) -> bool {
+    matches!(event, Event::Activity)
 }
 
 fn int64(value: &Value) -> Option<i64> {
@@ -560,9 +569,13 @@ impl Hotline {
             self.close_mini_app(cx);
             return;
         }
+        if user_activity(&event) {
+            // Locks instead, closing this window, if the deadline already passed.
+            self.lock_activity(cx);
+        }
         match event {
             Event::Closed => self.close_mini_app(cx),
-            Event::Activity => self.lock_activity(cx),
+            Event::Activity => {}
             Event::Resized => self.mini_app_viewport(),
             Event::MainButton => self.mini_app_emit("main_button_pressed", &json!({})),
             Event::Popup(id) => {
@@ -574,7 +587,6 @@ impl Hotline {
             }
             Event::External(url) => self.mini_app_link(&url, window, cx),
             Event::Bridge(body) => {
-                self.lock_activity(cx);
                 if let Some((name, data)) = parse_message(&body) {
                     self.mini_app_bridge(request(&name, &data), window, cx);
                 }
@@ -743,6 +755,21 @@ mod tests {
         assert_eq!(request("web_app_invoke_custom_method", &json!({"method": "m"})), Request::Ignore);
         assert_eq!(request("web_app_setup_closing_behavior", &json!({"need_confirmation": true})), Request::ConfirmClose(true));
         assert_eq!(request("web_app_trigger_haptic_feedback", &json!({})), Request::Ignore);
+    }
+
+    #[test]
+    fn only_the_persons_input_keeps_app_lock_awake() {
+        assert!(user_activity(&Event::Activity));
+        // Anything a page can do on its own, e.g. posting on a timer.
+        for body in [r#"["web_app_ready",""]"#, r#"["web_app_request_theme",""]"#, r#"["web_app_setup_main_button","{}"]"#, "junk"] {
+            assert!(!user_activity(&Event::Bridge(body.into())), "{body}");
+        }
+        assert!(!user_activity(&Event::External("https://a.example/".into())));
+        assert!(!user_activity(&Event::Resized));
+        assert!(!user_activity(&Event::Closed));
+        // Clicks on these arrive as Activity from the input monitor already.
+        assert!(!user_activity(&Event::MainButton));
+        assert!(!user_activity(&Event::Popup(Some("ok".into()))));
     }
 
     #[test]

@@ -707,6 +707,7 @@ impl Hotline {
             .children(self.render_inline_bot(cx))
             .children(self.render_bot_commands(chat, cx))
             .children(context)
+            .children(self.render_compose_links(cx))
             .child(
                 div()
                     .flex()
@@ -714,7 +715,7 @@ impl Hotline {
                     .gap(px(8.))
                     .children(self.bot_controls(chat, cx))
                     .when(!in_thread && self.editing.is_none(), |row| {
-                        row.child(icon_button("attach", ic::ATTACH, 40.).on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))))
+                        row.child(icon_button("attach", ic::ATTACH, 40.).on_click(cx.listener(|this, _, window, cx| this.sharing_attach_menu(window, cx))))
                     })
                     .child(
                         div()
@@ -944,7 +945,42 @@ impl Hotline {
                 .into_any_element(),
             None => bubble,
         };
-        column.child(arrive(row.child(bubble), last.id)).into_any_element()
+        // Swipe to reply: the root swipe recognizer asks which row the
+        // scroll was over. Each painted row notes its visible part; rows
+        // scrolled away paint nothing, so they are never picked.
+        let row = row.relative().child(bubble).when(!picking, |row| {
+            let view = cx.entity();
+            let target = message.id;
+            row.child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let visible = bounds.intersect(&window.content_mask().bounds);
+                        window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, _, cx| {
+                            if phase == gpui::DispatchPhase::Capture && visible.contains(&event.position) {
+                                view.update(cx, |this, _| this.keyboard.reply_row = Some((target, visible)));
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+        });
+        let row = arrive(row, last.id);
+        // The row a swipe replied to slides aside and back, once.
+        let row = match self.keyboard.reply_nudge.filter(|(id, _)| album.iter().any(|m| m.id == *id)) {
+            Some((_, seq)) if !motion::reduced() => motion::animate(
+                div().relative().child(row),
+                ElementId::NamedInteger("reply-nudge".into(), seq),
+                motion::MEDIUM,
+                |row, t| row.left(px(-28. * (t * std::f32::consts::PI).sin())),
+            ),
+            _ => row,
+        };
+        column.child(row).into_any_element()
     }
 
     pub(super) fn outbox_read(&self, chat: &Chat, message: &Message) -> bool {
@@ -1279,8 +1315,8 @@ impl Hotline {
                 header.push(if caption.is_empty() { div().flex().justify_end().child(footer(false)).into_any_element() } else { text_block(caption, "caption").into_any_element() });
                 padded(header)
             }
-            Content::Location => {
-                header.push(info_row(ic::LOCATION, "Location".into(), "Open in the official app to view the map".into(), outgoing));
+            Content::Location(place) => {
+                header.push(self.sharing_location_row(place, message, outgoing, cx));
                 header.push(div().flex().justify_end().child(footer(false)).into_any_element());
                 padded(header)
             }
@@ -1419,7 +1455,7 @@ impl Hotline {
                                 .flex_1()
                                 .text_color(dim)
                                 .italic()
-                                .child(SharedString::from(format!("{label}. Open the official app to view it."))),
+                                .child(SharedString::from(super::view_once::unsupported_text(label))),
                         )
                         .child(footer(false))
                         .into_any_element(),
@@ -1656,6 +1692,8 @@ impl Hotline {
     ) -> Stateful<Div> {
         let store = &self.store;
         let path = picture.and_then(|p| store.file_path(p.file));
+        // Not here yet (held by the download rules, or a spoiler): a click fetches it.
+        let fetch = picture.map(|p| p.file).filter(|_| path.is_none());
         let (w, h) = photo_size(picture, path.as_deref());
         // Corners follow the chat's bubble shape.
         let radius = px(super::appearance::current().media_radius());
@@ -1727,6 +1765,9 @@ impl Hotline {
                     None => {
                         if path.is_some() {
                             this.open_media_viewer(message_id, window, cx);
+                        } else if let Some(file) = fetch {
+                            this.store.download_asked(file, 32);
+                            cx.notify();
                         }
                     }
                 }
@@ -1760,6 +1801,8 @@ impl Hotline {
         let path = picture.and_then(|p| self.store.file_path(p.file));
         // A photo opens once it is here; a video streams.
         let ready = duration.is_some() || path.is_some();
+        // A photo held by the download rules (or a spoiler) is fetched by a click.
+        let fetch = picture.map(|p| p.file).filter(|_| !ready);
         // Only the grid's own corners are round.
         let (left, top, right, bottom) = (x < 0.5, y < 0.5, x + w > grid.0 - 0.5, y + h > grid.1 - 0.5);
         let corner = super::appearance::current().media_radius();
@@ -1820,6 +1863,9 @@ impl Hotline {
                 }
                 if ready {
                     this.open_media_viewer(id, window, cx);
+                } else if let Some(file) = fetch {
+                    this.store.download_asked(file, 32);
+                    cx.notify();
                 }
             }))
             .on_mouse_down(
@@ -2672,7 +2718,7 @@ fn round_corners<E: Styled>(element: E, [tl, tr, br, bl]: [gpui::Pixels; 4]) -> 
 
 /// The messages drawn together with `messages[ix]`: the run of photos and
 /// videos around it sharing its album, or just itself.
-fn album_range(messages: &[Message], ix: usize) -> std::ops::Range<usize> {
+pub(super) fn album_range(messages: &[Message], ix: usize) -> std::ops::Range<usize> {
     let Some(message) = messages.get(ix).filter(|m| m.album != 0) else { return ix..ix + 1 };
     let joins = |m: &Message| {
         m.album == message.album

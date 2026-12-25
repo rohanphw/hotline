@@ -113,18 +113,38 @@ also manage two-step verification, active devices, blocked users and storage.
 | Action | Shortcut |
 | --- | --- |
 | Search / new chat | ⌘K / ⌘N |
+| Find in chat (Enter older, ⇧Enter newer, Escape closes) | ⌘F |
+| Chat info (outside the composer) | ⌘I |
 | Focus chat list / composer | ⌘L / ⌘J |
-| Previous / next chat, including read-only channels | ⌥↑ / ⌥↓ |
+| Previous / next chat, including read-only channels | ⌥↑ / ⌥↓ or ⌃⇧Tab / ⌃Tab |
+| Reply to previous / next message (past the newest cancels) | ⌘↑ / ⌘↓ |
+| Edit your last message (empty composer) | ↑ |
 | Previous / next folder | ⇧⌘[ / ⇧⌘] |
 | Open chat menu | ⇧F10 |
 | Open settings | ⌘, |
+| Zoom in / out / actual size | ⌘+ / ⌘− / ⌘0 |
 | Lock Hotline when App Lock is enabled | ⇧⌘L |
 | Close / reopen the window without quitting | ⌘W / ⌘0 |
 | Quit Hotline | ⌘Q |
 
-You can also reopen the window from the Dock. In the composer, format text
+In the composer:
+
+| Action | Shortcut |
+| --- | --- |
+| New line | ⇧Enter or ⌥Enter |
+| Bold / italic / underline | ⌘B / ⌘I / ⌘U |
+| Strikethrough / monospace / spoiler | ⇧⌘X / ⇧⌘M / ⇧⌘P |
+| Quote | ⇧⌘. |
+| Add, change or remove a link | ⇧⌘K |
+| Clear formatting | ⇧⌘N |
+| Undo / redo | ⌘Z / ⇧⌘Z |
+
+You can also reopen the window from the Dock. Swipe left with two fingers
+over a message to reply to it. In the composer, format text
 with `**bold**`, `__italic__`, `` `code` ``, `~~strike~~`, `||spoiler||` and
-`[label](url)`.
+`[label](url)`. When the text has links, the bar above the composer picks the
+previewed link, places it above or below the text, sets its media size or
+turns the preview off. Editing a message keeps its preview settings.
 
 ## Known limitations
 

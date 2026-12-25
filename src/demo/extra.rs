@@ -68,6 +68,7 @@ pub(super) fn media_sent(extra: &mut Value, content: &Value) -> Option<Value> {
             }))
         }
         "inputMessagePoll" => Some(crate::ui::polls::demo_poll(content)),
+        "inputMessageLocation" | "inputMessageLiveLocation" | "inputMessageContact" => crate::location::demo_sent(content),
         _ => None,
     }
 }
@@ -279,8 +280,29 @@ fn password_state(extra: &Value) -> Value {
     state
 }
 
+/// Moving or stopping a live location the demo was sent; answers with the
+/// edited message, as TDLib does.
+fn handle_live_location(state: &mut State, request: &Value) -> Option<(Value, Vec<Value>)> {
+    if request["@type"] != "editMessageLiveLocation" {
+        return None;
+    }
+    let (chat_id, message_id) = (request["chat_id"].as_i64().unwrap_or(0), request["message_id"].as_i64().unwrap_or(0));
+    let message = state
+        .history
+        .iter_mut()
+        .find(|(id, _)| *id == chat_id)
+        .and_then(|(_, messages)| messages.iter_mut().find(|m| m["id"] == message_id && m["is_outgoing"] == true));
+    let Some((message, content)) = message.and_then(|m| crate::location::demo_edited(&m["content"], request).map(|c| (m, c))) else {
+        return Some((failure("MESSAGE_ID_INVALID"), vec![]));
+    };
+    message["content"] = content.clone();
+    Some((message.clone(), vec![json!({"@type": "updateMessageContent", "chat_id": chat_id, "message_id": message_id, "new_content": content})]))
+}
+
 pub(super) fn handle(state: &mut State, request: &Value) -> Option<(Value, Vec<Value>)> {
-    if let Some(answer) = handle_folders(state, request).or_else(|| handle_stickers(state, request)) {
+    if let Some(answer) =
+        handle_folders(state, request).or_else(|| handle_stickers(state, request)).or_else(|| handle_live_location(state, request))
+    {
         return Some(answer);
     }
     let ok = json!({"@type": "ok"});
@@ -372,4 +394,77 @@ pub(super) fn handle(state: &mut State, request: &Value) -> Option<(Value, Vec<V
         _ => return None,
     };
     Some((answer, vec![]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        demo::Demo,
+        location::{self, Place},
+        store::{Content, Store},
+    };
+
+    fn routed(store: &mut Store, content: &Value) -> Place {
+        match store.parse_content(content) {
+            Content::Location(place) => place,
+            _ => panic!("not routed as a location: {content}"),
+        }
+    }
+
+    #[test]
+    fn demo_live_location_is_sent_moved_and_stopped_in_the_nested_schema() {
+        let demo = Demo::new();
+        let mut store = Store::new(crate::td::Td::start_demo().0);
+        let now = crate::util::now();
+        let here = location::demo_fix(now);
+        let (sent, updates) =
+            demo.handle(&json!({"@type": "sendMessage", "chat_id": ME, "input_message_content": location::input_location(&here, 900)}));
+        let content = &sent["content"];
+        assert_eq!(content["@type"], "messageLiveLocation");
+        assert_eq!(content["location"]["@type"], "liveLocation");
+        assert_eq!(content["location"]["location"]["@type"], "location");
+        assert_eq!(content["location"]["live_period"], 900);
+        assert_eq!(content["expires_in"], 900);
+        assert_eq!(updates[0]["message"]["content"], *content);
+        let place = routed(&mut store, content);
+        assert!(place.live_now(now) && !place.live_now(place.live_until));
+        assert!((now + 900..=crate::util::now() + 900).contains(&place.live_until), "bounded: lapses at the end of its period");
+        assert_eq!((place.latitude, place.longitude), (here.latitude, here.longitude));
+        let id = sent["id"].as_i64().unwrap();
+
+        // Moving answers with the edited message and an updateMessageContent.
+        let mut there = here;
+        there.latitude += 0.001;
+        let (moved, updates) = demo.handle(&location::edit_live(ME, id, Some(&there)));
+        assert_eq!(moved["content"]["@type"], "messageLiveLocation");
+        assert_eq!(moved["content"]["location"]["live_period"], 900, "live_period 0 keeps the period");
+        assert_eq!(updates[0]["@type"], "updateMessageContent");
+        let new_content = &updates[0]["new_content"];
+        assert!(!location::live_ended(new_content));
+        let place = routed(&mut store, new_content);
+        assert!(place.live_now(now));
+        assert_eq!(place.latitude, there.latitude);
+
+        // Stopping (a null location) ends it, and the end is noticed.
+        let (stopped, updates) = demo.handle(&location::edit_live(ME, id, None));
+        assert_eq!(stopped["content"]["expires_in"], 0);
+        let new_content = &updates[0]["new_content"];
+        assert!(location::live_ended(new_content));
+        let place = routed(&mut store, new_content);
+        assert!(place.is_live() && !place.live_now(now));
+        assert_eq!(place.latitude, there.latitude, "the last point stays");
+        // An ended one can't be moved or stopped again.
+        assert_eq!(demo.handle(&location::edit_live(ME, id, Some(&there))).0["@type"], "error");
+        assert_eq!(demo.handle(&location::edit_live(ME, id, None)).0["@type"], "error");
+
+        // A still location stays a messageLocation and can't be edited as live.
+        let (still, _) =
+            demo.handle(&json!({"@type": "sendMessage", "chat_id": ME, "input_message_content": location::input_location(&here, 0)}));
+        assert_eq!(still["content"]["@type"], "messageLocation");
+        assert_eq!(still["content"]["location"]["@type"], "location");
+        assert!(!routed(&mut store, &still["content"]).is_live());
+        let still_id = still["id"].as_i64().unwrap();
+        assert_eq!(demo.handle(&location::edit_live(ME, still_id, None)).0["@type"], "error");
+    }
 }

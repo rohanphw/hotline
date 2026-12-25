@@ -758,11 +758,10 @@ impl Hotline {
     /// Keep what is typed in a topic as that topic's draft.
     pub(super) fn topics_save_draft(&mut self, cx: &mut Context<Self>) {
         let Some((chat_id, topic)) = self.store.open.as_ref().and_then(|o| Some((o.chat_id, o.thread.as_ref()?.topic))) else { return };
-        let input = self.composer.read(cx);
-        let text = super::emoji_text(input.text(), input.custom_emoji());
+        let text = self.composer.read(cx).formatted();
         let draft = crate::store::RichText::parse(&text);
         if let Some(known) = self.topic_mut(chat_id, topic) {
-            if known.draft.text == draft.text && known.draft.custom_emoji == draft.custom_emoji {
+            if crate::input::same_styles(&known.draft, &draft) {
                 return;
             }
             known.draft = draft;
