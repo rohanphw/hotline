@@ -869,7 +869,7 @@ impl Hotline {
             .children(right)
             .child(
                 div().absolute().top(px(12.)).right(px(14.)).child(
-                    icon_button("viewer-close", ic::CLOSE, 36.).on_click(cx.listener(|this, _, window, cx| {
+                    viewer_button("viewer-close", ic::CLOSE, 36.).on_click(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
                         this.close_media_viewer(window, cx);
                     })),

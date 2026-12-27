@@ -6,6 +6,7 @@
 mod call_devices;
 mod downloads;
 mod folders;
+mod link_apps;
 mod model;
 mod privacy;
 mod security;
@@ -219,6 +220,7 @@ pub struct State {
     privacy_edit: privacy::State,
     folders: folders::State,
     call_devices: call_devices::State,
+    link_apps: link_apps::State,
     downloads: downloads::State,
 
     confirm: Option<Confirm>,
@@ -275,6 +277,7 @@ impl State {
             privacy_edit: privacy::State::new(window, cx),
             folders: folders::State::new(window, cx),
             call_devices: Default::default(),
+            link_apps: Default::default(),
             downloads: Default::default(),
             confirm: None,
             confirm_seq: 0,
@@ -406,7 +409,10 @@ impl Hotline {
             Page::PrivacyRule => self.load_privacy_rule(cx),
             Page::Devices => self.load_sessions(cx),
             Page::Storage => self.load_storage(cx),
-            Page::General => self.load_call_devices(cx),
+            Page::General => {
+                self.load_call_devices(cx);
+                self.load_link_apps(cx);
+            }
             Page::Account | Page::Folders | Page::FolderEdit => {}
         }
     }

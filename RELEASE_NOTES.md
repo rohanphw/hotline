@@ -1,32 +1,25 @@
-# Hotline 0.4.1
+# Hotline 0.4.2
 
-Swipe left with two fingers over a message to reply, or press **⌘↑** and **⌘↓** to move between messages from the composer.
+Choose which app opens Telegram links on your Mac. Switching chats now keeps the header and composer in place, and narrow windows leave more room for messages.
 
-## Writing and links
+## Telegram links
 
-- Copy and paste formatted text within Hotline. Select text and press **⇧⌘K** to add, edit or remove a link.
-- Choose which link gets a preview, move it above or below your text, change its size or hide it. Editing a message keeps your preview settings.
+- Go to **Settings → General → Telegram Links** to see your current default for `tg://` links. Choose Hotline, another installed client or **Ask Every Time**.
+- **Ask Every Time** makes Hotline the default and lets you pick an app for each link. If Hotline is locked, the chooser waits until you unlock it.
+- When Hotline can’t handle a `tg://` link, you can pass it to another installed client or cancel.
+- Web links such as `https://t.me/…` may still open in a browser or an associated app. To open a supported link in Hotline, copy it and choose **Open** beside **Open a copied link** in Telegram Links.
 
-## Photos, videos and downloads
+## Chats and search
 
-- Reorder or replace attachments before sending. Crop, rotate or draw on photos, choose a video cover, hide media behind a spoiler or move the caption above the media.
-- Send a single photo, video, voice note or video note for one-time viewing in supported chats. To open view-once media you receive, use Telegram on your phone. Hotline shows a placeholder.
-- Manage downloads in Settings and choose which photos, videos and files download automatically. The download list resets when you quit Hotline.
+- Matching chats stay visible as you type a longer search. Quick searches and chat switches no longer flash a loading label.
+- Photos, albums, videos and link previews scale down in narrow chats. Look under **…** for search and calls, and under the paperclip for polls and scheduled messages when space is tight.
+- Jump buttons stay above the composer as it grows. Hover over controls to see their names and keyboard shortcuts.
+- File drop previews are easier to read in light mode.
 
-## Contacts and location
-
-- Share a contact or your location from the attachment menu. Open shared locations in Apple Maps.
-- Share your live location for 15 minutes, 1 hour or 8 hours. Updates pause while Hotline is locked. If you quit Hotline, updates stop and won’t resume when you reopen it. Use **Stop Sharing** to end a share early.
-
-## Privacy and notifications
-
-- App Lock now tracks inactivity while a Mini App is open. Notification replies have additional privacy checks.
-- Hotline refreshes its icon with macOS to address the old lightning bolt appearing on notification banners.
-
-## Install 0.4.1
+## Install 0.4.2
 
 Requires macOS 12 or later on Apple silicon. Choose **Update** when prompted or go to **Settings → General → Check for updates**.
 
-To install manually, quit Hotline with **⌘Q**, open **Hotline-0.4.1.dmg** and drag Hotline into Applications.
+To install manually, quit Hotline with **⌘Q**, open **Hotline-0.4.2.dmg** and drag Hotline into Applications.
 
-[Full changelog from 0.4.0](https://github.com/rohanphw/hotline/compare/v0.4.0...v0.4.1)
+[Full changelog from 0.4.1](https://github.com/rohanphw/hotline/compare/v0.4.1...v0.4.2)

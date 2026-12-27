@@ -236,6 +236,12 @@ pub fn scrim() -> Rgba {
     dark::SCRIM
 }
 
+/// Veil over the conversation while files are dragged onto it. It carries
+/// the palette's own text, so it takes the palette's own surface.
+pub fn drop_veil() -> Rgba {
+    Rgba { a: 0.92, ..surface() }
+}
+
 /// Outgoing bubbles are accent colored with white text in both palettes.
 pub fn out_dim() -> Rgba {
     dark::OUT_DIM
@@ -427,6 +433,21 @@ mod tests {
         assert!(set_palette(true, Accent::Blue));
         assert!(set_palette(false, Accent::Blue));
         assert_eq!(text(), dark::TEXT);
+    }
+
+    #[test]
+    fn drop_veil_keeps_its_labels_readable_in_both_palettes() {
+        for light in [false, true] {
+            set_palette(light, Accent::Blue);
+            // Mixed with the opposite extreme behind it, the worst a chat can show.
+            let veil = drop_veil();
+            let behind = if light { 0. } else { 1. };
+            let mix = |c: f32| c * veil.a + behind * (1. - veil.a);
+            let shown = Rgba { r: mix(veil.r), g: mix(veil.g), b: mix(veil.b), a: 1. };
+            assert!(contrast(text(), shown) >= 7., "light={light}: title");
+            assert!(contrast(text_dim(), shown) >= 3.5, "light={light}: target");
+        }
+        set_palette(false, Accent::Blue);
     }
 
     #[test]

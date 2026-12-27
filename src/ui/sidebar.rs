@@ -35,7 +35,7 @@ impl Hotline {
             ("delete-chat", "Delete Chat", "trash", ic::TRASH),
         ];
         if up {
-            items.insert(2, ("pin-up", "Move Pin Up", "chevron.up", ic::CHEVRON_LEFT));
+            items.insert(2, ("pin-up", "Move Pin Up", "chevron.up", "icons/chevron-up.svg"));
         }
         if down {
             let at = if up { 3 } else { 2 };
@@ -50,7 +50,7 @@ impl Hotline {
             .into_iter()
             .map(|(key, title, symbol, _)| {
                 let item = native_menu::Item::new(key, title, symbol);
-                if matches!(key, "clear-history" | "delete-chat") { item.destructive() } else { item }
+                if destructive(key) { item.destructive() } else { item }
             })
             .collect();
         if !native_menu::popup(window, cx, items, move |this, key, window, cx| {
@@ -146,7 +146,8 @@ impl Hotline {
                     .pt(px(2.))
                     .overflow_y_scroll()
                     .children(tabs.into_iter().enumerate().map(|(ix, (key, name, glyph))| {
-                        let selected = key == active && !searching;
+                        // Settings take the list's place, so no folder is on show then.
+                        let selected = key == active && !searching && !self.settings.open;
                         let unread = self.store.unread_by_list.get(&key).copied().unwrap_or(0);
                         let color: Rgba = if selected { theme::accent() } else { theme::text_dim() };
                         div()
@@ -235,9 +236,11 @@ impl Hotline {
             .child(
                 div().flex_none().pt(px(6.)).pb(px(12.)).flex().flex_col().items_center().gap(px(4.)).child(
                     icon_button("open-recent-calls", ic::PHONE, 40.)
+                        .tooltip(tip("Recent Calls"))
                         .on_click(cx.listener(|this, _, _, cx| this.open_call_history(cx))),
                 ).child(
                     icon_button("open-settings", ic::SETTINGS, 40.)
+                        .tooltip(keyed_tip("Settings", "⌘,"))
                         .when(self.settings.open, |b| b.bg(theme::accent_soft()))
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.settings.open {
@@ -254,7 +257,7 @@ impl Hotline {
     fn render_chat_column(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let searching = self.results.is_some();
         let chat_count = match &self.results {
-            Some(results) => results.len(),
+            Some(results) => self.held.shown(results).len(),
             None => self.store.chat_list(self.list_key).len(),
         };
         let message_count = if searching { self.global.hits.len() } else { 0 };
@@ -283,12 +286,12 @@ impl Hotline {
         // "New chat" sits at the right edge of the header.
         let compose = div().absolute().right(px(10.)).top(px(8.)).child(
             // Occluded, so pressing it doesn't start dragging the window.
-            icon_button("new-chat", ic::EDIT, 32.).occlude().on_click(cx.listener(|this, _, window, cx| this.open_create(window, cx))),
+            icon_button("new-chat", ic::EDIT, 32.).occlude().tooltip(keyed_tip("New Chat", "⌘N")).on_click(cx.listener(|this, _, window, cx| this.open_create(window, cx))),
         );
         let header = drag_strip().h(px(48.)).relative().flex().items_center().justify_center().child(compose)
             .when(self.app_lock.enabled, |header| header.child(
                 div().absolute().left(px(10.)).top(px(8.)).child(
-                    icon_button("lock-hotline", ic::LOCK, 32.).occlude()
+                    icon_button("lock-hotline", ic::LOCK, 32.).occlude().tooltip(keyed_tip("Lock Hotline", "⇧⌘L"))
                         .on_click(cx.listener(|this, _, _, cx| this.lock_now(cx))),
                 ),
             )).child(
@@ -378,15 +381,18 @@ impl Hotline {
             div()
                 .flex_1()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
+                .gap(px(10.))
                 .pb(px(60.))
-                .id("global-search-retry")
+                .child(if pulsing { motion::waiting(label, "chats-loading") } else { label.into_any_element() })
                 .when(search_failed, |view| {
-                    view.cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| this.global_retry(cx)))
+                    view.child(
+                        super::convo::overlay::bar_button("global-search-retry", "Try Again", theme::accent())
+                            .on_click(cx.listener(|this, _, _, cx| this.global_retry(cx))),
+                    )
                 })
-                .child(if pulsing { motion::pulse(label, "chats-loading") } else { label.into_any_element() })
                 .into_any_element()
         } else {
             uniform_list(
@@ -406,7 +412,7 @@ impl Hotline {
                         .map(|i| {
                             if i < chat_count {
                                 let id = if this.results.is_some() {
-                                    this.results.as_ref().and_then(|ids| ids.get(i)).copied()
+                                    this.results.as_ref().and_then(|ids| this.held.shown(ids).get(i)).copied()
                                 } else {
                                     let key = this.list_key;
                                     this.store.chat_list(key).get(i).copied()
@@ -683,7 +689,14 @@ impl Hotline {
                 .items_center()
                 .cursor_pointer()
                 .id("chat-row-hover")
-                .when(!active, |inner| inner.hover(|s| s.bg(theme::hover())))
+                // A press answers at once, before the conversation has been
+                // built. A row picked for a bulk action keeps its tint.
+                .when(!active && !picked, |inner| {
+                    inner.hover(|s| s.bg(theme::hover())).active(|s| s.bg(theme::row_active()))
+                })
+                .when(picked, |inner| {
+                    inner.hover(|s| s.bg(theme::accent_alpha(0.22))).active(|s| s.bg(theme::accent_alpha(0.28)))
+                })
                 .children(highlight)
                 .when(selected, |inner| inner.child(div().absolute().inset_0().rounded(px(theme::RADIUS_ROW)).border_2().border_color(theme::accent())))
                 .when(picked, |inner| inner.bg(theme::accent_soft()).child(
@@ -767,7 +780,9 @@ impl Hotline {
                     .flex()
                     .items_center()
                     .cursor_pointer()
+                    .id("global-hit-hover")
                     .hover(|style| style.bg(theme::hover()))
+                    .active(|style| style.bg(theme::row_active()))
                     .when(selected, |inner| {
                         inner.child(div().absolute().inset_0().rounded(px(theme::RADIUS_ROW)).border_2().border_color(theme::accent()))
                     })
@@ -809,6 +824,12 @@ impl Hotline {
             .on_click(cx.listener(move |this, _, window, cx| this.open_global_hit(index, window, cx)))
             .into_any_element()
     }
+}
+
+/// Chat menu actions that can't be undone, drawn in red in the native menu
+/// and in the in-app one opened from the keyboard.
+pub(super) fn destructive(key: &str) -> bool {
+    matches!(key, "clear-history" | "delete-chat")
 }
 
 /// Telegram service notifications stay without the online pip.
@@ -853,9 +874,17 @@ fn group_preview_face(
 
 #[cfg(test)]
 mod tests {
-    use super::{group_preview_face, preview_label, shows_online_pip};
+    use super::{destructive, group_preview_face, preview_label, shows_online_pip};
     use crate::store::{Changes, Store};
     use serde_json::json;
+
+    #[test]
+    fn only_irreversible_chat_actions_are_red() {
+        assert!(destructive("delete-chat") && destructive("clear-history"));
+        for key in ["info", "pin", "mute", "read", "archive", "select"] {
+            assert!(!destructive(key), "{key}");
+        }
+    }
 
     #[test]
     fn service_notifications_hide_the_online_pip() {

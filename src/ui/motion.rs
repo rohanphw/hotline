@@ -9,8 +9,9 @@
 //!   scroll, which would replay their animation. Anything animated in a list
 //!   is therefore gated on *when* its trigger happened ([`recent`], [`fresh`]),
 //!   so only a row that changed a moment ago is ever wrapped.
-//! * Every animation here is one-shot and ends, except [`pulse`] and [`dots`],
-//!   which are only ever rendered while something is actually in progress.
+//! * Every animation here is one-shot and ends, except [`pulse`], [`waiting`]
+//!   and [`dots`], which are only ever rendered while something is actually in
+//!   progress.
 
 use std::{
     cell::RefCell,
@@ -98,6 +99,22 @@ where
     animate(element, id, millis, |element, t| element.opacity(1. - t))
 }
 
+/// Where the content of a newly opened conversation starts from.
+const SETTLE_FROM: f32 = 0.75;
+
+fn settled(t: f32) -> f32 {
+    SETTLE_FROM + (1. - SETTLE_FROM) * t
+}
+
+/// Ease in the content of a conversation that was just switched to. It is
+/// readable from the first frame and never moves.
+pub fn settle<E>(element: E, id: impl Into<ElementId>) -> AnyElement
+where
+    E: Styled + IntoElement + 'static,
+{
+    animate(element, id, FAST, |element, t| element.opacity(settled(t)))
+}
+
 /// Run a one-shot ease-out animation, handing `apply` a progress from 0 to 1.
 /// With reduced motion the element is rendered once in its final state.
 pub fn animate<E>(
@@ -127,6 +144,32 @@ where
             Animation::new(Duration::from_millis(1500)).repeat().with_max_fps(PULSE_FPS),
             |element, t| element.opacity(0.45 + 0.55 * wave(t)),
         )
+        .into_any_element()
+}
+
+/// How long something may take before the interface says that it is waiting.
+/// Local answers arrive well within this and should not flash a label.
+const PATIENCE: u64 = 180;
+
+/// Progress of a fade that sits out the first `delay` (0 to 1) of its time.
+fn after(t: f32, delay: f32) -> f32 {
+    ((t - delay) / (1. - delay)).clamp(0., 1.)
+}
+
+/// A pulsing "Loading…" that stays invisible for a moment first, so a chat or
+/// search answered from the local database never blinks it. Shown at once
+/// with reduced motion.
+pub fn waiting<E>(element: E, id: impl Into<ElementId>) -> AnyElement
+where
+    E: Styled + IntoElement + 'static,
+{
+    let total = PATIENCE + MEDIUM;
+    let fade = Animation::new(Duration::from_millis(total)).with_easing(move |t| {
+        if reduced() { 1. } else { after(t, PATIENCE as f32 / total as f32) }
+    });
+    div()
+        .child(pulse(element, "pulse"))
+        .with_animation(id, fade, |element, t| element.opacity(t.clamp(0., 1.)))
         .into_any_element()
 }
 
@@ -201,6 +244,25 @@ pub fn recent(slot: &'static str, millis: u64) -> Option<Option<u64>> {
     })
 }
 
+/// Whether the value of `slot` changed within the last `millis` while the same
+/// conversation stayed on screen. A change that came with opening another one
+/// doesn't count: what surrounds the messages is then simply there.
+pub fn changed_in_place(slot: &'static str, millis: u64) -> bool {
+    if reduced() {
+        return false;
+    }
+    CHANGES.with_borrow(|changes| {
+        let (Some(change), Some(place)) = (changes.get(slot), changes.get("conversation")) else { return false };
+        change.at.elapsed() < Duration::from_millis(millis) && in_place(place.at, change.at)
+    })
+}
+
+/// Compares the two moments, not the clock, so the answer never flips from no
+/// to yes while the change is still recent.
+fn in_place(opened: Instant, changed: Instant) -> bool {
+    changed.saturating_duration_since(opened) > Duration::from_millis(MEDIUM)
+}
+
 /// Note that the item `id` appeared just now (for example a message arrived).
 pub fn mark_fresh(id: i64) {
     FRESH.with_borrow_mut(|(seq, fresh)| {
@@ -231,4 +293,30 @@ pub fn fresh(id: i64, millis: u64) -> Option<u64> {
     FRESH.with_borrow(|(_, fresh)| {
         fresh.iter().find(|f| f.id == id && f.at.elapsed() < Duration::from_millis(millis)).map(|f| f.key)
     })
+}
+
+#[test]
+fn switched_content_is_readable_at_once_and_ends_opaque() {
+    assert_eq!(settled(0.), SETTLE_FROM);
+    assert!(SETTLE_FROM > 0.5);
+    assert_eq!(settled(1.), 1.);
+}
+
+#[test]
+fn changes_that_come_with_opening_a_conversation_are_not_in_place() {
+    let opened = Instant::now();
+    assert!(!in_place(opened, opened));
+    assert!(!in_place(opened, opened + Duration::from_millis(MEDIUM)));
+    assert!(in_place(opened, opened + Duration::from_millis(MEDIUM + 1)));
+    // Last changed before this conversation was opened.
+    assert!(!in_place(opened + Duration::from_secs(1), opened));
+}
+
+#[test]
+fn a_wait_is_silent_first_and_then_fades_all_the_way_in() {
+    let delay = PATIENCE as f32 / (PATIENCE + MEDIUM) as f32;
+    assert_eq!(after(0., delay), 0.);
+    assert_eq!(after(delay * 0.9, delay), 0.);
+    assert!((0.4..0.6).contains(&after((1. + delay) / 2., delay)));
+    assert_eq!(after(1., delay), 1.);
 }

@@ -1448,14 +1448,24 @@ impl Hotline {
         self.convo.pinned_total.max(self.convo.pinned.len())
     }
 
-    /// Whether the header has room for the pinned preview; otherwise it is a
-    /// bar of its own under the header.
-    pub(super) fn pin_inline(&self, window: &Window) -> bool {
+    /// Width of the conversation column, in interface points.
+    pub(super) fn column_width(&self, window: &Window) -> f32 {
         let width = window.viewport_size().width;
         // The info panel beside the conversation takes its share.
         let side = !self.settings.open && (self.manage.open.is_some() || self.info.open.is_some());
         let roomy = width >= px(crate::theme::THREE_COLUMN_MIN);
-        logic::pin_inline(logic::conversation_width(f32::from(width) / crate::theme::scale(), side && roomy))
+        logic::conversation_width(f32::from(width) / crate::theme::scale(), side && roomy)
+    }
+
+    /// Whether the header has room for the pinned preview; otherwise it is a
+    /// bar of its own under the header.
+    pub(super) fn pin_inline(&self, window: &Window) -> bool {
+        logic::pin_inline(self.column_width(window))
+    }
+
+    /// Whether secondary header and composer buttons move into their menus.
+    pub(super) fn compact(&self, window: &Window) -> bool {
+        logic::compact(self.column_width(window))
     }
 
     /// The chat and topic whose pins the bar shows.

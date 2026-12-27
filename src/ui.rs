@@ -555,6 +555,8 @@ pub struct Hotline {
     /// Last lock policy pushed to other slots. `None` means the next frame must push.
     announced_lock: Option<app_lock::Policy>,
     queued_notification: Option<String>,
+    /// Links from macOS waiting for a choice of app or for sign-in to load.
+    links: links::State,
     pending_focus: bool,
     focus: FocusHandle,
     bots: bots::Bots,
@@ -583,6 +585,8 @@ pub struct Hotline {
     search: Entity<TextInput>,
     list_key: ListKey,
     results: Option<Vec<i64>>,
+    /// Earlier rows drawn while `results` is still empty for a longer query.
+    held: global_search::Held,
     search_seq: u64,
     /// Paginated message hits for the sidebar query. Chat ids stay in `results`.
     global: global_search::State,
@@ -780,6 +784,8 @@ impl Hotline {
             if this.window_active {
                 this.lock_activity(cx);
                 if background_updates { this.check_updates_if_due(true, cx); }
+                // The default app may have changed elsewhere meanwhile.
+                this.refresh_link_apps(cx);
             }
             if this.window_active && !this.app_lock.locked {
                 this.store.mark_open_chat_read();
@@ -871,6 +877,7 @@ impl Hotline {
             shell: None,
             announced_lock: None,
             queued_notification: None,
+            links: Default::default(),
             pending_focus: false,
             focus: cx.focus_handle(),
             bots: bots::Bots::default(),
@@ -893,6 +900,7 @@ impl Hotline {
             search,
             list_key: ListKey::Main,
             results: None,
+            held: global_search::Held::default(),
             search_seq: 0,
             global: global_search::State::default(),
             chats_scroll: UniformListScrollHandle::new(),
@@ -1549,10 +1557,12 @@ impl Hotline {
         self.keyboard.cursor = None;
         self.search_seq += 1;
         let seq = self.search_seq;
+        let previous = std::mem::take(&mut self.global.query);
         // Drop message hits immediately so a slow page cannot survive a new query.
         self.global.reset(&query);
         if query.is_empty() {
             self.results = None;
+            self.held = Default::default();
             self.note_selection_scope();
             cx.notify();
             return;
@@ -1565,6 +1575,12 @@ impl Hotline {
             json!({"@type": "searchChatsOnServer", "query": query, "limit": 30}),
             json!({"@type": "searchPublicChats", "query": query}),
         ];
+        // Rows that still match stay drawn until the first real ones land.
+        let store = &self.store;
+        self.held = self.held.narrow(self.results.as_deref().unwrap_or_default(), &previous, &query, requests.len(), |id| {
+            // Match the title the row shows.
+            store.chats.get(&id).map(|chat| if id == store.me { "Saved Messages" } else { chat.title.as_ref() })
+        });
         // Empty immediately. Later pages only append, so a late local reply
         // cannot wipe username hits that already arrived.
         self.results = Some(Vec::new());
@@ -1572,18 +1588,20 @@ impl Hotline {
         for request in requests {
             let response = self.store.td.request(request);
             cx.spawn(async move |this, cx| {
-                let Ok(value) = response.await else { return };
+                let reply = response.await;
                 this.update(cx, |this, cx| {
                     if this.search_seq != seq {
                         return;
                     }
                     let Some(results) = this.results.as_mut() else { return };
-                    let ids = value["chat_ids"].as_array().into_iter().flatten().filter_map(Value::as_i64);
+                    // A failed search adds nothing but still counts as answered.
+                    let ids = reply.iter().filter_map(|value| value["chat_ids"].as_array()).flatten().filter_map(Value::as_i64);
                     for id in ids {
                         if !results.contains(&id) {
                             results.push(id);
                         }
                     }
+                    this.held.settle(!results.is_empty());
                     cx.notify();
                 })
                 .ok();
@@ -1598,6 +1616,7 @@ impl Hotline {
         self.keyboard.cursor = None;
         self.search_seq += 1;
         self.results = None;
+        self.held = Default::default();
         self.note_selection_scope();
         self.global.reset("");
         self.search.update(cx, |input, cx| input.clear(cx));
@@ -1618,7 +1637,8 @@ impl Hotline {
             self.select_chat(chat_id, window, cx);
             return;
         }
-        if self.results.is_some() && !self.global.hits.is_empty() {
+        // Not while held rows sit above the messages: chats are still unanswered.
+        if self.results.is_some() && !self.held.active() && !self.global.hits.is_empty() {
             self.open_global_hit(0, window, cx);
         }
     }
@@ -2701,6 +2721,7 @@ impl Hotline {
             }
         } else {
             self.app_lock.suspend_background();
+            self.links.leave();
             // A Mini App belongs to the account in front.
             self.close_mini_app(cx);
             // So are bot dialogs, which may hold a typed password.
@@ -2872,6 +2893,7 @@ impl Render for Hotline {
             if let Some(tag) = self.queued_notification.take() {
                 self.open_from_notification(&tag, window, cx);
             }
+            self.open_waiting_link(cx);
         }
         if self.app_lock.locked {
             self.bulk = None;

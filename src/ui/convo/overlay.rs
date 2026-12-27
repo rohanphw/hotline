@@ -148,13 +148,22 @@ impl Hotline {
                     .child(title),
             )
             .child(div().truncate().text_size(px(13.)).line_height(px(18.)).text_color(theme::text_dim()).child(pin.text.clone()));
-        // Cycling to another pin slides its text in.
-        let text = motion::appear(text, ElementId::NamedInteger("pin-text".into(), pin.id as u64), motion::FAST, 6.);
+        // Cycling to another pin slides its text in; opening a chat doesn't.
+        motion::observe("pin-text", Some(pin.id as u64));
+        let cycled = motion::recent("pin-text", motion::FAST)
+            .flatten()
+            .is_some_and(|previous| self.convo.pinned.iter().any(|p| p.id as u64 == previous));
+        let text = if cycled {
+            motion::appear(text, ElementId::NamedInteger("pin-text".into(), pin.id as u64), motion::FAST, 6.)
+        } else {
+            text.into_any_element()
+        };
         let mut controls: Vec<AnyElement> = Vec::new();
         if count > 1 {
             // Several pins: the list of them all, where each can be unpinned.
             controls.push(
                 icon_button("all-pins", ic::PIN_LIST, 30.)
+                    .tooltip(tip("All Pinned Messages"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         this.open_pins(cx);
@@ -173,6 +182,7 @@ impl Hotline {
         }
         controls.push(
             icon_button("hide-pinned", ic::CLOSE, 28.)
+                .tooltip(tip("Hide Pinned Message"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
                     this.hide_pinned(cx);
@@ -318,7 +328,8 @@ impl Hotline {
             BottomBar::Secret => self.render_secret_bar(chat, cx),
         };
         // Keyed by what it says, so a change (joined, restricted) eases in.
-        let key = match bar {
+        // Opening another chat shows its bar at once.
+        let key = (chat_id as u64) << 3 | match bar {
             BottomBar::Composer => 0,
             BottomBar::Mute => 1,
             BottomBar::Join { .. } => 2,
@@ -328,6 +339,13 @@ impl Hotline {
             BottomBar::TopicClosed => 6,
             BottomBar::Secret => 7,
         };
+        motion::observe("bottom-bar", Some(key));
+        let content = div().flex().items_center().justify_center().child(content);
+        let content = if motion::changed_in_place("bottom-bar", motion::FAST) {
+            motion::appear(content, ElementId::NamedInteger("bottom-bar".into(), key), motion::FAST, 6.)
+        } else {
+            content.into_any_element()
+        };
         div()
             .flex_none()
             .min_h(px(60.))
@@ -336,12 +354,7 @@ impl Hotline {
             .flex()
             .items_center()
             .justify_center()
-            .child(motion::appear(
-                div().flex().items_center().justify_center().child(content),
-                ElementId::NamedInteger("bottom-bar".into(), (chat_id as u64) << 3 | key),
-                motion::FAST,
-                6.,
-            ))
+            .child(content)
             .into_any_element()
     }
 
@@ -410,6 +423,8 @@ impl Hotline {
             .child(
                 div()
                     .id("jump-mention")
+                    .map(tab_button)
+                    .tooltip(tip("Next Mention"))
                     .size(px(40.))
                     .rounded_full()
                     .bg(theme::raised())

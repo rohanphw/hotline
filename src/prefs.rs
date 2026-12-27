@@ -24,6 +24,8 @@ pub struct Prefs {
     pub call_sounds: bool,
     /// Double-clicking a message sends the quick reaction (off: it replies).
     pub double_click_reacts: bool,
+    /// While Hotline is the default app for tg:// links, ask which app opens each one.
+    pub ask_link_app: bool,
     /// Light, dark or follow macOS.
     pub appearance: crate::theme::Appearance,
     pub accent: crate::theme::Accent,
@@ -35,7 +37,7 @@ pub struct Prefs {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { auto_update: true, banners: true, dock_badge: true, dock_bounce: true, reduce_motion: false, zoom_percent: 100, twelve_hour: false, call_sounds: true, loop_stickers: true, double_click_reacts: false, appearance: Default::default(), accent: Default::default(), chat_style: Default::default(), auto_download: Default::default() }
+        Prefs { auto_update: true, banners: true, dock_badge: true, dock_bounce: true, reduce_motion: false, zoom_percent: 100, twelve_hour: false, call_sounds: true, loop_stickers: true, double_click_reacts: false, ask_link_app: false, appearance: Default::default(), accent: Default::default(), chat_style: Default::default(), auto_download: Default::default() }
     }
 }
 
@@ -62,6 +64,7 @@ impl Prefs {
             loop_stickers: flag("loop_stickers", defaults.loop_stickers),
             call_sounds: flag("call_sounds", defaults.call_sounds),
             double_click_reacts: flag("double_click_reacts", defaults.double_click_reacts),
+            ask_link_app: flag("ask_link_app", defaults.ask_link_app),
             appearance: value["appearance"].as_str().and_then(crate::theme::Appearance::from_key).unwrap_or(defaults.appearance),
             accent: value["accent"].as_str().and_then(crate::theme::Accent::from_key).unwrap_or(defaults.accent),
             chat_style: crate::ui::appearance::Looks::from_json(&value["chat_style"]),
@@ -89,6 +92,7 @@ impl Prefs {
             "loop_stickers": self.loop_stickers,
             "call_sounds": self.call_sounds,
             "double_click_reacts": self.double_click_reacts,
+            "ask_link_app": self.ask_link_app,
             "appearance": self.appearance.key(),
             "accent": self.accent.key(),
             "chat_style": self.chat_style.to_json(),
@@ -109,6 +113,14 @@ mod tests {
         assert!(Prefs::parse(&old).twelve_hour);
         assert!(!Prefs::default().double_click_reacts);
         let chosen = Prefs { double_click_reacts: true, ..Prefs::default() };
+        assert_eq!(Prefs::parse(&chosen.to_json()), chosen);
+    }
+
+    #[test]
+    fn links_open_without_asking_unless_that_was_chosen() {
+        assert!(!Prefs::parse(&json!({"twelve_hour": true})).ask_link_app);
+        assert!(!Prefs::parse(&json!({"ask_link_app": "yes"})).ask_link_app);
+        let chosen = Prefs { ask_link_app: true, ..Prefs::default() };
         assert_eq!(Prefs::parse(&chosen.to_json()), chosen);
     }
 

@@ -711,6 +711,7 @@ impl Hotline {
                 None,
             ),
             self.reactions_section(cx),
+            self.link_apps_section(cx),
         ]
         .into_iter()
         .chain(self.call_devices_section(cx))
