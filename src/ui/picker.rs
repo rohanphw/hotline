@@ -596,6 +596,7 @@ impl Hotline {
             .hover(|s| s.bg(theme::overlay(0.08)))
             .active(|s| s.opacity(0.7))
             .child(icon("icons/sticker.svg", 19., if open { theme::accent() } else { theme::text_dim() }))
+            .tooltip(tip("Stickers, GIFs and Emoji"))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_picker(window, cx)))
             .into_any_element()
     }
@@ -841,6 +842,8 @@ impl Hotline {
             .tab_group()
             .occlude()
             .w(px(PANEL_W))
+            // The smallest windows leave less than that.
+            .max_w_full()
             .h(px(PANEL_H))
             .p(px(12.))
             .gap(px(10.))
@@ -869,7 +872,11 @@ impl Hotline {
         Some(
             div()
                 .absolute()
-                .right(px(12.))
+                .left_0()
+                .w_full()
+                .px(px(12.))
+                .flex()
+                .justify_end()
                 .bottom(px(68.))
                 .child(motion::appear(panel, ("picker-in", self.picker.opened_seq as usize), motion::FAST, 10.))
                 .into_any_element(),

@@ -397,8 +397,16 @@ impl Hotline {
 
     /// The round button in the send button's place while nothing is typed.
     pub(super) fn render_record_button(&self, chat: &Chat, cx: &mut Context<Self>) -> AnyElement {
-        let (allowed, _) = self.recorder_allowed(chat);
+        let (allowed, refusal) = self.recorder_allowed(chat);
         let (mode, enabled) = logic::offered(self.recorder.button.mode, allowed);
+        // Says why it is off, or that the other mode is behind a long press.
+        let label: SharedString = match (refusal, mode, allowed.get(mode.other())) {
+            (Some(refusal), ..) if !enabled => logic::refusal_text(refusal, mode, &self.recorder_peer_name(chat.id)).into(),
+            (_, Mode::Voice, true) => "Record a voice message · hold for video".into(),
+            (_, Mode::Video, true) => "Record a video message · hold for voice".into(),
+            (_, Mode::Voice, false) => "Record a voice message".into(),
+            (_, Mode::Video, false) => "Record a video message".into(),
+        };
         let pressed = self.recorder.button.pressed();
         let color: Rgba = if enabled { theme::text_dim() } else { theme::text_faint() };
 
@@ -440,6 +448,7 @@ impl Hotline {
                 }
             })
             .child(face)
+            .tooltip(tip(label))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.record_button_down(cx)))
             .on_mouse_up(
                 MouseButton::Left,

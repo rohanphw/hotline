@@ -10,11 +10,14 @@ use crate::{
 };
 
 /// A wallpaper filling its parent, which must be positioned: one flat color.
-/// Fades in when it changes (or not at all with reduced motion). Plain draws nothing.
-pub(in crate::ui) fn backdrop(wallpaper: Wallpaper, radius: f32, id: impl Into<ElementId>) -> Option<AnyElement> {
+/// Fades in when given an id to do it under (or not at all with reduced motion). Plain draws nothing.
+pub(in crate::ui) fn backdrop(wallpaper: Wallpaper, radius: f32, fade: Option<ElementId>) -> Option<AnyElement> {
     let fill = wallpaper.colors(theme::is_light())?;
     let layer = div().absolute().top_0().left_0().size_full().rounded(px(radius)).bg(theme::hex(fill));
-    Some(motion::fade(layer, id, motion::MEDIUM))
+    Some(match fade {
+        Some(id) => motion::fade(layer, id, motion::MEDIUM),
+        None => layer.into_any_element(),
+    })
 }
 
 /// Same metrics as a Settings row.
@@ -73,7 +76,7 @@ pub(super) fn preview(look: Look, id: ElementId) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .children(backdrop(look.wallpaper, 10., id))
+                .children(backdrop(look.wallpaper, 10., Some(id)))
                 .child(div().relative().flex().child(bubble(false, "How does this background look?")))
                 .child(div().relative().flex().justify_end().child(bubble(true, "Easy on the eyes."))),
         )

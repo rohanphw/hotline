@@ -70,13 +70,23 @@ impl Hotline {
     pub(in crate::ui) fn topic_header_button(&self, chat_id: i64, topic: i32, cx: &mut Context<Self>) -> AnyElement {
         div()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(icon_button("topic-more", ic::MORE, 34.).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.topics_open_menu(chat_id, topic, event.position, cx);
-                }),
-            ))
+            .child(
+                icon_button("topic-more", ic::MORE, 34.)
+                    .tooltip(tip("More"))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.topics_open_menu(chat_id, topic, event.position, cx);
+                        }),
+                    )
+                    // Enter or Space on the focused button.
+                    .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                        if matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                            this.topics_open_menu(chat_id, topic, event.position(), cx);
+                        }
+                    })),
+            )
             .into_any_element()
     }
 
@@ -145,7 +155,7 @@ impl Hotline {
                 .items_center()
                 .justify_center()
                 .pb(px(60.))
-                .child(if loaded { label.into_any_element() } else { motion::pulse(label, "topics-loading") })
+                .child(if loaded { label.into_any_element() } else { motion::waiting(label, "topics-loading") })
                 .into_any_element()
         } else {
             uniform_list(
@@ -173,7 +183,10 @@ impl Hotline {
             .flex()
             .flex_col()
             .child(toolbar)
-            .child(list)
+            .child(motion::settle(
+                div().flex_1().min_h_0().w_full().flex().flex_col().child(list),
+                ElementId::NamedInteger("topics-in".into(), chat_id as u64),
+            ))
             .into_any_element()
     }
 

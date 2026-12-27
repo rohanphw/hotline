@@ -4,9 +4,9 @@ use std::{ops::Range, path::PathBuf};
 
 use crate::theme::px;
 use gpui::{
-    AnyElement, App, Div, ElementId, FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveText,
-    Rgba, SharedString, Stateful, StrikethroughStyle, StyledText, Svg, UnderlineStyle, div, img,
-    prelude::*, svg,
+    AnyElement, AnyView, App, Context, Div, ElementId, FontStyle, FontWeight, HighlightStyle, Hsla,
+    InteractiveText, Rgba, SharedString, Stateful, StrikethroughStyle, StyledText, Svg,
+    UnderlineStyle, Window, div, img, prelude::*, svg,
 };
 
 use crate::{
@@ -180,8 +180,24 @@ pub fn tab_button(button: Stateful<Div>) -> Stateful<Div> {
 }
 
 pub fn icon_button(id: impl Into<ElementId>, path: &'static str, size: f32) -> Stateful<Div> {
+    round_button(id, path, size, [theme::text_dim(), theme::text(), theme::overlay(0.07), theme::overlay(0.12)])
+}
+
+/// An [`icon_button`] on the media viewer, which is dark in both palettes.
+pub fn viewer_button(id: impl Into<ElementId>, path: &'static str, size: f32) -> Stateful<Div> {
+    let wash = |alpha: f32| theme::hexa(0xffffff, alpha);
+    round_button(id, path, size, [theme::dark::TEXT_DIM, theme::dark::TEXT, wash(0.07), wash(0.12)])
+}
+
+/// `colors`: the glyph at rest and pointed at, the fill pointed at and pressed.
+fn round_button(id: impl Into<ElementId>, path: &'static str, size: f32, colors: [Rgba; 4]) -> Stateful<Div> {
+    // An icon paints in its own color and inherits none, so it follows the
+    // pointer over the whole button through this group.
+    const GROUP: &str = "round-button";
+    let [rest, lit, hover, press] = colors;
     div()
         .id(id)
+        .group(GROUP)
         .map(tab_button)
         .size(px(size))
         .flex_none()
@@ -190,10 +206,52 @@ pub fn icon_button(id: impl Into<ElementId>, path: &'static str, size: f32) -> S
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_color(theme::text_dim())
-        .hover(|s| s.bg(theme::overlay(0.07)).text_color(theme::text()))
-        .active(|s| s.bg(theme::overlay(0.12)).opacity(0.8))
-        .child(svg().path(path).size(px((size * 0.56).round())).text_color(theme::text_dim()))
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(press).opacity(0.8))
+        .child(
+            svg()
+                .path(path)
+                .size(px((size * 0.56).round()))
+                .text_color(rest)
+                .group_hover(GROUP, move |s| s.text_color(lit)),
+        )
+}
+
+/// The small label shown when the pointer rests on a control, with the
+/// control's keyboard shortcut when it has one.
+struct Tip {
+    label: SharedString,
+    keys: &'static str,
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded(px(8.))
+            .bg(theme::raised())
+            .border_1()
+            .border_color(theme::edge())
+            .px(px(10.))
+            .py(px(5.))
+            .gap(px(8.))
+            .flex()
+            .items_center()
+            .text_size(px(12.))
+            .text_color(theme::text())
+            .child(self.label.clone())
+            .when(!self.keys.is_empty(), |tip| tip.child(div().flex_none().text_color(theme::text_dim()).child(self.keys)))
+    }
+}
+
+/// For `.tooltip(…)`: names a control that shows only an icon.
+pub fn tip(label: impl Into<SharedString> + 'static) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    keyed_tip(label.into(), "")
+}
+
+/// A [`tip`] that also shows the shortcut doing the same.
+pub fn keyed_tip(label: impl Into<SharedString> + 'static, keys: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let label = label.into();
+    move |_, cx| cx.new(|_| Tip { label: label.clone(), keys }).into()
 }
 
 /// Primary call-to-action button.

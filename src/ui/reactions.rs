@@ -5,7 +5,7 @@ use crate::store::{ReactionKind as Kind, Sending};
 use crate::theme::px;
 use gpui::{AnyElement, Div, ObjectFit, img};
 use std::sync::{Arc, LazyLock};
-use widgets::{badge, ic, icon, icon_button, tab_button};
+use widgets::{badge, ic, icon, icon_button, tab_button, tip};
 
 fn int(v: &Value) -> i64 {
     match v {
@@ -318,6 +318,7 @@ impl Hotline {
                 div()
                     .id("jump-reaction")
                     .map(tab_button)
+                    .tooltip(tip("Next Reaction"))
                     .size(px(40.))
                     .rounded_full()
                     .bg(theme::raised())

@@ -222,6 +222,15 @@ pub fn pin_inline(conversation_width: f32) -> bool {
     conversation_width >= PIN_INLINE_MIN
 }
 
+/// Below this width the header and the composer keep only their main buttons,
+/// so the chat's name and the text being written stay readable. The others
+/// move into the "…" and paperclip menus.
+pub const COMPACT_MAX: f32 = 420.;
+
+pub fn compact(conversation_width: f32) -> bool {
+    conversation_width < COMPACT_MAX
+}
+
 // ---------------------------------------------------------------------------
 // Telegram links
 // ---------------------------------------------------------------------------
@@ -779,6 +788,19 @@ mod tests {
         assert!(!pin_inline(conversation_width(900., false)));
         assert!(!pin_inline(conversation_width(crate::theme::THREE_COLUMN_MIN, true)));
         assert_eq!(conversation_width(100., true), 0.);
+    }
+
+    #[test]
+    fn smallest_window_folds_secondary_header_and_composer_buttons() {
+        // main.rs lets the window shrink to 720 points, which leaves 280 for
+        // the conversation: too little for every button and the text beside them.
+        let smallest = conversation_width(720., false);
+        assert_eq!(smallest, 280.);
+        assert!(compact(smallest));
+        // The default window, and the narrowest three columns, keep them all.
+        assert!(!compact(conversation_width(1120., false)));
+        assert!(!compact(conversation_width(crate::theme::THREE_COLUMN_MIN, true)));
+        assert!(!compact(COMPACT_MAX) && compact(COMPACT_MAX - 1.));
     }
 
     fn chat(username: &str, post: Option<i64>) -> Option<TgLink> {

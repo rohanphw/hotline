@@ -424,7 +424,7 @@ impl Hotline {
     }
 
     /// Polls may be made from the composer of this chat right now.
-    fn polls_can_create(&self, chat: &Chat) -> bool {
+    pub(super) fn polls_can_create(&self, chat: &Chat) -> bool {
         let Some(open) = self.store.open.as_ref().filter(|o| o.chat_id == chat.id) else { return false };
         // Comments take text only.
         let comments = open.thread.as_ref().is_some_and(|t| t.topic == 0);
@@ -889,6 +889,7 @@ impl Hotline {
                 .hover(|s| s.bg(theme::overlay(0.08)))
                 .active(|s| s.opacity(0.7))
                 .child(poll_glyph(theme::text_dim()))
+                .tooltip(tip("Poll"))
                 .on_click(cx.listener(|this, _, window, cx| this.polls_open_composer(window, cx)))
                 .into_any_element(),
         )

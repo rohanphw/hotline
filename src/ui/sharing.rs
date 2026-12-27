@@ -312,16 +312,35 @@ impl Hotline {
         if self.navigation_blocked() {
             return;
         }
-        let items = vec![
+        let mut items = vec![
             native_menu::Item::new("files", "Photo or File…", "paperclip"),
             native_menu::Item::new("location", "Location…", "location"),
             native_menu::Item::new("contact", "Contact…", "person.crop.circle"),
         ];
-        let shown = native_menu::popup(window, cx, items, |this, id, window, cx| match id {
-            "files" => this.pick_files(cx),
-            "location" => this.sharing_open_dialog(Kind::Location, window, cx),
-            "contact" => this.sharing_open_dialog(Kind::Contact, window, cx),
-            _ => {}
+        // Buttons a narrow composer has no room for (see `render_composer`).
+        let open = self.store.open.as_ref().map(|o| (o.chat_id, o.epoch));
+        if self.compact(window)
+            && let Some(chat) = open.and_then(|(id, _)| self.store.chats.get(&id))
+        {
+            if self.polls_can_create(chat) {
+                items.push(native_menu::Item::new("poll", "Poll…", "chart.bar"));
+            }
+            if !matches!(chat.kind, ChatKind::Secret { .. }) {
+                let reminders = super::schedule::saved_messages(self.store.me, chat.kind);
+                items.push(native_menu::Item::separator());
+                items.push(native_menu::Item::new("scheduled", super::schedule::queue_copy(reminders).title, "clock"));
+            }
+        }
+        let shown = native_menu::popup(window, cx, items, move |this, id, window, cx| {
+            let still_open = open.is_some_and(|(chat_id, epoch)| this.store.window_is(chat_id, epoch));
+            match id {
+                "files" => this.pick_files(cx),
+                "location" => this.sharing_open_dialog(Kind::Location, window, cx),
+                "contact" => this.sharing_open_dialog(Kind::Contact, window, cx),
+                "poll" if still_open => this.polls_open_composer(window, cx),
+                "scheduled" if still_open => this.open_schedule_queue(cx),
+                _ => {}
+            }
         });
         if !shown {
             self.pick_files(cx);

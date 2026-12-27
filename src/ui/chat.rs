@@ -25,6 +25,10 @@ const MEDIA_MAX_H: f32 = 380.;
 const ALBUM_GAP: f32 = 2.;
 /// Width of the image in a link preview card.
 const PREVIEW_W: f32 = 300.;
+/// Padding of a text bubble, both sides together.
+const BUBBLE_PAD: f32 = 26.;
+/// Media stops shrinking here, however narrow the conversation is.
+const ROOM_MIN: f32 = 120.;
 
 thread_local! {
     /// The open chat and its newest message as of the last render, to tell a
@@ -38,6 +42,7 @@ impl Hotline {
     pub(super) fn track_motion(&self) {
         let open = self.store.open.as_ref();
         motion::observe("open-chat", open.map(|o| o.chat_id as u64));
+        motion::observe("conversation", open.map(|o| conversation_key(o.chat_id, o.thread.as_ref().map(|t| t.thread_id))));
 
         let tail = open.and_then(|o| o.messages.last().map(|m| (o.chat_id, m.id)));
         let previous = TAIL.replace(tail);
@@ -148,14 +153,20 @@ impl Hotline {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(if loading { motion::pulse(label, "history-loading") } else { label.into_any_element() })
+                .child(if loading { motion::waiting(label, "history-loading") } else { label.into_any_element() })
                 .into_any_element()
         } else {
-            list(open.list.clone(), cx.processor(|this, ix: usize, _window, cx| this.render_message(ix, cx)))
+            list(open.list.clone(), cx.processor(|this, ix: usize, window, cx| this.render_message(ix, this.column_width(window), cx)))
                 .flex_1()
                 .w_full()
                 .into_any_element()
         };
+        // Switching chats or topics: only the messages ease in, in place. The
+        // header, composer and wallpaper around them are there at once.
+        let messages = motion::settle(
+            div().flex_1().min_h_0().w_full().flex().flex_col().child(messages),
+            ElementId::NamedInteger("messages".into(), conversation_key(chat_id, open.thread.as_ref().map(|t| t.thread_id))),
+        );
 
         // The list invalidates this region on scroll. Read its anchor here so
         // prepending older history keeps the date attached to the same row.
@@ -203,6 +214,7 @@ impl Hotline {
                         .hover(|s| s.bg(theme::badge_muted()))
                         .active(|s| s.opacity(0.75))
                         .child(icon(ic::CHEVRON_DOWN, 20., theme::text()))
+                        .tooltip(tip("Latest Messages"))
                         .on_click(cx.listener(|this, _, _, cx| this.jump_to_latest(cx))),
                 )
                 .when(chat.unread > 0 && open.thread.is_none(), |wrap| {
@@ -217,7 +229,10 @@ impl Hotline {
             div()
                 .absolute()
                 .right(px(18.))
-                .bottom(px(80.))
+                .bottom(px(20.))
+                // Clicks stop here instead of also reaching the photo or link
+                // underneath; scrolling still moves the messages.
+                .block_mouse_except_scroll()
                 .flex()
                 .flex_col()
                 .gap(px(12.))
@@ -225,6 +240,9 @@ impl Hotline {
                 .children(mention_jump)
                 .children(jump)
         });
+        // Anchored to the messages, not the pane: the composer grows with a
+        // reply, long text or a bot keyboard, and these must not cover it.
+        let messages = messages.children(floating);
 
         // In a roomy header the pinned preview sits in it, not under it.
         let pin_inline = self.pin_inline(window);
@@ -289,7 +307,7 @@ impl Hotline {
                     div()
                         .size_full()
                         .rounded(px(theme::RADIUS_PANEL - 6.))
-                        .bg(theme::hexa(0x0c0c0e, 0.88))
+                        .bg(theme::drop_veil())
                         .border_2()
                         .border_color(theme::accent_alpha(0.55))
                         .flex()
@@ -322,20 +340,22 @@ impl Hotline {
                 .children(self.render_now_playing(cx))
                 .child(self.render_topic_list(chat, window, cx))
                 .children(notice);
-            return motion::appear(pane, ElementId::NamedInteger("conversation".into(), chat_id as u64), motion::MEDIUM, 8.);
+            return pane.into_any_element();
         }
 
         // The wallpaper lies under everything, rounded like the panel it fills.
-        let wallpaper_id = ElementId::NamedInteger(look.wallpaper.key().into(), chat_id as u64);
-        let pane = pane
-            .children(super::appearance::backdrop(look.wallpaper, theme::RADIUS_PANEL, wallpaper_id))
+        // Choosing another one fades it in; opening another chat doesn't.
+        motion::observe("wallpaper", look.wallpaper.colors(false).map(u64::from));
+        let wallpaper_fade = motion::changed_in_place("wallpaper", motion::MEDIUM)
+            .then(|| ElementId::NamedInteger(look.wallpaper.key().into(), chat_id as u64));
+        pane
+            .children(super::appearance::backdrop(look.wallpaper, theme::RADIUS_PANEL, wallpaper_fade))
             .child(self.render_header(chat, window, cx))
             .children(self.render_find_bar(cx))
             .children(self.render_now_playing(cx))
             .children(if pin_inline { None } else { self.render_pinned_bar(chat, cx) })
             .child(messages)
             .child(self.render_composer(chat, window, cx))
-            .children(floating)
             .children(notice)
             .children(self.render_recorder_overlay())
             .children(self.render_picker(cx))
@@ -351,10 +371,8 @@ impl Hotline {
                 if accepts_files {
                     this.dropped(paths, cx);
                 }
-            }));
-
-        // Switching chats: the whole conversation fades and rises in.
-        motion::appear(pane, ElementId::NamedInteger("conversation".into(), chat_id as u64), motion::MEDIUM, 8.)
+            }))
+            .into_any_element()
     }
 
     fn render_header(&self, chat: &Chat, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -519,10 +537,14 @@ impl Hotline {
             .when(store.is_muted(chat) && thread.is_none(), |capsule| capsule.child(icon(ic::MUTE, 16., theme::text_faint())));
         // A header too narrow for it leaves the pinned preview to the bar below.
         let pinned = if self.pin_inline(window) { self.render_pinned_capsule(chat, cx) } else { None };
+        // Narrower still, search and calls move into the chat's own menu
+        // (a topic's menu doesn't have them), so the name stays readable.
+        let folded = self.compact(window) && topic.is_none();
         // More actions: the topic's menu in a topic, else the chat's.
         let more = match topic {
             Some(topic) => self.topic_header_button(chat_id, topic, cx),
             None => icon_button("header-more", ic::MORE, 34.)
+                .tooltip(tip("More"))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -530,6 +552,14 @@ impl Hotline {
                         this.open_chat_header_menu(chat_id, event, window, cx);
                     }),
                 )
+                // Enter or Space on the focused button. AppKit's menu opens at
+                // the pointer, so the keyboard gets the one it can walk, here.
+                .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                    if matches!(event, gpui::ClickEvent::Keyboard(_)) {
+                        this.menu = Some(Menu { position: event.position(), target: MenuTarget::Chat(chat_id) });
+                        cx.notify();
+                    }
+                }))
                 .into_any_element(),
         };
         let actions = header_capsule()
@@ -571,7 +601,7 @@ impl Hotline {
             })
             .when_some(
                 match chat.kind {
-                    ChatKind::Private { user_id } if thread.is_none() && self.can_call(user_id) => Some(user_id),
+                    ChatKind::Private { user_id } if thread.is_none() && !folded && self.can_call(user_id) => Some(user_id),
                     _ => None,
                 },
                 |bar, user_id| {
@@ -584,10 +614,12 @@ impl Hotline {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .child(
                                 icon_button("header-call", ic::PHONE, 34.)
+                                    .tooltip(tip("Call"))
                                     .on_click(cx.listener(move |this, _, _, cx| this.start_call(user_id, false, cx))),
                             )
                             .child(
                                 icon_button("header-video", ic::VIDEO, 34.)
+                                    .tooltip(tip("Video Call"))
                                     .on_click(cx.listener(move |this, _, _, cx| this.start_call(user_id, true, cx))),
                             ),
                     )
@@ -596,11 +628,13 @@ impl Hotline {
             .when(saved && thread.is_none(), |bar| {
                 bar.child(
                     icon_button("header-saved", ic::FOLDER, 34.)
+                        .tooltip(tip("Browse Saved Messages"))
                         .on_click(cx.listener(|this, _, window, cx| this.open_saved(window, cx))),
                 )
             })
-            .when(self.pins_here(), |bar| bar.child(
+            .when(self.pins_here() && !folded, |bar| bar.child(
                 icon_button("header-search", ic::SEARCH, 34.)
+                    .tooltip(keyed_tip("Search in Chat", "⌘F"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_find(window, cx))),
             ))
             .child(more);
@@ -640,6 +674,12 @@ impl Hotline {
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
         let editing_caption = self.editing.and_then(|id| store.find_message(id)).is_some_and(|m| !m.is_text());
         let empty = self.composer.read(cx).is_empty() && !editing_caption;
+        motion::observe("send-glyph", Some((empty as u64) << 1 | self.editing.is_some() as u64));
+        // In a narrow conversation the poll and schedule buttons move into the
+        // paperclip's menu: beside them the text would get a few letters a
+        // line. Comments have no paperclip, so there they stay.
+        let folded = self.compact(window) && !in_thread;
+        let reminders = super::schedule::saved_messages(self.store.me, chat.kind);
 
         let context = self.editing.or(self.reply_to).and_then(|id| store.find_message(id)).map(|message| {
             let editing = self.editing.is_some();
@@ -675,7 +715,7 @@ impl Hotline {
                         .bg(theme::accent_alpha(0.1))
                         .child(reply_block(store, media.as_ref(), Some(&message.content), label, theme::accent(), line, theme::text_dim())),
                 )
-                .child(icon_button("cancel-context", ic::CLOSE, 30.).on_click(cx.listener(|this, _, _, cx| this.cancel_compose_mode(cx))));
+                .child(icon_button("cancel-context", ic::CLOSE, 30.).tooltip(keyed_tip(if editing { "Cancel Edit" } else { "Cancel Reply" }, "esc")).on_click(cx.listener(|this, _, _, cx| this.cancel_compose_mode(cx))));
             // Rises into place; replays when the target message or mode changes.
             let key = message.id as u64 ^ if editing { 1 << 63 } else { 0 };
             motion::appear(bar, ElementId::NamedInteger("compose-context".into(), key), motion::FAST, 8.)
@@ -715,7 +755,7 @@ impl Hotline {
                     .gap(px(8.))
                     .children(self.bot_controls(chat, cx))
                     .when(!in_thread && self.editing.is_none(), |row| {
-                        row.child(icon_button("attach", ic::ATTACH, 40.).on_click(cx.listener(|this, _, window, cx| this.sharing_attach_menu(window, cx))))
+                        row.child(icon_button("attach", ic::ATTACH, 40.).tooltip(tip("Attach")).on_click(cx.listener(|this, _, window, cx| this.sharing_attach_menu(window, cx))))
                     })
                     .child(
                         div()
@@ -736,14 +776,16 @@ impl Hotline {
                             .child(div().flex_1().min_w_0().child(self.composer.clone()))
                             // Stickers and GIFs; not while editing a message.
                             .when(self.editing.is_none(), |field| {
+                                let poll = (!folded).then(|| self.polls_compose_button(chat, cx)).flatten();
                                 field
-                                    .children(self.polls_compose_button(chat, cx).map(|b| div().flex_none().h(px(20.)).flex().items_center().child(b)))
+                                    .children(poll.map(|b| div().flex_none().h(px(20.)).flex().items_center().child(b)))
                                     .child(div().flex_none().h(px(20.)).flex().items_center().mr(px(-6.)).child(self.picker_button(cx)))
                             }),
                     )
-                    .when(self.editing.is_none() && !matches!(chat.kind, ChatKind::Secret { .. }), |row| {
+                    .when(self.editing.is_none() && !folded && !matches!(chat.kind, ChatKind::Secret { .. }), |row| {
                         row.child(
                             icon_button("scheduled-messages", ic::CLOCK, 40.)
+                                .tooltip(tip(super::schedule::queue_copy(reminders).title))
                                 .on_click(cx.listener(|this, _, _, cx| this.open_schedule_queue(cx))),
                         )
                     })
@@ -764,16 +806,25 @@ impl Hotline {
                                 if empty {
                                     button.bg(theme::field()).child(icon(ic::SEND, 18., theme::text_faint()))
                                 } else {
+                                    // Lifts in as typing turns the microphone into
+                                    // this button; further typing leaves it alone,
+                                    // and so does opening a chat with a draft.
+                                    let glyph = icon(if self.editing.is_some() { ic::CHECK } else { ic::SEND }, 18., gpui::white());
+                                    let glyph = if motion::changed_in_place("send-glyph", motion::FAST) {
+                                        motion::appear(glyph, ("send-glyph", self.editing.is_some() as usize), motion::FAST, 5.)
+                                    } else {
+                                        glyph.into_any_element()
+                                    };
                                     button
                                         .bg(theme::accent_gradient())
                                         .cursor_pointer()
                                         .hover(|s| s.opacity(0.9))
                                         .active(|s| s.opacity(0.7))
-                                        .child(icon(if self.editing.is_some() { ic::CHECK } else { ic::SEND }, 18., gpui::white()))
+                                        .child(glyph)
                                 }
                             })
-                            .when_some(super::schedule::send_tooltip(super::schedule::saved_messages(self.store.me, chat.kind), self.editing.is_some(), empty), |button, hint| {
-                                button.tooltip(move |_, cx| cx.new(|_| SendHint(hint)).into())
+                            .when_some(super::schedule::send_tooltip(reminders, self.editing.is_some(), empty), |button, hint| {
+                                button.tooltip(tip(hint))
                             })
                             .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, _, cx| {
                                 if this.editing.is_none() {
@@ -791,7 +842,8 @@ impl Hotline {
 
     // -- messages -----------------------------------------------------------
 
-    fn render_message(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+    /// `column_width` is that of the conversation, in interface points.
+    fn render_message(&self, ix: usize, column_width: f32, cx: &mut Context<Self>) -> AnyElement {
         let store = &self.store;
         let empty = || div().into_any_element();
         let Some(open) = &store.open else { return empty() };
@@ -885,9 +937,10 @@ impl Hotline {
         // Channels show every post on the left, like a feed.
         let outgoing = message.outgoing && !chat.is_channel();
         let show_avatars = chat.is_group() && !outgoing;
-        let bubble = self.render_bubble(chat, message, album, outgoing, first_in_group && show_avatars, last_in_group, cx);
-
         let picking = self.bulk_live();
+        let room = bubble_room(column_width, show_avatars, picking);
+        let bubble = self.render_bubble(chat, message, album, outgoing, first_in_group && show_avatars, last_in_group, room, cx);
+
         let picked = picking && album.iter().any(|m| self.bulk_has(m.id));
         let mut row = div().flex().items_end().gap(px(8.)).when(outgoing, |r| r.justify_end()).when(picked, |r| {
             r.rounded(px(12.)).bg(theme::accent_soft())
@@ -1038,6 +1091,8 @@ impl Hotline {
         outgoing: bool,
         show_name: bool,
         tail: bool,
+        // Widest the bubble can be here: media is sized to it.
+        room: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let store = &self.store;
@@ -1088,7 +1143,8 @@ impl Hotline {
                     div()
                         .id(element_id("message-time"))
                         .child(SharedString::from(util::clock(date)))
-                        .tooltip(move |_, cx| cx.new(|_| Timestamp(date)).into())
+                        // Worked out only when it is shown.
+                        .tooltip(move |window, cx| tip(util::full_timestamp(date))(window, cx))
                 })
                 .when_some(state, |f, (path, color)| f.child(icon(path, 14., color)))
         };
@@ -1228,7 +1284,7 @@ impl Hotline {
                     Some(preview) => {
                         let emoji = stickers::inline_emoji(store, text, (id, "text"));
                         header.push(linked_text(self, view.clone(), message, text, outgoing, emoji));
-                        header.push(self.link_preview(preview, outgoing, element_id("preview"), opener.clone()));
+                        header.push(self.link_preview(preview, outgoing, PREVIEW_W.min(room - BUBBLE_PAD), element_id("preview"), opener.clone()));
                         header.push(div().flex().justify_end().child(footer(false)).into_any_element());
                     }
                     None => header.push(text_block(text, "text").into_any_element()),
@@ -1239,10 +1295,13 @@ impl Hotline {
                 // Media stands by itself, never on the bubble's colour.
                 bare = true;
                 let media = match &message.content {
-                    _ if album.len() > 1 => self.album_grid(album, element_id("album"), cx),
-                    Content::Photo { picture, .. } => self.media(id, picture.as_ref(), None, None, element_id("photo"), cx),
+                    _ if album.len() > 1 => self.album_grid(album, room, element_id("album"), cx),
+                    Content::Photo { picture, .. } => self.media(id, picture.as_ref(), None, None, room, element_id("photo"), cx),
                     // GIFs play by themselves, silently and on repeat.
-                    Content::Video { thumb, file, gif: true, .. } => self.gif_media(thumb.as_ref(), *file, element_id("video"), id, cx),
+                    Content::Video { thumb, file, gif: true, .. } => {
+                        narrow_video(self.gif_media(thumb.as_ref(), *file, element_id("video"), id, cx), thumb.as_ref(), room)
+                    }
+                    Content::Video { thumb, .. } => narrow_video(self.video_tile(message, element_id("video"), cx), thumb.as_ref(), room),
                     _ => self.video_tile(message, element_id("video"), cx),
                 };
                 let below = album.iter().any(|m| !m.reactions.is_empty() || m.replies.is_some());
@@ -1595,6 +1654,8 @@ impl Hotline {
         &self,
         preview: &LinkPreview,
         outgoing: bool,
+        // Width of the card, unless longer text beside it makes it wider.
+        card: f32,
         id: ElementId,
         open: impl Fn(&SharedString, bool, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
@@ -1655,7 +1716,7 @@ impl Hotline {
 
         let body = match &preview.picture {
             Some(picture) if preview.large => {
-                let (_, h) = fit(picture.width, picture.height, PREVIEW_W, 240.);
+                let (_, h) = fit(picture.width, picture.height, card, 240.);
                 div().flex().flex_col().gap(px(7.)).child(text).child(image(picture, None, h))
             }
             Some(picture) => div().flex().items_start().gap(px(10.)).child(text).child(image(picture, Some(54.), 54.)),
@@ -1667,7 +1728,7 @@ impl Hotline {
             .id(id)
             .mt(px(5.))
             .mb(px(2.))
-            .min_w(px(PREVIEW_W))
+            .min_w(px(card))
             .flex()
             .rounded(px(theme::RADIUS_INSET))
             .overflow_hidden()
@@ -1687,6 +1748,7 @@ impl Hotline {
         picture: Option<&Picture>,
         file: Option<i32>,
         label: Option<SharedString>,
+        room: f32,
         id: ElementId,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -1694,7 +1756,7 @@ impl Hotline {
         let path = picture.and_then(|p| store.file_path(p.file));
         // Not here yet (held by the download rules, or a spoiler): a click fetches it.
         let fetch = picture.map(|p| p.file).filter(|_| path.is_none());
-        let (w, h) = photo_size(picture, path.as_deref());
+        let (w, h) = within(photo_size(picture, path.as_deref()), room);
         // Corners follow the chat's bubble shape.
         let radius = px(super::appearance::current().media_radius());
         let image: Option<AnyElement> = match (&path, picture.and_then(|p| p.mini.clone())) {
@@ -1774,8 +1836,9 @@ impl Hotline {
             }))
     }
 
-    /// An album as one tight grid, its items in order.
-    fn album_grid(&self, album: &[Message], id: ElementId, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// An album as one tight grid, its items in order, scaled down as a whole
+    /// where there is less room than it asks for.
+    fn album_grid(&self, album: &[Message], room: f32, id: ElementId, cx: &mut Context<Self>) -> Stateful<Div> {
         let sizes: Vec<(f32, f32)> = album
             .iter()
             .map(|m| match &m.content {
@@ -1783,8 +1846,11 @@ impl Hotline {
                 _ => (0., 0.),
             })
             .collect();
-        let (cells, (width, height)) = album_layout(&sizes);
-        let tiles: Vec<_> = album.iter().zip(cells).map(|(message, cell)| self.album_tile(message, cell, (width, height), cx)).collect();
+        let (cells, size) = album_layout(&sizes);
+        let (width, height) = within(size, room);
+        let scale = width / size.0;
+        let tiles: Vec<_> =
+            album.iter().zip(cells).map(|(message, cell)| self.album_tile(message, cell.map(|v| v * scale), (width, height), cx)).collect();
         div().id(id).relative().flex_none().w(px(width)).h(px(height)).children(tiles)
     }
 
@@ -2075,6 +2141,46 @@ impl Hotline {
         }
     }
 
+    /// The open chat's header buttons a narrow header has no room for, as rows
+    /// of the in-app menu. The native one adds its own (`open_chat_header_menu`).
+    fn folded_actions(&self, id: i64, window: &Window) -> Vec<(&'static str, &'static str, &'static str)> {
+        let here = self.store.open.as_ref().is_some_and(|open| open.chat_id == id);
+        // A topic's header keeps its search button.
+        if !here || !self.compact(window) || self.shown_topic().is_some() {
+            return Vec::new();
+        }
+        let mut actions = Vec::new();
+        if self.pins_here() {
+            actions.push(("find", "Search", ic::SEARCH));
+        }
+        if self.folded_callee(id).is_some() {
+            actions.push(("call", "Call", ic::PHONE));
+            actions.push(("video-call", "Video Call", ic::VIDEO));
+        }
+        actions
+    }
+
+    fn folded_callee(&self, id: i64) -> Option<i64> {
+        match self.store.chats.get(&id)?.kind {
+            ChatKind::Private { user_id } if self.can_call(user_id) => Some(user_id),
+            _ => None,
+        }
+    }
+
+    fn folded_action(&mut self, id: i64, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        cx.notify();
+        // Only for the chat the menu was opened on.
+        if self.store.open.as_ref().is_none_or(|open| open.chat_id != id) {
+            return;
+        }
+        if key == "find" {
+            self.open_find(window, cx);
+        } else if let Some(user_id) = self.folded_callee(id) {
+            self.start_call(user_id, key == "video-call", cx);
+        }
+    }
+
     pub(super) fn render_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.menu?;
         if !self.call_in_front() && self.viewer.is_none() && !self.keyboard.popup.contains_focused(window, cx) {
@@ -2127,8 +2233,13 @@ impl Hotline {
                 }
             }
             MenuTarget::Chat(id) => {
-                for (key, title, _, icon) in self.chat_menu_items(id)? {
+                for (key, title, icon) in self.folded_actions(id, window) {
                     panel = panel.child(menu_item(key, icon, title, false).on_click(cx.listener(move |this, _, window, cx| {
+                        this.folded_action(id, key, window, cx);
+                    })));
+                }
+                for (key, title, _, icon) in self.chat_menu_items(id)? {
+                    panel = panel.child(menu_item(key, icon, title, super::sidebar::destructive(key)).on_click(cx.listener(move |this, _, window, cx| {
                         this.chat_menu_action(id, key, window, cx);
                     })));
                 }
@@ -2537,6 +2648,63 @@ fn fit(width: f32, height: f32, max_w: f32, max_h: f32) -> (f32, f32) {
     ((width * scale).max(1.), (height * scale).max(1.))
 }
 
+/// One value per chat, and per topic or comment thread in it.
+fn conversation_key(chat_id: i64, thread: Option<i64>) -> u64 {
+    chat_id as u64 ^ (thread.unwrap_or(0) as u64).rotate_left(32)
+}
+
+/// Width left for a bubble in a conversation `column` points wide: the row's
+/// padding, the sender's picture and the selection mark take theirs.
+fn bubble_room(column: f32, avatars: bool, picking: bool) -> f32 {
+    let taken = 32. + if avatars { 40. } else { 0. } + if picking { 30. } else { 0. };
+    (column - taken).max(ROOM_MIN)
+}
+
+/// A size no wider than `room`, scaled as a whole so the picture is not cropped.
+fn within((w, h): (f32, f32), room: f32) -> (f32, f32) {
+    if w <= room { (w, h) } else { (room, (h * room / w).max(1.)) }
+}
+
+/// Video and GIF tiles size themselves for a roomy conversation; where there
+/// is less room this scales them down.
+fn narrow_video(tile: Stateful<Div>, thumb: Option<&Picture>, room: f32) -> Stateful<Div> {
+    let size = thumb.map_or((240., 160.), |p| fit(p.width, p.height, MEDIA_MAX_W, MEDIA_MAX_H));
+    if size.0 <= room {
+        return tile;
+    }
+    let (w, h) = within(size, room);
+    tile.w(px(w)).h(px(h))
+}
+
+#[test]
+fn media_shrinks_to_a_narrow_conversation_in_proportion() {
+    // Roomy: nothing changes.
+    assert_eq!(bubble_room(560., true, true), 458.);
+    assert_eq!(within((320., 180.), 458.), (320., 180.));
+    // The smallest window leaves a 280 point column at 100%.
+    let room = bubble_room(280., false, false);
+    assert_eq!(room, 248.);
+    assert_eq!(within((320., 160.), room), (248., 124.));
+    assert_eq!(within((38., 380.), room), (38., 380.));
+    assert_eq!(bubble_room(280., true, false), 208.);
+    // Zoomed far in, it stops at a size that can still be made out.
+    assert_eq!(bubble_room(40., true, true), ROOM_MIN);
+}
+
+#[test]
+fn topics_and_threads_are_conversations_of_their_own() {
+    let forum = -1001234567890;
+    let keys = [
+        conversation_key(forum, None),
+        conversation_key(forum, Some(1)),
+        conversation_key(forum, Some(7 << 20)),
+        conversation_key(5, None),
+    ];
+    for (ix, key) in keys.iter().enumerate() {
+        assert!(!keys[..ix].contains(key));
+    }
+}
+
 #[test]
 fn sent_photo_keeps_its_size_caption_and_local_file_in_demo() {
     use serde_json::json;
@@ -2565,40 +2733,6 @@ fn photo_without_dimensions_recovers_after_download() {
     assert_eq!(photo_size(Some(&p), store.file_path(p.file).as_deref()), (320., 180.));
     assert_eq!(fit(100., 1000., 320., 380.), (38., 380.));
     assert_eq!(fit(1000., 100., 320., 380.), (320., 32.));
-}
-
-struct SendHint(&'static str);
-
-impl Render for SendHint {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .rounded(px(8.))
-            .bg(theme::raised())
-            .border_1()
-            .border_color(theme::edge())
-            .px(px(10.))
-            .py(px(5.))
-            .text_size(px(12.))
-            .text_color(theme::text())
-            .child(self.0)
-    }
-}
-
-struct Timestamp(i64);
-
-impl Render for Timestamp {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .rounded(px(8.))
-            .bg(theme::raised())
-            .border_1()
-            .border_color(theme::edge())
-            .px(px(10.))
-            .py(px(5.))
-            .text_size(px(12.))
-            .text_color(theme::text())
-            .child(util::full_timestamp(self.0))
-    }
 }
 
 /// The line under a poll's question: what kind of poll it is.

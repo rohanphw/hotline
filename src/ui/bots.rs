@@ -68,27 +68,10 @@ fn keyboard_has(markup: &Value, button: &Value) -> bool {
         .is_some_and(|rows| rows.iter().filter_map(Value::as_array).flatten().any(|b| b == button))
 }
 
-struct BotTooltip(&'static str);
-
-impl Render for BotTooltip {
-    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .rounded(px(8.))
-            .bg(theme::raised())
-            .border_1()
-            .border_color(theme::edge())
-            .px(px(10.))
-            .py(px(5.))
-            .text_size(px(12.))
-            .text_color(theme::text())
-            .child(self.0)
-    }
-}
-
 fn control(id: &'static str, path: &'static str, label: &'static str, selected: bool) -> Stateful<Div> {
     icon_button(id, path, 40.)
         .when(selected, |button| button.bg(theme::accent_soft()))
-        .tooltip(move |_, cx| cx.new(|_| BotTooltip(label)).into())
+        .tooltip(tip(label))
 }
 
 fn command_row(id: impl Into<gpui::ElementId>, title: impl Into<SharedString>, detail: impl Into<SharedString>) -> Stateful<Div> {
@@ -547,7 +530,8 @@ impl Hotline {
         });
         Some(
             div()
-                .id("bot-keys")
+                // Per chat, so another bot's keyboard starts at its top.
+                .id(("bot-keys", id as u64))
                 .max_h(px(170.))
                 .overflow_y_scroll()
                 .text_size(px(14.))

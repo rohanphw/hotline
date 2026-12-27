@@ -182,6 +182,60 @@ impl State {
     }
 }
 
+/// Chat rows kept on screen while a narrower query waits for TDLib, so typing
+/// doesn't blank the list. Only drawn and clicked: the keyboard, Enter and
+/// range selection read `Hotline::results`, which stays TDLib's own answer.
+#[derive(Debug, Default)]
+pub(super) struct Held {
+    ids: Vec<i64>,
+    waiting: usize,
+}
+
+impl Held {
+    /// Rows for `query`, out of those on screen for `previous`. Nothing is held
+    /// unless the query only got longer. `replies` is how many answers are due.
+    pub(super) fn narrow<'t>(
+        &self,
+        results: &[i64],
+        previous: &str,
+        query: &str,
+        replies: usize,
+        title: impl Fn(i64) -> Option<&'t str>,
+    ) -> Self {
+        let mut ids = Vec::new();
+        if !previous.is_empty() && query.to_lowercase().starts_with(&previous.to_lowercase()) {
+            ids.extend(self.shown(results).iter().copied().filter(|id| title(*id).is_some_and(|title| title_matches(title, query))));
+        }
+        Self { ids, waiting: replies }
+    }
+
+    /// The chat rows to draw: TDLib's as soon as there are any.
+    pub(super) fn shown<'a>(&'a self, results: &'a [i64]) -> &'a [i64] {
+        if results.is_empty() { &self.ids } else { results }
+    }
+
+    pub(super) fn active(&self) -> bool {
+        !self.ids.is_empty()
+    }
+
+    /// One answer (or failure) arrived. Held rows go once there are real ones,
+    /// or once every search has come back without any.
+    pub(super) fn settle(&mut self, found: bool) {
+        self.waiting = self.waiting.saturating_sub(1);
+        if found || self.waiting == 0 {
+            self.ids.clear();
+        }
+    }
+}
+
+/// Every word of `query` starts a word of `title`, ignoring case.
+fn title_matches(title: &str, query: &str) -> bool {
+    let title = title.to_lowercase();
+    query.to_lowercase().split_whitespace().all(|word| {
+        title.match_indices(word).any(|(at, _)| !title[..at].chars().next_back().is_some_and(char::is_alphanumeric))
+    })
+}
+
 pub(super) fn request(query: &str, offset: &str) -> Value {
     json!({
         "@type": "searchMessages",
@@ -391,7 +445,13 @@ impl Hotline {
         if !matches!(key, "up" | "down" | "enter") {
             return false;
         }
+        // Held rows can't be picked, and must not be skipped over into the
+        // messages below them either. Wait for the real ones.
+        if self.held.active() && self.global.cursor.is_none() {
+            return false;
+        }
         let chat_count = self.results.as_ref().map(|ids| ids.len()).unwrap_or(0);
+        let shown_count = self.held.shown(self.results.as_deref().unwrap_or_default()).len();
         let chat_index = self.keyboard.cursor.and_then(|id| self.results.as_ref().and_then(|ids| ids.iter().position(|chat| *chat == id)));
         match arrow(chat_count, chat_index, self.global.hits.len(), self.global.cursor, key) {
             Arrow::Passthrough => false,
@@ -406,7 +466,7 @@ impl Hotline {
             }
             Arrow::Move(ix) => {
                 self.global.cursor = Some(ix);
-                self.chats_scroll.scroll_to_item(chat_count + ix, ScrollStrategy::Center);
+                self.chats_scroll.scroll_to_item(shown_count + ix,ScrollStrategy::Center);
                 cx.stop_propagation();
                 cx.notify();
                 true
@@ -613,6 +673,66 @@ mod tests {
         assert!(missing.hits.is_empty());
         assert!(missing.exhausted);
         assert!(!missing.failed);
+    }
+
+    fn title(id: i64) -> Option<&'static str> {
+        match id {
+            1 => Some("Design Team"),
+            2 => Some("Dana Ode"),
+            3 => Some("Old Desk"),
+            4 => Some("Undead"),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn titles_match_on_word_prefixes() {
+        assert!(title_matches("Design Team", "des"));
+        assert!(title_matches("Design Team", "TE"));
+        assert!(title_matches("Design Team", "team des"));
+        assert!(title_matches("(Work) chat", "work"));
+        assert!(title_matches("Женя Ли", "жен"));
+        assert!(!title_matches("Design Team", "sign"));
+        assert!(!title_matches("Design Team", "des x"));
+        // Literal, never a pattern.
+        assert!(!title_matches("Design Team", "d.s"));
+    }
+
+    #[test]
+    fn narrowing_holds_matching_rows_in_order_until_real_ones_land() {
+        // 4 only contains the text, 9 is not a known chat.
+        let mut held = Held::default().narrow(&[3, 4, 1, 9, 2], "d", "de", 3, title);
+        assert_eq!(held.shown(&[]), [3, 1]);
+        assert!(held.active());
+        // An empty answer or a failure decides nothing while others are due.
+        held.settle(false);
+        assert_eq!(held.shown(&[]), [3, 1]);
+        // Real rows replace the held ones outright, in TDLib's order.
+        held.settle(true);
+        assert!(!held.active());
+        assert_eq!(held.shown(&[1, 7]), [1, 7]);
+        assert!(held.shown(&[]).is_empty());
+    }
+
+    #[test]
+    fn held_rows_carry_across_fast_typing_and_go_when_nothing_is_found() {
+        let held = Held::default().narrow(&[3, 1, 2], "d", "de", 3, title);
+        let mut held = held.narrow(&[], "de", "Des", 3, title);
+        assert_eq!(held.shown(&[]), [3, 1]);
+        for _ in 0..2 {
+            held.settle(false);
+            assert!(held.active());
+        }
+        held.settle(false);
+        assert!(held.shown(&[]).is_empty());
+        assert!(!held.active());
+    }
+
+    #[test]
+    fn only_a_narrower_query_holds_rows() {
+        for (previous, query) in [("", "d"), ("des", "de"), ("old", "des")] {
+            assert!(!Held::default().narrow(&[1, 2, 3], previous, query, 3, title).active(), "{previous} -> {query}");
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ use gpui::{Context, ListState, MouseDownEvent, Rgba, Window};
 use serde_json::{Map, Value, json};
 
 use super::{Hotline, Menu, MenuTarget, native_menu};
-use crate::theme;
+use crate::{store::ChatKind, theme};
 
 pub(super) use picker::Picker;
 pub(super) use view::backdrop;
@@ -454,7 +454,8 @@ impl Hotline {
         });
     }
 
-    /// The chat header's menu: the chat's actions plus its theme.
+    /// The chat header's menu: the chat's actions plus its theme. In a narrow
+    /// conversation it starts with the buttons the header had no room for.
     pub(super) fn open_chat_header_menu(
         &mut self,
         id: i64,
@@ -463,13 +464,31 @@ impl Hotline {
         cx: &mut Context<Self>,
     ) {
         let Some(actions) = self.chat_menu_items(id) else { return };
+        let mut folded = Vec::new();
+        let mut callee = None;
+        if self.compact(window) {
+            if self.pins_here() {
+                folded.push(native_menu::Item::new("find", "Search", "magnifyingglass"));
+            }
+            callee = match self.store.chats.get(&id).map(|chat| chat.kind) {
+                Some(ChatKind::Private { user_id }) if self.can_call(user_id) => Some(user_id),
+                _ => None,
+            };
+            if callee.is_some() {
+                folded.push(native_menu::Item::new("call", "Call", "phone"));
+                folded.push(native_menu::Item::new("video-call", "Video Call", "video"));
+            }
+            if !folded.is_empty() {
+                folded.push(native_menu::Item::separator());
+            }
+        }
         let chosen = self.prefs.chat_style.chat_theme(self.store.me, id);
         let at = actions.iter().position(|(key, ..)| *key == "clear-history").unwrap_or(actions.len());
         let mut items: Vec<native_menu::Item> = actions
             .into_iter()
             .map(|(key, title, symbol, _)| {
                 let item = native_menu::Item::new(key, title, symbol);
-                if matches!(key, "clear-history" | "delete-chat") { item.destructive() } else { item }
+                if super::sidebar::destructive(key) { item.destructive() } else { item }
             })
             .collect();
         let check = |on: bool| if on { "checkmark" } else { "" };
@@ -491,10 +510,16 @@ impl Hotline {
             None => "Chat Theme".to_string(),
         };
         items.insert(at, native_menu::Item::new("theme", title, "paintpalette").submenu(themes));
-        if !native_menu::popup(window, cx, items, move |this, key, window, cx| {
-            if key == THEME_CUSTOM {
-                this.open_colour_picker(picker::Target::Chat(id), window, cx);
-                return;
+        folded.append(&mut items);
+        if !native_menu::popup(window, cx, folded, move |this, key, window, cx| {
+            // Tracking the menu takes a while: act only on the chat it was for.
+            let still_open = this.store.open.as_ref().is_some_and(|open| open.chat_id == id);
+            match (key, callee) {
+                (THEME_CUSTOM, _) => return this.open_colour_picker(picker::Target::Chat(id), window, cx),
+                ("find", _) if still_open => return this.open_find(window, cx),
+                ("call", Some(user_id)) if still_open => return this.start_call(user_id, false, cx),
+                ("video-call", Some(user_id)) if still_open => return this.start_call(user_id, true, cx),
+                _ => {}
             }
             match theme_choice(key) {
                 Some(theme) => this.set_chat_theme(id, theme, cx),

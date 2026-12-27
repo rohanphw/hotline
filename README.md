@@ -80,6 +80,27 @@ number, quit Hotline and replace the copy in Applications manually.
 - **Groups and channels** — Create groups and channels, manage members and
   topics, pin messages and follow `t.me` links inside Hotline.
 
+### Telegram links
+
+**Settings → General → Telegram Links** shows which app macOS uses for
+`tg://` links, the ones web pages use to open a Telegram app. Choose Hotline,
+another installed Telegram app or **Ask Every Time**. Nothing changes until you
+choose, and macOS may ask you to confirm.
+
+Ask Every Time makes Hotline the default app, then lists your installed
+Telegram apps for each link. The link goes only to the app you pick. If App
+Lock is on, Hotline asks after you unlock it. If you switch accounts before
+choosing, the link is dropped.
+
+When Hotline receives a `tg://` link it can't open, it offers your other
+installed Telegram apps, with Cancel first. The link goes nowhere unless you
+pick one.
+
+Links to `t.me` are ordinary web links. macOS opens them in your browser or an
+associated app, and Hotline never changes your default browser. To open one in
+Hotline, copy it and choose **Open** next to **Open a copied link**.
+Pages on `t.me` also offer a button that uses a `tg://` link.
+
 ## Media and calls
 
 - Right-click an open photo to save it, copy it, jump to the original message
@@ -152,6 +173,10 @@ Mini Apps do not yet support full screen or embedded checkout. Hotline
 supports Stars invoices in bot chats. Other payment providers may require
 a browser or an official Telegram app. Bot location requests use coordinates
 you enter manually.
+
+Hotline opens links to chats, posts, profiles and invitations. It does not open
+bot start, sticker set, proxy, share or login links from other apps. While
+locked it keeps only the latest link.
 
 Hotline does not yet support music shuffle, editing published stories,
 self-destructing photos in secret chats or changing the interface language.
