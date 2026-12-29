@@ -1978,6 +1978,21 @@ impl Hotline {
             .into_any_element()
     }
 
+    /// Inline code was clicked: copy it, unless the message changed or may no
+    /// longer be copied since it was drawn as `text`.
+    fn copy_code(&mut self, chat_id: i64, id: i64, text: &str, span: &std::ops::Range<usize>, cx: &mut Context<Self>) {
+        let Some(message) = self.store.find_message(id).filter(|m| m.chat_id == chat_id) else { return };
+        let front = self.account_active && !self.app_lock.locked;
+        let idle = self.plain_press && self.menu.is_none() && self.selection.is_none() && !self.bulk_live();
+        let protected = self.store.chats.get(&chat_id).is_none_or(|chat| chat.protected);
+        if !may_copy_code(front, idle, protected, self.message_props(message).copy) {
+            return;
+        }
+        let Some(code) = message.code_slice(text, span).map(str::to_string) else { return };
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(code));
+        self.show_notice("Copied", cx);
+    }
+
     // -- overlays -----------------------------------------------------------
 
     fn open_message_menu(&mut self, id: i64, position: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
@@ -2416,12 +2431,18 @@ fn linked_text(
     // "@name" in the text is a mention: it shows the profile.
     let targets: Vec<(SharedString, bool)> =
         links.iter().map(|(range, url)| (url.clone(), text.text[range.clone()].starts_with('@'))).collect();
-    let ranges: Vec<_> = links.into_iter().map(|(range, _)| range).collect();
+    let mut ranges: Vec<_> = links.into_iter().map(|(range, _)| range).collect();
+    // Inline code copies on click. Its ranges follow the links' and are whole
+    // entities, never the segments drawn above.
+    let codes = if selectable { text.code_spans() } else { Vec::new() };
+    ranges.extend(codes.iter().cloned());
     let layout = styled.layout().clone();
     let child = if ranges.is_empty() {
         styled.into_any_element()
     } else {
         let target_view = view.clone();
+        let chat_id = message.chat_id;
+        let shown = text.text.clone();
         InteractiveText::new(ElementId::NamedInteger("message-text".into(), id as u64), styled)
             .on_click(ranges, move |ix, _, cx| {
                 if let Some((url, mention)) = targets.get(ix) {
@@ -2430,6 +2451,8 @@ fn linked_text(
                             this.open_link(url, *mention, cx);
                         }
                     }).ok();
+                } else if let Some(span) = codes.get(ix - targets.len()) {
+                    target_view.update(cx, |this, cx| this.copy_code(chat_id, id, &shown, span, cx)).ok();
                 }
             })
             .into_any_element()
@@ -2444,6 +2467,12 @@ fn linked_text(
     }
     let active = this.selection.as_ref().is_some_and(|s| s.id == id);
     super::selection::selectable(view, id, text.text.clone(), layout, child, active)
+}
+
+/// Whether a click on inline code may copy it. `idle` is a plain click with
+/// no menu, text selection or message selection in the way.
+fn may_copy_code(front: bool, idle: bool, protected: bool, copy: bool) -> bool {
+    front && idle && !protected && copy
 }
 
 /// Byte ranges of every occurrence of `query` in `text`, ignoring case.
@@ -2497,6 +2526,35 @@ fn find_ranges_are_case_insensitive_and_utf8_safe() {
         assert!(found.iter().all(|r| text.is_char_boundary(r.start) && text.is_char_boundary(r.end)), "{query}");
     }
     assert_eq!(find_ranges(text, "привет").len(), 2);
+}
+
+#[test]
+fn code_click_copies_the_whole_span_across_find_and_selection_cuts() {
+    use serde_json::json;
+    let mut store = Store::new(crate::td::Td::start_demo().0);
+    let message = store.parse_message(&json!({
+        "id": 1, "chat_id": 1, "content": {"@type": "messageText", "text": {"text": "👋 cargo test", "entities": [
+            {"offset": 3, "length": 10, "type": {"@type": "textEntityTypeCode"}},
+        ]}},
+    }));
+    let Content::Text(text) = &message.content else { panic!("text") };
+    let spans = text.code_spans();
+    assert_eq!(spans, vec![5..15]);
+    // Both a match and a selection cut the drawn segments inside the span.
+    for cut in [find_ranges(&text.text, "go t").remove(0), 7..9] {
+        assert!(spans[0].start < cut.start && cut.end < spans[0].end);
+        assert!(spans[0].contains(&cut.start));
+    }
+    assert_eq!(message.code_slice(&text.text, &spans[0]), Some("cargo test"));
+}
+
+#[test]
+fn code_click_needs_a_plain_click_and_permission() {
+    assert!(may_copy_code(true, true, false, true));
+    assert!(!may_copy_code(false, true, false, true), "locked or in the background");
+    assert!(!may_copy_code(true, false, false, true), "menu, selection, bulk or not a plain click");
+    assert!(!may_copy_code(true, true, true, true), "protected chat");
+    assert!(!may_copy_code(true, true, false, false), "message can't be copied");
 }
 
 #[test]
