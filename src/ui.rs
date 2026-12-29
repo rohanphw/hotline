@@ -601,6 +601,9 @@ pub struct Hotline {
     selection: Option<selection::Selection>,
     bulk: Option<bulk::Bulk>,
     menu_request: u64,
+    /// The last mouse press was a single left click without modifiers.
+    /// GPUI's text click handlers fire for any button and don't say which.
+    plain_press: bool,
     editing: Option<i64>,
     edit: EditState,
     /// The composer's link preview choices and link editor.
@@ -912,6 +915,7 @@ impl Hotline {
             selection: None,
             bulk: None,
             menu_request: 0,
+            plain_press: false,
             editing: None,
             edit: EditState::default(),
             compose_links: Default::default(),
@@ -2928,6 +2932,7 @@ impl Render for Hotline {
                 })))
             .capture_any_mouse_down(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
                 this.menu_request += 1;
+                this.plain_press = event.button == gpui::MouseButton::Left && event.click_count == 1 && !event.modifiers.modified();
                 if event.button == gpui::MouseButton::Left && this.menu.is_none() && this.selection.take().is_some() {
                     cx.notify();
                 }

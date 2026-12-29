@@ -425,6 +425,21 @@ impl RichText {
         self.text.is_empty()
     }
 
+    /// Inline code a click copies, as whole entities. Code that is also a
+    /// link keeps the link's click, and code under a spoiler stays hidden.
+    pub fn code_spans(&self) -> Vec<Range<usize>> {
+        self.entities
+            .iter()
+            .filter(|(_, entity)| *entity == Entity::Code)
+            .map(|(range, _)| range.clone())
+            .filter(|code| {
+                !self.entities.iter().any(|(range, entity)| {
+                    matches!(entity, Entity::Link(_) | Entity::Spoiler | Entity::Pre) && range.start < code.end && code.start < range.end
+                })
+            })
+            .collect()
+    }
+
     /// Rebuild Telegram markdown from the entities, for editing a sent message.
     pub fn to_markdown(&self) -> RichText {
         // (byte offset, is_close, order, marker)
@@ -850,6 +865,24 @@ impl Message {
             Content::Contact { name, phone } => format!("{name} {phone}").into(),
             _ => SharedString::default(),
         }
+    }
+
+    /// The inline code at `span`, if the message still reads `text` and still
+    /// has that code in it.
+    pub fn code_slice(&self, text: &str, span: &Range<usize>) -> Option<&str> {
+        let rich = match &self.content {
+            Content::Text(rich) => rich,
+            Content::Photo { caption, .. }
+            | Content::Video { caption, .. }
+            | Content::Document { caption, .. }
+            | Content::Audio { caption, .. }
+            | Content::Voice { caption, .. } => caption,
+            _ => return None,
+        };
+        if rich.text.as_ref() != text || !rich.code_spans().contains(span) {
+            return None;
+        }
+        rich.text.get(span.clone())
     }
 
     pub fn is_text(&self) -> bool {
@@ -3779,6 +3812,49 @@ mod tests {
         let text = rich("😀 bold", json!([entity(3, 4, "textEntityTypeBold")]));
         assert_eq!(text.entities.len(), 1);
         assert_eq!(&text.text[text.entities[0].0.clone()], "bold");
+    }
+
+    #[test]
+    fn code_spans_are_whole_inline_code_entities() {
+        let spans = |text: &RichText| -> Vec<String> { text.code_spans().into_iter().map(|r| text.text[r].to_string()).collect() };
+        let code = "textEntityTypeCode";
+
+        assert_eq!(spans(&rich("😀 a👍b x", json!([entity(3, 4, code)]))), ["a👍b"]);
+        assert_eq!(rich("onetwo", json!([entity(0, 3, code), entity(3, 3, code)])).code_spans(), vec![0..3, 3..6]);
+        // Other formatting inside doesn't split it.
+        assert_eq!(spans(&rich("run cargo test", json!([entity(4, 10, code), entity(4, 5, "textEntityTypeBold")]))), ["cargo test"]);
+
+        assert!(rich("literal `ticks`", json!([])).code_spans().is_empty());
+        for block in ["textEntityTypePre", "textEntityTypePreCode"] {
+            assert_eq!(spans(&rich("block x", json!([entity(0, 5, block), entity(6, 1, code)]))), ["x"]);
+        }
+
+        // Links elsewhere are fine; a code that is a link stays a link.
+        let link = |offset: i32, length: i32| json!({"offset": offset, "length": length, "type": {"@type": "textEntityTypeTextUrl", "url": "https://example.com"}});
+        assert_eq!(spans(&rich("docs x", json!([link(0, 4), entity(5, 1, code)]))), ["x"]);
+        assert!(rich("docs x", json!([link(0, 4), entity(0, 4, code)])).code_spans().is_empty());
+        assert!(rich("secret", json!([entity(0, 6, code), entity(2, 2, "textEntityTypeSpoiler")])).code_spans().is_empty());
+    }
+
+    #[test]
+    fn code_slice_rechecks_the_current_message() {
+        let mut store = store();
+        let formatted = |text: &str| json!({"text": text, "entities": [entity(4, 5, "textEntityTypeCode")]});
+        for outgoing in [false, true] {
+            for content in [
+                json!({"@type": "messageText", "text": formatted("run cargo")}),
+                json!({"@type": "messagePhoto", "caption": formatted("run cargo")}),
+                json!({"@type": "messageDocument", "caption": formatted("run cargo")}),
+            ] {
+                let message = store.parse_message(&json!({"id": 1, "chat_id": 2, "is_outgoing": outgoing, "content": content}));
+                assert_eq!(message.code_slice("run cargo", &(4..9)), Some("cargo"));
+                // Not a whole span, or the message was edited since.
+                assert_eq!(message.code_slice("run cargo", &(4..8)), None);
+                assert_eq!(message.code_slice("run rustc", &(4..9)), None);
+            }
+        }
+        let plain = store.parse_message(&json!({"id": 1, "chat_id": 2, "content": {"@type": "messageText", "text": {"text": "run cargo", "entities": []}}}));
+        assert_eq!(plain.code_slice("run cargo", &(4..9)), None);
     }
 
     #[test]
